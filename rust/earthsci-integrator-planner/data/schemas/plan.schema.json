@@ -589,6 +589,21 @@
             }
           }
         },
+        "applied": {
+          "description": "The states the operator's documents are evaluated for, one after the other, and the state of the documents that stands for each (spec/plan.md §7.8).",
+          "type": "object",
+          "required": ["state", "states"],
+          "additionalProperties": false,
+          "properties": {
+            "state": {"$ref": "run-config.schema.json#/$defs/qualifiedName"},
+            "states": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
+            }
+          }
+        },
         "terms": {
           "description": "The operator's terms (spec/plan.md §5.1), in flattened-equation order, then contribution, then summand.",
           "type": "array",

@@ -841,7 +841,8 @@ pub struct Program {
     /// its probe state's block (program offset, length). `None` unless the
     /// program was built by [`Program::with_observed`].
     observed: Option<Vec<(String, usize, usize)>>,
-    pool: Mutex<Vec<Scratch>>,
+    /// Shared with the programs made by [`Program::standing_for`].
+    pool: Arc<Mutex<Vec<Scratch>>>,
     /// Per slot of the program's `u`, the canonical state index `read_map`
     /// copies into it, `u32::MAX` for none; built at the first cell
     /// evaluation that fills lane buffers.
@@ -982,7 +983,7 @@ impl Program {
             map,
             read_map,
             observed: None,
-            pool: Mutex::new(Vec::new()),
+            pool: Arc::default(),
             read_of: OnceLock::new(),
             threads: DocumentThreads::default(),
         })
@@ -992,8 +993,46 @@ impl Program {
     /// `threads` ([`DocumentThreads`]) in place of its own (serial) one.
     pub fn with_document_threads(mut self, threads: DocumentThreads) -> Program {
         self.threads = threads;
-        self.pool.get_mut().expect("workspace pool").clear();
+        self.pool = Arc::default();
         self
+    }
+
+    /// This program with its state `stand_in`, which `dofs` does not hold,
+    /// read from `state` (spec/plan.md §7.8). The two share the compiled
+    /// program and its workspaces.
+    pub fn standing_for(
+        &self,
+        stand_in: &str,
+        state: &str,
+        dofs: &Dofs,
+    ) -> Result<Program, String> {
+        let r = dofs
+            .dofs_of(state)
+            .ok_or_else(|| format!("{state} is not a state"))?;
+        let (off, len) = self
+            .block_range(stand_in)
+            .ok_or_else(|| format!("the program has no state {stand_in}"))?;
+        if len != r.len() {
+            return Err(format!(
+                "{stand_in} has {len} elements, the state {state} it stands for {}",
+                r.len()
+            ));
+        }
+        let mut map = self.map.clone();
+        map.push((r.start, off, len));
+        Ok(Program {
+            prog: self.prog.clone(),
+            threads: self.threads.clone(),
+            p: self.p.clone(),
+            forcing: self.forcing.clone(),
+            sets: Mutex::new(ForcingSets::default()),
+            blocks: self.blocks.clone(),
+            read_map: read_map(&map, self.prog.state_reads().as_deref()),
+            map,
+            observed: None,
+            pool: Arc::clone(&self.pool),
+            read_of: OnceLock::new(),
+        })
     }
 
     /// The thread budget of this program's whole-domain evaluations.

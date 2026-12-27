@@ -208,7 +208,8 @@ impl<'a> States<'a> {
     }
 
     fn add(&mut self, model: &'a ModelInfo, lead: &[&'a str]) {
-        for name in model.states.iter().filter(|n| !model.solved.contains(*n)) {
+        let of_run = |n: &&String| !model.solved.contains(*n) && model.stands_for(n).is_none();
+        for name in model.states.iter().filter(of_run) {
             let own = model.shapes[name].iter().map(String::as_str);
             // Both sides of a lift have a shared state.
             if !self.shapes.contains_key(name.as_str()) {

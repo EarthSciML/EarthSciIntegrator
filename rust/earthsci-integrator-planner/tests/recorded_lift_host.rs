@@ -330,9 +330,39 @@ fn a_transport_shares_the_states_of_the_cell_with_the_host() {
     }
 }
 
+/// The operator model has one set of documents, for the state that stands for
+/// the column's, and one operator of the run config with other terms too
+/// becomes two.
+#[test]
+fn an_operator_model_on_the_placeholder_is_planned_once() {
+    let mut rc = transported_run_config();
+    rc["operators"]["wind"]["select"]["components"] = json!(["Wind", "Transport"]);
+    rc["operators"].as_object_mut().unwrap().remove("transport");
+    rc["schedule"]["sequence"][0]["leaf"] = json!("wind");
+    let (plan, files) = files("held-once", &transported(4), &rc);
+    let host = &plan["lifts"][0]["host"];
+    let operators = host["operators"].as_object().unwrap();
+    let names: Vec<_> = operators.keys().filter(|n| *n != "back").collect();
+    assert_eq!(names, ["wind_1", "wind_2"]);
+    let entry = &host["operators"]["wind_1"];
+    let states = json!(["Column.a", "Column.b"]);
+    assert_eq!(
+        entry["applied"],
+        json!({"state": "Column_each.state", "states": states})
+    );
+    assert_eq!(entry["writes"], states);
+    assert_eq!(host["operators"]["wind_2"]["applied"], Value::Null);
+    assert_eq!(
+        host["schedule"]["sequence"][0]["leaf"],
+        json!(["wind_1", "wind_2"])
+    );
+    let documents: Vec<_> = files.keys().filter(|f| f.contains("wind_1")).collect();
+    assert_eq!(documents, ["derived/host.wind_1.rhs.esm"]);
+}
+
 #[test]
 fn what_would_read_a_shared_state_as_it_moves_is_refused() {
-    let cases: [Refusal; 4] = [
+    let cases: [Refusal; 6] = [
         (
             "shared-output",
             |doc, _| {
@@ -371,6 +401,24 @@ fn what_would_read_a_shared_state_as_it_moves_is_refused() {
             },
             "/operators/chem",
             "names both",
+        ),
+        (
+            "one-of-the-states",
+            |_, rc| {
+                rc["operators"]["transport"]["select"] = json!(
+                    {"components": ["Transport"], "variables": ["Column.a"]}
+                );
+            },
+            "/operators/transport",
+            "names both",
+        ),
+        (
+            "implicit-transport",
+            |_, rc| {
+                rc["schedule"]["sequence"][0]["alg"] = json!("Rosenbrock23");
+            },
+            "/operators/transport",
+            "needs its Jacobian",
         ),
         (
             "column-onto-host",

@@ -657,7 +657,7 @@ fn a_transport_between_two_pieces_of_the_cells_has_the_bits_of_the_written_form(
     doc["coupling"].as_array_mut().unwrap().remove(2);
     compare("transport-between", &doc, |recorded| {
         let mut rc = transported_run_config(recorded);
-        let of = |x: &str| json!({"select": {"variables": [format!("Column.{x}")]}});
+        let of = |x: &str| json!({"select": {"components": ["Column"], "variables": [format!("Column.{x}")]}});
         rc["operators"] = json!({
             "wind": rc["operators"]["wind"], "transport": rc["operators"]["transport"],
             "da": of("a"), "db": of("b")
@@ -670,6 +670,73 @@ fn a_transport_between_two_pieces_of_the_cells_has_the_bits_of_the_written_form(
         ]);
         rc
     });
+}
+
+/// [`column`] with `more` further states: two with the levels, `c1` and so
+/// on, and after each pair one without, which has another shape in the host.
+fn wide_column(more: usize) -> Value {
+    let mut doc = column();
+    let model = &mut doc["models"]["Column"];
+    for n in 1..=more {
+        let (x, start) = (format!("c{n}"), 1.0 + 0.25 * n as f64);
+        let mut state = json!({"type": "unknown", "default": start});
+        if n % 3 != 0 {
+            state["shape"] = json!(["lev"]);
+        }
+        model["variables"][&x] = state;
+        let rate = -0.125 * n as f64;
+        let equations = model["equations"].as_array_mut().unwrap();
+        equations.push(json!({"lhs": d(&x), "rhs": op("*", json!([rate, x]))}));
+    }
+    doc
+}
+
+/// Operator models on `_var` are evaluated for each state of the column, of
+/// either shape, whatever the number of states: one alone, beside the wind and
+/// beside another one in the same operator of the run config.
+#[test]
+fn operators_held_once_have_the_bits_of_the_written_form() {
+    for (nx, ny, more) in [(2, 1, 1), (4, 3, 4), (7, 5, 9)] {
+        let mut doc = host(nx, ny);
+        let west = op("max", json!([op("-", json!(["i", 1])), 1]));
+        // No axis of its own but the lift's, so it fits both shapes.
+        doc["models"]["Spread"] = json!({
+            "variables": {
+                "k": {"type": "parameter", "default": 0.3},
+                "loss": {"type": "unknown", "shape": []}
+            },
+            "equations": [
+                {"lhs": "loss", "rhs": op("*", json!([0.5, "k"]))},
+                {"lhs": d("_var"), "rhs": op("-", json!([op("*", json!(["loss", "_var"]))]))}
+            ]
+        });
+        doc["models"]["Tracer"] = json!({
+            "variables": {"u": {"type": "parameter", "default": 0.75}},
+            "equations": [{"lhs": d("_var"), "rhs": op("*", json!(["u", over(&["x", "y", "lev"], &["_var"],
+                op("-", json!([
+                    op("index", json!(["_var", west, "j", "k"])),
+                    op("index", json!(["_var", "i", "j", "k"]))
+                ])))]))}]
+        });
+        let coupling = doc["coupling"].as_array_mut().unwrap();
+        coupling.push(json!({"type": "operator_compose", "systems": ["Column", "Spread"]}));
+        // The advection is written for one shape: only for a column of it.
+        if more < 3 {
+            coupling.push(json!({"type": "operator_compose", "systems": ["Column", "Tracer"]}));
+        } else {
+            doc["models"].as_object_mut().unwrap().remove("Tracer");
+        }
+        let rc = |recorded: bool| {
+            let mut rc = run_config(By::Coupling, recorded);
+            let mut all = vec!["Wind", "Spread"];
+            if more < 3 {
+                all.push("Tracer");
+            }
+            rc["operators"]["transport"]["select"]["components"] = json!(all);
+            rc
+        };
+        compare_of(&format!("held-once-{more}"), &wide_column(more), &doc, rc);
+    }
 }
 
 /// A state both sides have is set in the cells.
@@ -686,7 +753,8 @@ fn a_shared_state_is_not_set_through_the_host() {
         refusal.to_string().contains("set in each cell"),
         "{refusal}"
     );
-    let own = json!({"Column.a": [2.0, 2.0, 2.0]});
+    // A map gives `a` its value in each step.
+    let own = json!({"Column.b": [2.0, 2.0, 2.0]});
     spec.set(0, own.as_object().unwrap()).unwrap();
     let after = recorded(&spec);
     // The transport carries the first cell's change to the second.

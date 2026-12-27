@@ -8,6 +8,7 @@
 
 use crate::error::{codes, refuse, token, Result};
 use crate::runconfig::RunConfig;
+use earthsci_ast::AppliedOperators;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -284,6 +285,156 @@ pub fn split(
         );
     }
     Ok(Split { configs, pieces })
+}
+
+/// Rewrites the host's run config for the operator models its model holds once
+/// for several states (`applied`). An operator of the run config with terms of
+/// more than one of those entries, or of one and of the rest of the model,
+/// becomes one operator per part, in its place in every list of the schedule: a
+/// part's document is evaluated for each state of its own entry. `others` are
+/// the components with terms in other equations, and `names` the names of the
+/// host's model.
+pub fn split_applied(
+    config: &mut RunConfig,
+    applied: &[AppliedOperators],
+    others: &BTreeSet<String>,
+    names: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    if applied.is_empty() {
+        return Ok(());
+    }
+    let Some(operators) = config.value["operators"].as_object().cloned() else {
+        return Ok(());
+    };
+    let mut parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut result = Map::new();
+    for (name, entry) in &operators {
+        let at = format!("/operators/{}/select", token(name));
+        let mut listed = Vec::new();
+        strings(&entry["select"]["components"], &mut listed);
+        let selects = |c: &str| listed.iter().any(|l| crate::settings::glob(l, c));
+        let of: Vec<&AppliedOperators> = applied
+            .iter()
+            .filter(|a| a.operators.iter().any(|o| selects(o)))
+            .collect();
+        let rest = !of.is_empty() && others.iter().any(|c| selects(c));
+        if of.len() + usize::from(rest) < 2 {
+            result.insert(name.clone(), entry.clone());
+            continue;
+        }
+        let mine = |c: &str| of.iter().any(|a| a.operators.iter().any(|o| o == c));
+        let part = |keep: &dyn Fn(&str) -> bool, select: Value| {
+            let mut part = entry.clone();
+            part["select"] = select;
+            if let Some(bound) = part.get_mut("bind_dt").and_then(Value::as_object_mut) {
+                bound.retain(|p, _| keep(p.split('.').next().unwrap_or(p)));
+                if bound.is_empty() {
+                    part.as_object_mut().expect("an entry").remove("bind_dt");
+                }
+            }
+            part
+        };
+        let mut made = Vec::new();
+        for a in &of {
+            let own: Vec<&String> = a.operators.iter().filter(|o| selects(o)).collect();
+            let keep = |c: &str| own.iter().any(|o| *o == c);
+            made.push(part(
+                &keep,
+                json!({"components": own, "variables": [a.state]}),
+            ));
+        }
+        if rest {
+            let own: Vec<&String> = others.iter().filter(|c| selects(c) && !mine(c)).collect();
+            made.push(part(&|c| !mine(c), json!({ "components": own })));
+        }
+        let mut k = 0;
+        for part in made {
+            let of_part = loop {
+                k += 1;
+                let of_part = format!("{name}_{k}");
+                if !operators.contains_key(&of_part) {
+                    break of_part;
+                }
+            };
+            parts.entry(name.clone()).or_default().push(of_part.clone());
+            result.insert(of_part, part);
+        }
+    }
+    config.value["operators"] = Value::Object(result);
+    let mut schedule = config.value["schedule"].take();
+    in_schedule(&mut schedule, "schedule", &mut |v| match v {
+        Value::Array(list) => {
+            *list = std::mem::take(list)
+                .into_iter()
+                .flat_map(|x| match x.as_str().and_then(|n| parts.get(n)) {
+                    Some(parts) => parts.iter().map(|p| json!(p)).collect(),
+                    None => vec![x],
+                })
+                .collect();
+        }
+        Value::String(s) => {
+            if let Some(parts) = parts.get(s.as_str()) {
+                *v = json!(parts);
+            }
+        }
+        _ => {}
+    });
+    // The authored name of an unknown that has a value for each of the states:
+    // the host's model has it for the state that stands for them.
+    let mut ambiguous = None;
+    in_names(&mut schedule, &mut |s| {
+        let Some((component, path)) = s.split_once('.').filter(|_| !names(s)) else {
+            return;
+        };
+        let held: Vec<String> = applied
+            .iter()
+            .filter(|a| a.operators.iter().any(|o| o == component))
+            .map(|a| format!("{component}.{}.{path}", a.state))
+            .filter(|n| names(n))
+            .collect();
+        match held.as_slice() {
+            [] => {}
+            [one] => *s = one.clone(),
+            _ => ambiguous = Some(s.clone()),
+        }
+    });
+    config.value["schedule"] = schedule;
+    match ambiguous {
+        None => Ok(()),
+        Some(name) => Err(unsupported(
+            "/schedule",
+            format!("{name} belongs to an operator model that is composed onto states of several shapes; naming its unknowns is not accepted yet"),
+        )),
+    }
+}
+
+/// Calls `f` for every list of a schedule that may name operators, and for a
+/// `leaf` that names one.
+fn in_schedule(v: &mut Value, key: &str, f: &mut dyn FnMut(&mut Value)) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if k != "id" && k != "uses_increment" {
+                    in_schedule(x, k, f);
+                }
+            }
+        }
+        Value::Array(a) => {
+            a.iter_mut().for_each(|x| in_schedule(x, "", f));
+            f(v);
+        }
+        Value::String(_) if key == "leaf" => f(v),
+        _ => {}
+    }
+}
+
+fn in_names(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter_mut().for_each(|x| in_names(x, f)),
+        Value::Object(o) => o.values_mut().for_each(|x| in_names(x, f)),
+        _ => {}
+    }
 }
 
 /// The names of the lift's axes mean nothing to its cell.

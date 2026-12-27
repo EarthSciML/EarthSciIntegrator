@@ -148,6 +148,9 @@ pub struct Planned {
     pub terms: Vec<Term>,
     /// Pass 2's class and radius of each term, in term order.
     pub term_localities: Vec<Locality>,
+    /// The operators whose documents are written once for several states
+    /// (§7.8), by name; their `writes` are those states.
+    pub applied: BTreeMap<String, earthsci_ast::AppliedOperators>,
     /// The operators by name (passes 1–3).
     pub operators: BTreeMap<String, Operator>,
     /// The map operators' plan entries (§5.1.5, D132).
@@ -635,7 +638,13 @@ fn plan_read(
     let axes: BTreeSet<String> = lift.axes.iter().map(|(a, _)| a.clone()).collect();
     let mut split = crate::sides::split(&rc, &components, &[axes])?;
     let mut config = |side| split.configs.remove(&side).expect("a config per side");
-    let (cell_config, host_config) = (config(Side::Cell(0)), config(Side::Host));
+    let (cell_config, mut host_config) = (config(Side::Cell(0)), config(Side::Host));
+    crate::sides::split_applied(
+        &mut host_config,
+        &lift.host.applied,
+        &lift.owners_of_other_terms(),
+        &|name| lift.host.is_name(name),
+    )?;
     let cuts = |of| -> Vec<usize> {
         let start = |p: &Piece| match p {
             Piece::Children { side, range } if *side == of => Some(range.start),
@@ -913,6 +922,26 @@ fn plan_side(
         let usage = rc
             .at("/schedule")
             .and_then(|n| schedule::jacobian_use(n, name));
+        // §7.8: an operator held once is evaluated for each of its states, and
+        // has no Jacobian document.
+        let usage = match op.writes.iter().find(|x| info.stands_for(x).is_some()) {
+            None => usage,
+            Some(_)
+                if rc.at("/adjoint").is_none()
+                    && !rc
+                        .at("/schedule")
+                        .is_some_and(|n| schedule::differentiates(n, name)) =>
+            {
+                Some(schedule::JacobianUse::RhsOnly)
+            }
+            Some(x) => {
+                return Err(refuse(
+                    codes::UNSUPPORTED_LIFT,
+                    format!("/operators/{}", crate::error::token(name)),
+                    format!("the operator is written once for every state that {x} stands for, and a node of the schedule needs its Jacobian; only its right-hand side is evaluated for each of them yet, so a leaf that advances it names an explicit alg"),
+                ));
+            }
+        };
         let frozen = frozen_only.contains(name);
         let own_column = |b: &earthsci_astdiff::JacEntry| op.writes.contains(&b.v);
         let held_dependent;
@@ -1064,6 +1093,29 @@ fn plan_side(
         })
         .map(|(n, _)| n.clone())
         .collect();
+    // §7.8: from here on, an operator held once is known by the states it is
+    // evaluated for, and no longer by the one its documents are written for.
+    let mut applied: BTreeMap<String, earthsci_ast::AppliedOperators> = BTreeMap::new();
+    for (name, op) in ops.iter_mut() {
+        let states = |names: &[String]| -> Vec<String> {
+            let mut out = BTreeSet::new();
+            for x in names {
+                match info.stands_for(x) {
+                    Some(a) => out.extend(a.states.iter().cloned()),
+                    None => {
+                        out.insert(x.clone());
+                    }
+                }
+            }
+            out.into_iter().collect()
+        };
+        let of = op.writes.iter().find_map(|x| info.stands_for(x));
+        if let Some(a) = of {
+            applied.insert(name.clone(), a.clone());
+            op.writes = states(&op.writes);
+        }
+        op.reads = states(&op.reads);
+    }
     schedule::check(
         &root,
         &CheckContext {
@@ -1497,6 +1549,7 @@ fn plan_side(
     };
     let restart = crate::output::resolve_restart(&rc, &info, interval)?;
     let mut planned = Planned {
+        applied,
         held: held.clone(),
         lagged: lagged.clone(),
         carried: carried.clone(),
@@ -2399,6 +2452,13 @@ impl Planned {
         out.insert("locality".into(), self.locality_json(op));
         out.insert("writes".into(), json!(op.writes));
         out.insert("reads".into(), json!(op.reads));
+        // §7.8: the states its documents are evaluated for, one at a time.
+        if let Some(a) = self.applied.get(name) {
+            out.insert(
+                "applied".into(),
+                json!({"state": a.state, "states": a.states}),
+            );
+        }
         if !op.forcing.is_empty() {
             out.insert("forcing".into(), json!(op.forcing));
         }
@@ -3162,6 +3222,11 @@ fn hand_on_observeds(
         // the pass and keep their own observeds; a leaf whose method uses
         // its Jacobian does not read them (handed::node_docs).
         if d.rhs_kind != "rhs" {
+            continue;
+        }
+        // One document for several states (§7.8): what it reads differs
+        // between them.
+        if planned.applied.contains_key(op) {
             continue;
         }
         // An operator with switching surfaces and no held inputs has

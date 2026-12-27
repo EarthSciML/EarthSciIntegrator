@@ -81,6 +81,10 @@ pub struct ModelInfo {
     pub held: BTreeSet<String>,
     /// The recorded lift this model is one cell of (spec/plan.md §7.8).
     pub lift: Option<std::sync::Arc<crate::lift::Lift>>,
+    /// The operator models this model holds once for several of its states
+    /// (spec/plan.md §7.8): [`earthsci_ast::AppliedOperators::state`], one of
+    /// `states`, stands for each of them and is no state of a run.
+    pub applied: Vec<earthsci_ast::AppliedOperators>,
 }
 
 /// A data-fed parameter (spec/plan.md §4.1): what the plan's `forcing`
@@ -212,6 +216,11 @@ impl ModelInfo {
         }
         out.held = held.clone();
         out
+    }
+
+    /// The operator models held once whose states `name` stands for.
+    pub fn stands_for(&self, name: &str) -> Option<&earthsci_ast::AppliedOperators> {
+        self.applied.iter().find(|a| a.state == name)
     }
 
     /// Whether `name` is a state of the flattened model.
@@ -1005,6 +1014,7 @@ fn from_flat(
         }
     }
     let mut info = ModelInfo {
+        applied: flat.applied.clone(),
         path,
         bytes,
         file,

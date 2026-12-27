@@ -122,7 +122,10 @@ pub(crate) fn take_cell(
     }
     let outputs = declare_outputs(&mut flat, &cell)?;
     let host = read(file, flat)?;
-    let shared = host.states.iter().filter(|x| cell.variables.contains_key(*x));
+    let shared = host
+        .states
+        .iter()
+        .filter(|x| cell.variables.contains_key(*x));
     let shared: Vec<String> = shared.cloned().collect();
     let axes = cell
         .over
@@ -251,6 +254,31 @@ impl Lift {
         self.shared
             .binary_search_by(|s| s.as_str().cmp(name))
             .is_ok()
+    }
+
+    /// The components of the rest of the model with terms in equations other
+    /// than those of the states that stand for several.
+    pub fn owners_of_other_terms(&self) -> BTreeSet<String> {
+        let flat = &self.host.flat;
+        let mut found = BTreeSet::new();
+        for (eq, list) in flat.equations.iter().zip(&flat.equation_contributions) {
+            // An observed's definition is no term of a state.
+            let state = crate::model::differentiated(&eq.lhs);
+            let definition =
+                crate::model::defined_observed(&eq.lhs).is_some_and(|o| self.host.is_observed(o));
+            if definition || state.is_some_and(|x| self.host.stands_for(x).is_some()) {
+                continue;
+            }
+            for origin in list.iter().flat_map(|c| &c.origins) {
+                if let earthsci_ast::TermOrigin::Component { component } = origin {
+                    let top = component.split('.').next().unwrap_or(component);
+                    if !self.components.iter().any(|c| c == top) {
+                        found.insert(top.to_string());
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Whether the rest of the model is advanced too.

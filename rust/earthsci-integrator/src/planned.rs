@@ -327,6 +327,9 @@ struct PlanDocs<'a> {
     /// Under named array slots, the array parameters the documents built so
     /// far declare (D265): one of them a run may not set is baked.
     declared: RefCell<BTreeSet<String>>,
+    /// The states of the documents that stand for others (spec/plan.md §7.8):
+    /// a document may declare them, and none is a state of the run.
+    stand_ins: BTreeSet<String>,
 }
 
 impl<'a> PlanDocs<'a> {
@@ -337,6 +340,7 @@ impl<'a> PlanDocs<'a> {
             builds,
             kept,
             declared: RefCell::default(),
+            stand_ins: BTreeSet::new(),
         }
     }
 
@@ -2917,6 +2921,27 @@ impl Document {
             && self.scope_cells().is_some()
     }
 
+    /// This document with its state `stand_in` read from `state`
+    /// ([`Program::standing_for`]).
+    fn standing_for(&self, stand_in: &str, state: &str, dofs: &Dofs) -> Result<Document, String> {
+        let prog = Arc::new(self.prog.standing_for(stand_in, state, dofs)?);
+        self.timeline.register(&prog);
+        Ok(Document {
+            prog,
+            p_index: self.p_index.clone(),
+            array_inputs: self.array_inputs.clone(),
+            timeline: self.timeline.clone(),
+            shifts: Vec::new(),
+            remap: None,
+            held: None,
+            handed: crate::handed::Binding::default(),
+            at_cells: Mutex::new(Vec::new()),
+            relax_lanes: Mutex::new(Vec::new()),
+            relax_cells: Mutex::new(Vec::new()),
+            label: self.label.clone(),
+        })
+    }
+
     /// Whether the document has an evaluation at cells of `sets` (built
     /// here when it is not yet, as inside a [`CellScope`] of the sets).
     pub(crate) fn has_cells_over(&self, sets: &[String]) -> bool {
@@ -5479,7 +5504,7 @@ pub(crate) fn set_document_threads<T: Scalar>(problem: &ToyProblem<T>, threads: 
     let operators = problem
         .operators
         .iter()
-        .filter_map(|op| op.as_any()?.downcast_ref::<PlannedOperator>())
+        .filter_map(|op| crate::applied::planned(op.as_any()?))
         .map(|op| op.rhs.timeline.document_threads());
     let maps = problem
         .maps
@@ -6400,7 +6425,8 @@ fn load_plan_impl<T: Scalar>(
     // (D249).
     crate::passes::check(data.passes, data.compiler.unwrap_or(Compiler::Native))
         .map_err(|e| cfg(format!("passes: {e}")))?;
-    let files = PlanDocs::new(src, Builds::new(data), kept_names.iter().cloned().collect());
+    let mut files = PlanDocs::new(src, Builds::new(data), kept_names.iter().cloned().collect());
+    files.stand_ins = crate::applied::stand_ins(&plan["operators"]);
     // D269: a reader of invariant observeds declares them as states; one
     // that names the former data source was written by an older planner,
     // and its values would never be filled.
@@ -6515,6 +6541,7 @@ fn load_plan_impl<T: Scalar>(
             ncells,
         })
     };
+    let stand_ins = &files.stand_ins;
     let mut model: Option<Model> = None;
     // Every operator's programs first: their forcing slots are what the
     // data layer fills (§8.4.2 item 3).
@@ -6604,7 +6631,7 @@ fn load_plan_impl<T: Scalar>(
                 )));
             }
             Some(path.clone())
-        } else if *role == Role::Frozen || rhs_only {
+        } else if *role == Role::Frozen || rhs_only || entry.get("applied").is_some() {
             docs.get(&(name.clone(), "jacobian".to_string())).cloned()
         } else {
             Some(path_of("jacobian")?)
@@ -6720,13 +6747,16 @@ fn load_plan_impl<T: Scalar>(
             .map(|(n, _)| n.as_slice())
             .unwrap_or_default();
         let this = program_dofs(&rhs_prog, |n| {
-            held_names.iter().any(|h| h == n)
+            stand_ins.contains(n)
+                || held_names.iter().any(|h| h == n)
                 || handed_names.contains(&n)
                 || invariant_names.iter().any(|q| q == n)
         });
         if let (Some(jp), Some(jprog)) = (&jac_path, &jac_prog) {
             let jac_states = program_dofs(jprog, |n| {
-                n.starts_with(&format!("{JACOBIAN_MODEL}.")) || held_names.iter().any(|h| h == n)
+                stand_ins.contains(n)
+                    || n.starts_with(&format!("{JACOBIAN_MODEL}."))
+                    || held_names.iter().any(|h| h == n)
             });
             if jac_states.states != this.states {
                 return Err(refuse(
@@ -6851,7 +6881,7 @@ fn load_plan_impl<T: Scalar>(
                 .map_err(what)?;
             register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &files.kept, &mut slots)
                 .map_err(what)?;
-            let this = program_dofs(&prog, |n| n == anchor);
+            let this = program_dofs(&prog, |n| n == anchor || stand_ins.contains(n));
             let model = new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?;
             state_program = Some(prog);
             model
@@ -7357,6 +7387,86 @@ fn load_plan_impl<T: Scalar>(
         );
     }
     for b in built {
+        if let Some(applied) = crate::applied::Applied::of(&plan["operators"][&b.name]) {
+            let entry = &plan["operators"][&b.name];
+            if readers.contains_key(b.rhs_path.as_str()) || invariants.contains_key(&b.name) {
+                return Err(refuse(
+                    &b.name,
+                    &b.rhs_path,
+                    "an operator evaluated for several states takes no handed or invariant values",
+                ));
+            }
+            let document = |prog: RhsProgram, path: &str| -> Result<Document, Error> {
+                let mut d = Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(&b.name, path, e))?;
+                d.label = profile_name(path);
+                Ok(d)
+            };
+            let mut samples: BTreeMap<&str, (String, Document)> = BTreeMap::new();
+            for kind in ["held", "averaged", "step_start"] {
+                if let Some(path) = docs.get(&(b.name.clone(), kind.to_string())) {
+                    let prog = sample_programs
+                        .remove(path.as_str())
+                        .expect("sample program was built before the forcing timeline");
+                    samples.insert(kind, (path.clone(), document(prog, path)?));
+                }
+            }
+            let rhs = document(b.rhs_prog, &b.rhs_path)?;
+            let mut fixed = fixed_parameters(&b.baked, &b.rhs_path);
+            if let Some(kept) = timeline.kept() {
+                fixed.extend_from_slice(&kept.fixed);
+            }
+            let mut each = Vec::new();
+            for &state in &applied.states {
+                let bad = |path: &str, e: String| {
+                    refuse(
+                        &b.name,
+                        path,
+                        format!("evaluated for the state {state}: {e}"),
+                    )
+                };
+                let mut rhs = rhs
+                    .standing_for(applied.state, state, &m.dofs)
+                    .map_err(|e| bad(&b.rhs_path, e))?;
+                let held = applied_held(
+                    entry,
+                    &samples,
+                    applied.state,
+                    state,
+                    &m.dofs,
+                    |d, names| HeldState::new(names, d, &m.u0, &m.p, tspan.0),
+                )
+                .map_err(|(path, e)| bad(&path, e))?;
+                if let Some(held) = &held {
+                    let offs = held
+                        .offsets_in(&rhs.prog)
+                        .map_err(|e| bad(&b.rhs_path, e))?;
+                    rhs.held = Some((held.clone(), HeldBinding::State(offs)));
+                }
+                rhs.eval(&m.u0, &m.p, tspan.0, |_| ())
+                    .map_err(|e| bad(&b.rhs_path, format!("at the initial state: {e}")))?;
+                let mut op = build_operator(
+                    &b.name,
+                    &applied.entry_for(entry, state),
+                    &m.dofs,
+                    &m.shapes,
+                    m.ncells,
+                    rhs,
+                    None,
+                    None,
+                    None,
+                    &OperatorRegistry::default(),
+                    false,
+                    held,
+                    unlocated.contains(&b.name) || switch_progs.contains_key(&b.name),
+                    Some(applied.state),
+                )?;
+                op.fixed = fixed.clone();
+                each.push(op);
+            }
+            operators.push(Arc::new(crate::applied::AppliedOperator::new(b.name, each)));
+            continue;
+        }
         let (name, rhs_path, jac_path) = (&b.name, &b.rhs_path, &b.jac_path);
         let entry = &plan["operators"][name];
         // The operator's sites and their shift states, for its shifted
@@ -7678,6 +7788,7 @@ fn load_plan_impl<T: Scalar>(
             docs.contains_key(&(name.clone(), "split_jacobian".to_string())),
             held,
             unlocated.contains(name),
+            None,
         )?;
         op.vjp = vjp;
         op.invariant = invariants.get(name).cloned();
@@ -8362,7 +8473,8 @@ impl PlannedFrozen {
         };
         // §6.14, §6.13: a reader's handed and invariant states are its own.
         let lf = program_dofs(&rprog, |n| {
-            handed.iter().any(|(_, _, q)| q == n)
+            files.stand_ins.contains(n)
+                || handed.iter().any(|(_, _, q)| q == n)
                 || invariant.is_some_and(|i| i.position(n).is_some())
         });
         let mut tolf = vec![0usize; dofs.n];
@@ -10492,6 +10604,8 @@ fn build_operator(
     split_jacobian: bool,
     held: Option<Arc<HeldState>>,
     unlocated: bool,
+    // The state of the documents that stands for the operator's one state.
+    stand_in: Option<&str>,
 ) -> Result<PlannedOperator, Error> {
     let bad = |m: String| Error::Config(format!("operator {name}: {m}"));
     let st = &entry["structure"];
@@ -10513,7 +10627,10 @@ fn build_operator(
         let r = dofs
             .dofs_of(w)
             .ok_or_else(|| bad(format!("writes {w}, which is not a state")))?;
-        let (off, _) = rhs.prog.block_range(w).expect("every state is a block");
+        let (off, _) = rhs
+            .prog
+            .block_range(stand_in.unwrap_or(w))
+            .expect("every state is a block");
         if !r.is_empty() {
             rhs_writes.push((r.start, off, r.len()));
         }
@@ -10735,6 +10852,75 @@ fn build_operator(
         fault: Arc::new(Mutex::new(None)),
         fixed: Vec::new(),
     })
+}
+
+/// The held inputs of an operator evaluated for the state `state`, from its
+/// sampled documents: the ones that read the state differ between states. An
+/// error names its document.
+fn applied_held(
+    entry: &Value,
+    samples: &BTreeMap<&str, (String, Document)>,
+    stand_in: &str,
+    state: &str,
+    dofs: &Dofs,
+    new: impl FnOnce(Document, Vec<String>) -> Result<HeldState, String>,
+) -> Result<Option<Arc<HeldState>>, (String, String)> {
+    let names_of = |k: &str| -> Vec<String> {
+        entry[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let names = names_of("held");
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let Some((held_path, held)) = samples.get("held") else {
+        return Err(("plan.json".into(), "the plan has no held document".into()));
+    };
+    let at = |path: &String| {
+        let path = path.clone();
+        move |e: String| (path, e)
+    };
+    if !names_of("lagged").is_empty() || !names_of("carried").is_empty() {
+        return Err(at(held_path)("it lags or carries held inputs".into()));
+    }
+    let values = held
+        .standing_for(stand_in, state, dofs)
+        .map_err(at(held_path))?;
+    let mut out = new(values, names).map_err(at(held_path))?;
+    let sampled = ["averaged", "step_start"].map(names_of);
+    if sampled.iter().any(|s| !s.is_empty()) {
+        let mut both: Vec<&String> = sampled.iter().flatten().collect();
+        let mut all: Vec<&String> = out.names.iter().collect();
+        both.sort();
+        all.sort();
+        if both != all {
+            return Err(at(held_path)(format!(
+                "its averaged and step-start inputs {both:?} are not its held ones {all:?} (D178, D181)"
+            )));
+        }
+        let mut made = Vec::new();
+        for (kind, names) in ["averaged", "step_start"].into_iter().zip(sampled) {
+            if names.is_empty() {
+                made.push(None);
+                continue;
+            }
+            let own = samples.get(kind);
+            let path = own.map_or(held_path, |(path, _)| path);
+            let doc = own
+                .map(|(_, d)| d.standing_for(stand_in, state, dofs))
+                .transpose()
+                .map_err(at(path))?;
+            made.push(Some(HeldSample::new(&out, names, doc).map_err(at(path))?));
+        }
+        out.step_start = made.pop().expect("two kinds");
+        out.averaged = made.pop().expect("two kinds");
+    }
+    Ok(Some(Arc::new(out)))
 }
 
 /// The schedule node with id `id` (spec/plan.md §7.1), searching every
