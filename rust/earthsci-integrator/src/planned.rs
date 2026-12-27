@@ -3805,8 +3805,9 @@ pub struct PlannedOperator {
     /// An algebraic operator's invariant document (spec/plan.md §6.13,
     /// D251), when the plan gives one.
     pub(crate) invariant: Option<Arc<Invariant>>,
-    /// The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
-    /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
+    /// The state product (`vjp_u`) and the second-order products (`hess_u`,
+    /// `hess_p`, `ft_vjp_u`, `ft_vjp_p`; spec/plan.md §6.6, D130) by kind,
+    /// those the plan gives.
     pub(crate) hvp: BTreeMap<String, PlannedHvp>,
     /// The forcing products by kind (`vjp_forcing`, `hess_forcing`,
     /// `ft_vjp_forcing`; spec/plan.md §6.6, D286), those the plan gives.
@@ -4209,6 +4210,26 @@ impl PlannedOperator {
         if let Err(e) = h.add(out, &x, p, t, &pairs) {
             self.record(kind, e);
             out.iter_mut().for_each(|o| *o = f64::NAN);
+        }
+    }
+
+    /// [`second_order`](Self::second_order) of a product over the states,
+    /// summed in `f64` and then added into `out`.
+    fn hvp_into<T: Scalar>(
+        &self,
+        kind: &str,
+        out: &mut [T],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: Vec<(Vec<f64>, Vec<f64>)>,
+    ) {
+        let mut o = vec![0.0; out.len()];
+        self.second_order(kind, &mut o, u, p, t, pairs);
+        for (a, b) in out.iter_mut().zip(&o) {
+            if *b != 0.0 {
+                *a += T::from_f64(*b);
+            }
         }
     }
 
@@ -5261,26 +5282,14 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.jprod(out, u, p, t, v, false)
     }
     fn hess_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
-        let mut o = vec![0.0; out.len()];
-        self.second_order("hess_u", &mut o, u, p, t, Self::pairs_f64(mu));
-        for (a, b) in out.iter_mut().zip(&o) {
-            if *b != 0.0 {
-                *a += T::from_f64(*b);
-            }
-        }
+        self.hvp_into("hess_u", out, u, p, t, Self::pairs_f64(mu));
     }
     fn hess_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
         self.second_order("hess_p", out, u, p, t, Self::pairs_f64(mu));
     }
     fn ft_vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, nu: &[T]) {
-        let mut o = vec![0.0; out.len()];
         let pairs = vec![(nu.iter().map(|v| v.to_f64()).collect(), vec![1.0])];
-        self.second_order("ft_vjp_u", &mut o, u, p, t, pairs);
-        for (a, b) in out.iter_mut().zip(&o) {
-            if *b != 0.0 {
-                *a += T::from_f64(*b);
-            }
-        }
+        self.hvp_into("ft_vjp_u", out, u, p, t, pairs);
     }
     fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
         let pairs = vec![(nu.iter().map(|v| v.to_f64()).collect(), vec![1.0])];
@@ -5376,6 +5385,15 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
         self.jprod(out, u, p, t, w, true)
+    }
+    fn state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        // A plan written before the kind existed has no document: its
+        // products go through the Jacobian (spec/plan.md §6.6).
+        if !self.hvp.contains_key("vjp_u") {
+            return self.jprod(out, u, p, t, w, true);
+        }
+        let pairs = vec![(w.iter().map(|v| v.to_f64()).collect(), vec![])];
+        self.hvp_into("vjp_u", out, u, p, t, pairs);
     }
     fn jac_over(
         &self,
@@ -7604,19 +7622,21 @@ fn load_plan_impl<T: Scalar>(
         op.vjp = vjp;
         op.invariant = invariants.get(name).cloned();
         let rhs_path = b.rhs_path;
-        // §6.6 (D130): the second-order products the plan gives.
-        for kind in ["hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
+        // A state product is used or refused, never passed over (§6.6).
+        let path = format!("derived/{name}.vjp_u.esm");
+        if docs.contains_key(&(name.clone(), "vjp_u".to_string())) != entry["vjp_u"].is_object() {
+            return Err(refuse(
+                name,
+                &path,
+                "the plan has one of this document and the operator's `vjp_u` entry without the other",
+            ));
+        }
+        // §6.6: the state product and the second-order products the plan gives.
+        for kind in ["vjp_u", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
+                let io = hvp_io(kind, &entry[kind]);
                 let h = PlannedHvp::load(
-                    &files,
-                    tspan,
-                    name,
-                    &entry[kind],
-                    &m.dofs,
-                    &m.params,
-                    &forcing,
-                    &timeline,
-                    path,
+                    &files, tspan, name, &io, &m.dofs, &m.params, &forcing, &timeline, path,
                 )?;
                 op.hvp.insert(kind.to_string(), h);
             }
@@ -7625,7 +7645,7 @@ fn load_plan_impl<T: Scalar>(
         // one has its cotangent input as the one stage pair's `μ`.
         for kind in ["vjp_forcing", "hess_forcing", "ft_vjp_forcing"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
-                let io = forcing_io(kind, &entry[kind]);
+                let io = hvp_io(kind, &entry[kind]);
                 let h = PlannedHvp::load(
                     &files, tspan, name, &io, &m.dofs, &m.params, &forcing, &timeline, path,
                 )?;
@@ -7639,6 +7659,7 @@ fn load_plan_impl<T: Scalar>(
         if let (Some(sw), Some((mine, shifts))) = (op.switching.as_mut(), product_shifts) {
             for kind in [
                 "vjp",
+                "vjp_u",
                 "hess_u",
                 "hess_p",
                 "ft_vjp_u",
@@ -7656,7 +7677,7 @@ fn load_plan_impl<T: Scalar>(
                     ShiftedProductSpec {
                         name: name.clone(),
                         kind: kind.to_string(),
-                        io: forcing_io(kind, &entry[kind]),
+                        io: hvp_io(kind, &entry[kind]),
                         dofs: m.dofs.clone(),
                         params: m.params.clone(),
                         forcing: forcing.clone(),
@@ -9608,11 +9629,11 @@ struct ShiftedProductSpec {
     shifts: Vec<(String, usize, usize)>,
 }
 
-/// A product's plan-entry io as [`PlannedHvp`] reads it: a `vjp_forcing`
-/// product (spec/plan.md §6.6, D286) has its cotangent input as the one
-/// stage pair's `μ`; any other product's io as it is.
-fn forcing_io(kind: &str, io: &Value) -> Value {
-    if kind == "vjp_forcing" {
+/// A product's plan-entry io as [`PlannedHvp`] reads it: a first-order
+/// product (`vjp_u`, `vjp_forcing`; spec/plan.md §6.6) has its cotangent
+/// input as the one stage pair's `μ`; any other product's io as it is.
+fn hvp_io(kind: &str, io: &Value) -> Value {
+    if kind == "vjp_forcing" || kind == "vjp_u" {
         serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"], "boxes": io["boxes"]})
     } else {
         io.clone()

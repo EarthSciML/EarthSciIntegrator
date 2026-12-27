@@ -548,6 +548,12 @@ pub trait Operator<T: Scalar>: Send + Sync {
     fn jvp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, v: &[T]);
     /// `out += J_k(u)ᵀ w`.
     fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]);
+    /// [`vjp_u`](Self::vjp_u) at a state where the caller formed no
+    /// Jacobian: an operator with a cheaper way to the product than through
+    /// its Jacobian takes it here (spec/operator-interface.md §8.3).
+    fn state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.vjp_u(out, u, p, t, w)
+    }
     /// `out += f_{k,p}(u)ᵀ w`.
     fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
         unimplemented!("{}: vjp_p", self.name())

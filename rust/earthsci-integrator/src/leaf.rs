@@ -3713,6 +3713,16 @@ impl<T: Scalar> Bound<'_, T> {
         })
     }
 
+    /// [`vjp_u`](Self::vjp_u) at a state where no Jacobian was formed
+    /// ([`Operator::state_product`]).
+    pub fn state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.lift(out, u, true, &[w], |o, uu, x| {
+            for op in &self.leaf.ops {
+                op.state_product(o, uu, p, t, x[0]);
+            }
+        })
+    }
+
     /// `out += Σ_k f_{k,p}(u)ᵀ w`.
     pub fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
         self.vjp_p_part(Part::All, out, u, p, t, w)
@@ -3767,6 +3777,24 @@ impl<T: Scalar> Bound<'_, T> {
         self.lift(out, u, false, &[w], |o, uu, x| {
             for op in self.leaf.part_ops(part) {
                 op.vjp_u(o, uu, p, t, x[0]);
+            }
+        })
+    }
+
+    /// [`vjp_u_part`](Self::vjp_u_part) at a state where no Jacobian of the
+    /// part was formed ([`Operator::state_product`]).
+    pub fn state_product_part(
+        &self,
+        part: Part,
+        out: &mut [T],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        w: &[T],
+    ) {
+        self.lift(out, u, false, &[w], |o, uu, x| {
+            for op in self.leaf.part_ops(part) {
+                op.state_product(o, uu, p, t, x[0]);
             }
         })
     }

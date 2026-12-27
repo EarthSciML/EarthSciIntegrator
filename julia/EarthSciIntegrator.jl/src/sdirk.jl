@@ -542,7 +542,7 @@ function one_stage_adjoint(m::Union{ThetaMethod, IMEXEulerMethod}, ctx::Implicit
     λn = copy(ω)
     if g !== nothing
         s = zeros(N)
-        vjp_u!(g, s, u, p, t, ω)
+        state_product!(g, s, u, p, t, ω)
         ψ === nothing || _addto!(s, 1.0, ψ.w)
         _addto!(λn, cE, s)
         pg = zeros(P)
@@ -604,7 +604,9 @@ function imex_linearized_adjoint(ctx::ImplicitContext, u, p, t, h, λ; ψ = noth
     μ = lu_solve_transpose(F, rhs)
     λn = copy(λ)
     s = zeros(N)
-    vjp_u!(ctx.ops, s, u, p, t, μ)
+    # The step formed the implicit part's Jacobian at uₙ.
+    ctx.opsE === nothing || state_product!(ctx.opsE, s, u, p, t, μ)
+    vjp_u!(ctx.opsI, s, u, p, t, μ)
     ψ === nothing || _addto!(s, μq, ψ.w)
     λn .+= s
     hu = zeros(N)
