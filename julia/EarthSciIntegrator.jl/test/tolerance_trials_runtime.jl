@@ -1069,6 +1069,8 @@ end
 
     a = Any[ones(3), ones(3)]
     b = Any[[2.0, 2.0, 2.0], -ones(3)]
+    @test !TR.locate_on_threshold(loc, Any[[2], [2]], Any[a[1], [0.0, 1.0, 0.0]])
+    @test TR.locate_on_threshold(loc, Any[[2], [2]], Any[a[1], [1.0, 0.0, 1.0]])
     post = Any[[1.0, 2.0, 1.0]]
     masks = Any[[2, 3], [2, 3]]
     live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, post), a, b, a)
@@ -1076,4 +1078,42 @@ end
     live, all_changed, changed = TR.locate_trial_changes(loc, masks, (a, b), a, a, b)
     @test all_changed == [true]
     @test changed == [false]
+end
+
+# rust/earthsci-integrator/tests/regime_threshold_start.rs tests the same (D315).
+@testset "a start on a threshold" begin
+    flags = ["Box.on", "Box.along", "Box.back"]
+    rc = Dict(
+        "esm_integrator" => "0.1.0",
+        "model" => "model.esm",
+        "operators" => Dict("dyn" => Dict("select" => Dict("variables" => ["Box.$x" for x in "srzcqvw"]))),
+        "step" => Dict("dt" => 0.1),
+        "schedule" => Dict{String, Any}(
+            "id" => "trials",
+            "subcycle" => Dict("leaf" => "dyn", "alg" => "ROS2", "dt" => "step", "linsolve" => "dense_lu"),
+            "limits" => [Dict("max" => 0.05)],
+            "tolerance" => Dict{String, Any}("reltol" => 1.0e-6, "abstol" => 1.0e-8, "hold" => flags, "locate" => flags),
+        ),
+    )
+    for first_pair in (false, true), reuse in (nothing, "trial")
+        config = deepcopy(rc)
+        model = JSON.parsefile(joinpath(REPO, "tests", "conformance", "toys", "regime_threshold_start.esm"))
+        tol = config["schedule"]["tolerance"]
+        # Both D211 estimates exceed the cap, so the first pair spans q's return.
+        if first_pair
+            model["models"]["Box"]["variables"]["r"]["default"] = 1
+            tol["abstol"] = 1000
+        end
+        reuse === nothing || (tol["reuse_jacobian"] = reuse)
+        before = TT.locate_stats()[1]
+        run, pp, _ = _tt_run(config, model)
+        @test TT.locate_stats()[1] - before == 1
+        if first_pair
+            leaf = first(r for r in run.tape.records if r isa TT.LeafRecord)
+            @test abs(2 * leaf.dt - 0.04) < 1.0e-8
+        end
+        for (name, exact) in ("s" => 0.2, "r" => (first_pair ? 1.1 : 0.1), "z" => 0.0, "c" => 0.1, "w" => 0.04)
+            @test abs(only(_tt_values(run, pp, "Box.$name")) - exact) < 1.0e-8
+        end
+    end
 end

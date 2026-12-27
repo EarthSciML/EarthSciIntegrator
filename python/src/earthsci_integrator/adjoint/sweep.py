@@ -23,9 +23,11 @@ from ..host.driver import describe_failure
 from ..host.forcing import DeviceForcing
 from ..host.results import Checkpoint
 from ..operators.interface import no_document_fault
+from ..parts import Parts
 from ..problem import RunSpec
 from ..program.carry import (
     Carry,
+    MacroParts,
     SegmentInputs,
     SegmentProgram,
     initial_cursors,
@@ -38,9 +40,9 @@ from ..program.nodes import build_node
 from ..program.records import Kept
 from ..program.segment import build_segment, compile_segment
 from ..program.status import ReturnCode
-from ..schedule import LeafNode, walk
-from .equations import Cotangents
-from .nodes import ReverseCarry, ReverseFunction, ReverseInputs, build_reverse
+from ..schedule import StepOptions, walk
+from .equations import Cotangents, Unsolved
+from .nodes import LeafStep, ReverseCarry, ReverseFunction, ReverseInputs, build_reverse
 from .objective import adjoint_of
 from .steps import adjoint_method
 
@@ -73,7 +75,12 @@ def build_reverse_segment(
                 own = after.cotangents
                 more = inputs.outputs[row] * output_gradient
                 after = after._replace(cotangents=own._replace(u=own.u + more))
-            return root(after, interval, inputs)
+            if (parts := inputs.segment.parts) is None:
+                return root(after, interval, inputs)
+            own_part = MacroParts(*(entry[row] for entry in parts))
+            return root(
+                after, interval, inputs._replace(segment=inputs.segment._replace(parts=own_part))
+            )
 
         start = carry._replace(cursors=inputs.cursors)
         return lax.fori_loop(0, inputs.segment.macro_count, macro_step, start)
@@ -106,6 +113,14 @@ class SweepClock:
     clock: RunClock
     boundaries: np.ndarray
     """int64: the sweep's number for each macro-step boundary of the run."""
+    rows: MacroParts | None = None
+    """Which steps go on with the invocation of the one before, if the invocations of the leaf
+    that is the whole schedule begin with a solve."""
+
+    def parts(self, span: "Span", capacity: int) -> MacroParts | None:
+        """Return `SegmentInputs.parts` for a span."""
+        parts = Parts(clock=self.clock, first=self.boundaries, rows=self.rows)
+        return parts.of_call(span.first, span.last - span.first, capacity)
 
 
 def sweep_clock(clock: RunClock, context: BuildContext) -> SweepClock:
@@ -115,7 +130,7 @@ def sweep_clock(clock: RunClock, context: BuildContext) -> SweepClock:
     then begin and end anywhere, however many steps the run took in one macro step, and every
     output time is the end of a macro step.
     """
-    if not isinstance(context.config.schedule, LeafNode):
+    if not isinstance(context.config.schedule, StepOptions):
         return SweepClock(clock=clock, boundaries=np.arange(clock.macro.count + 1))
     (leaf,) = clock.leaves
     count = leaf.t.size
@@ -143,7 +158,19 @@ def sweep_clock(clock: RunClock, context: BuildContext) -> SweepClock:
         output_inside=np.zeros(clock.output_times.size, bool),
         changes=np.empty(0),
     )
-    return SweepClock(clock=own, boundaries=leaf.first_step)
+    rows = None
+    if context.initializations:
+        as_array: Any = np.asarray
+        none = as_array(np.zeros(count, bool))
+        rows = MacroParts(
+            continues=as_array(~np.isin(np.arange(count), leaf.first_step)),
+            ends=as_array(np.ones(count, bool)),
+            macro_dt=as_array(np.diff(bounds)),
+            taken=as_array(np.zeros(count, np.int32)),
+            changes=none,
+            keeps_mode=none,
+        )
+    return SweepClock(clock=own, boundaries=leaf.first_step, rows=rows)
 
 
 def plan_spans(
@@ -197,7 +224,7 @@ class Sweep:
                 jax.ShapeDtypeStruct((context.positions(node).size,), spec.problem.u0.dtype)
             )
             for node in walk(spec.config.schedule)
-            if isinstance(node, LeafNode)
+            if isinstance(node, StepOptions)
         )
         self._replay_program: SegmentProgram | None = None
         self._reverse_program: ReverseProgram | None = None
@@ -225,7 +252,7 @@ class Sweep:
     def begin(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> None:
         """Divide a run into spans. A sweep serves one run."""
         times = sweep_clock(clock, self.context)
-        self.clock, count = times.clock, times.clock.macro.count
+        self._times, self.clock, count = times, times.clock, times.clock.macro.count
         self._longest = self._longest_span()
         kept = kept_boundaries(self.context.config, True, clock.macro.count)
         # Made one at a time when they are needed, because a run can have very many.
@@ -241,18 +268,31 @@ class Sweep:
     def cotangents(self, u: np.ndarray) -> ReverseCarry:
         """Return what `take_back` is given, for the cotangent `u` of the model state."""
         zeros = jnp.zeros(self.context.problem.p.size)
-        own = Cotangents(jnp.asarray(u), zeros, no_document_fault(), jnp.bool_(False))
-        carry = ReverseCarry(own, initial_cursors(self.context))
+        own = Cotangents(jnp.asarray(u), zeros, no_document_fault(), jnp.int32(Unsolved.NONE))
+        nowhere = LeafStep(jnp.int32(-1), jnp.float64(0.0), jnp.float64(0.0))
+        carry = ReverseCarry(own, initial_cursors(self.context), nowhere)
         return _on_device(carry, self.context.options.device)
 
     def on_host(self, carry: ReverseCarry) -> Cotangents:
         """Return the cotangents of a carry, or raise `RunError` if they mean nothing."""
-        made = jax.device_get(carry.cotangents)
+        made, step = jax.device_get((carry.cotangents, carry.unsolved_in))
+        if made.unsolved != Unsolved.NONE:
+            node = list(self.context.node_numbers)[int(step.node)]
+            what = (
+                "has a singular matrix"
+                if made.unsolved == Unsolved.SINGULAR
+                else "was not solved to its tolerance"
+            )
+            where = f"the step from t = {float(step.t)} of size {float(step.h)}"
+            if step.h == 0.0:
+                where = f"the solve for its unknowns at t = {float(step.t)}"
+            raise RunError(
+                f"a transposed linear system of the adjoint {what} in schedule node {node!r}, in "
+                f"{where}"
+            )
         if (check := int(made.fault.check)) >= 0:
             document = self.context.problem.documents[int(made.fault.document)]
             raise RunError(f"check {check} of document {document!r} failed in the adjoint")
-        if made.singular:
-            raise RunError("a matrix of the adjoint's linear systems is singular")
         return made
 
     def _longest_span(self) -> int:
@@ -336,7 +376,7 @@ class Sweep:
                 span.last - span.first,
                 capacity=self._longest,
                 forcing=self._forcing.of_call(start, end, backwards=True),
-            ),
+            )._replace(parts=self._times.parts(span, self._longest)),
             options.device,
         )
         if self._replay_program is None:

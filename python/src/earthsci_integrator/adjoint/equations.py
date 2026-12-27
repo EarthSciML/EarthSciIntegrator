@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from enum import IntEnum
 from itertools import compress
 from typing import Any, NamedTuple, Protocol
 
@@ -15,6 +16,16 @@ from ..operators.interface import AdjointOperator, DocumentFault, Evaluation, no
 from ..program.forcing import ForcingEpochs
 
 
+class Unsolved(IntEnum):
+    """Why a transposed linear system has no solution. The derivatives then mean nothing."""
+
+    NONE = 0
+    SINGULAR = 1
+    """Its matrix cannot be factored."""
+    MISSED = 2
+    """The solution that was found leaves too large a residual."""
+
+
 class Cotangents(NamedTuple):
     """The derivatives of the functional with respect to the state and to the parameters."""
 
@@ -23,9 +34,9 @@ class Cotangents(NamedTuple):
     p: jax.Array
     """f64: for every parameter. A step returns what it adds to them."""
     fault: DocumentFault
-    singular: jax.Array | bool = False
-    """bool: whether a transposed system had a matrix that cannot be factored. The derivatives
-    then mean nothing."""
+    unsolved: jax.Array | np.int32 = np.int32(Unsolved.NONE)
+    """int32: an `Unsolved`, for the first system without a solution. A check that failed before
+    it leaves it out."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -140,8 +151,20 @@ def combined(parts: Sequence[Cotangents], *others: jax.Array) -> Cotangents:
     """Return the sum of `others` and of cotangents, and the first fault among those."""
     fault = no_document_fault()
     by_u, by_p = sum(others, start=jnp.zeros_like(parts[0].u)), jnp.zeros_like(parts[0].p)
-    singular: jax.Array | bool = False
+    unsolved: jax.Array | np.int32 = np.int32(Unsolved.NONE)
     for part in parts:
         by_u, by_p = by_u + part.u, by_p + part.p
-        fault, singular = first_failed(fault, part.fault), singular | part.singular
-    return Cotangents(by_u, by_p, fault, singular)
+        unsolved = first_unsolved(fault, unsolved, part.unsolved)
+        fault = first_failed(fault, part.fault)
+    return Cotangents(by_u, by_p, fault, unsolved)
+
+
+def first_unsolved(
+    fault: DocumentFault, before: jax.Array | np.int32 | int, after: jax.Array | np.int32 | int
+) -> jax.Array:
+    """Return the first of two `Unsolved`, the second only if `fault`, which is from before it, has
+    no failed check. What follows a failure is not a failure of its own."""
+    found = jnp.where(jnp.asarray(before) != Unsolved.NONE, before, after)
+    return jnp.where(
+        (fault.check >= 0) & (jnp.asarray(before) == Unsolved.NONE), Unsolved.NONE, found
+    ).astype(jnp.int32)

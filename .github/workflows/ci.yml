@@ -154,6 +154,7 @@ jobs:
             Pkg.test(julia_args=`-O0`)'
         env:
           JULIA_NUM_THREADS: "4"
+          EARTHSCIINTEGRATOR_PARALLEL_PLANNER: "1"
           # Limit the compiled variants stored for each package.
           JULIA_MAX_NUM_PRECOMPILE_FILES: "3"
           # The directory uploaded below for the comparison with Rust.

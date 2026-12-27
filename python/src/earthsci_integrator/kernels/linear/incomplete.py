@@ -65,6 +65,11 @@ class IncompleteLU:
         x = _substitute(self._lower, factors.entries, b) / factors.pivots
         return _substitute(self._upper, factors.entries, x)
 
+    def solve_transposed(self, factors: IncompleteFactors, b: jax.Array) -> jax.Array:
+        """Return the solution x of Pᵀ x = b."""
+        x = _substitute(self._upper_transposed, factors.entries, b) / factors.pivots
+        return _substitute(self._lower_transposed, factors.entries, x)
+
     # The operations, worked out on the host
 
     @cached_property
@@ -96,26 +101,35 @@ class IncompleteLU:
 
     @cached_property
     def _lower(self) -> _Steps | None:
-        return self._substitution(ascending=True)
+        return self._substitution(self.layout.rows, self.layout.columns, ascending=True)
 
     @cached_property
     def _upper(self) -> _Steps | None:
-        return self._substitution(ascending=False)
+        return self._substitution(self.layout.rows, self.layout.columns, ascending=False)
 
-    def _substitution(self, *, ascending: bool) -> _Steps | None:
-        """Return the operations `x[row] -= entry * x[column]` of a triangular solve, whose
+    @cached_property
+    def _upper_transposed(self) -> _Steps | None:
+        return self._substitution(self.layout.columns, self.layout.rows, ascending=True)
+
+    @cached_property
+    def _lower_transposed(self) -> _Steps | None:
+        return self._substitution(self.layout.columns, self.layout.rows, ascending=False)
+
+    def _substitution(
+        self, targets: np.ndarray, sources: np.ndarray, *, ascending: bool
+    ) -> _Steps | None:
+        """Return the operations `x[target] -= entry * x[source]` of a triangular solve, whose
         unknowns are found in this order."""
-        rows, columns = self.layout.rows, self.layout.columns
-        own = np.flatnonzero(rows > columns if ascending else rows < columns)
-        own = own[np.argsort(columns[own] if ascending else -columns[own], kind="stable")]
+        own = np.flatnonzero(targets > sources if ascending else targets < sources)
+        own = own[np.argsort(sources[own] if ascending else -sources[own], kind="stable")]
         final = [0] * self.layout.block_size
         operations = []
-        for entry, row, column in zip(
-            own.tolist(), rows[own].tolist(), columns[own].tolist(), strict=True
+        for entry, target, source in zip(
+            own.tolist(), targets[own].tolist(), sources[own].tolist(), strict=True
         ):
-            step = final[column]
-            final[row] = max(final[row], step + 1)
-            operations.append((step, row, column, entry))
+            step = final[source]
+            final[target] = max(final[target], step + 1)
+            operations.append((step, target, source, entry))
         return _in_steps(operations, self.layout.block_size)
 
 
