@@ -250,14 +250,12 @@ end
                 @test reinterpret(UInt64, u) == reinterpret(UInt64, ESI.rebuild_initial(s, values, Dict()))
                 before = builds()
             end
-            # A parameter the build folded has the value it had there, or the
-            # state comes from a build with the run's.
-            fixed = Dict("M.k" => 2.0)
-            s.ic_program = ESI.InitialProgram(I.prog, I.ws, I.aux, I.names, I.p, fixed, I.from, I.at)
-            at(k) = ESI.evaluate_initial(s.ic_program, Dict{String, Any}("M.k" => k), s.ic_names, s.u0, 0.0)
-            @test at(2.0) == s.u0 && at(3.0) === nothing
-            @test ESI.initial_with_defaults(s, Dict{String, Any}("M.k" => 3.0), Dict())[s.dofs["M.y"]] == [6.0]
-            @test builds() == before + 1
+            # The validated buffer persists with its document value across runs.
+            ESI.serve_run!(s, Dict("M.a" => [7, 9]))
+            buf = s.flat_array_defaults["M.a"]
+            @test buf === s.pp.arrays["M.a"].values
+            @test ESI.serve_run!(s, Dict("M.k" => 4.0)).u0[s.dofs["M.x"]] == [7, 9]
+            @test s.flat_array_defaults["M.a"] === buf
             # A program that fails gives no run, though a build succeeds.
             s.ic_program = ESI.InitialProgram(I.prog, nothing, I.aux, I.names, I.p, I.fixed, I.from, I.at)
             @test_throws r"program of the `ic` equations failed \(.*MethodError.*gave a state; the run does not take it"s ESI.serve_run!(
@@ -270,6 +268,24 @@ end
             mv(fresh.initial_path, joinpath(dir, "initial.esm"))
             run = ESI.serve_run!(fresh, Dict("M.k" => 4.0))
             @test run.u0[fresh.dofs["M.y"]] == [8.0]
+        end
+    end
+    @testset "partial initial equations preserve the uncovered default" begin
+        mktempdir() do dir
+            a = [1.0, 2.0, 3.0]
+            doc = model(2.0, a)
+            doc["index_sets"]["cell"]["size"] = 3
+            m = doc["models"]["M"]
+            m["variables"]["x"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => -1.0)
+            m["equations"][2]["rhs"] = Dict(
+                "op" => "faq", "args" => Any[], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 2]),
+                "expr" => Dict("op" => "index", "args" => ["M.a", "i"])
+            )
+            s = ESI.PlanServer(planned(dir, 2.0, a; doc))
+            values = Dict("M.a" => [4, 5, 6])
+            u = ESI.serve_run!(s, values).u0
+            @test u == ESI.rebuild_initial(s, values, Dict())
+            @test u[s.dofs["M.x"]] == [4, 5, -1]
         end
     end
     @testset "states without initial values are seeded before rebuilding" begin
@@ -594,6 +610,28 @@ end
         @test_throws r"M\.offset is baked" ESI.serve_run!(s, Dict("M.offset" => 1.0))
         run = ESI.serve_run!(s, Dict("M.offset" => 0.0, "M.rate" => 2.0))
         @test run.u[s.dofs["M.acc"]] == [4.0, 16.0]
+
+        # The initial program also folds the join key. Exercise initialization
+        # directly because the operator itself rejects changes to the offset.
+        # State the equality in the summand too, since the IC evaluator
+        # iterates all rows while the compiled join visits matching rows.
+        equations = doc["models"]["M"]["equations"]
+        total = equations[3]["rhs"]
+        product = total["expr"]
+        match_key = Dict("op" => "==", "args" => product["args"][2:3])
+        total["expr"] = Dict("op" => "ifelse", "args" => Any[match_key, product, 0])
+        push!(equations, Dict("lhs" => Dict("op" => "ic", "args" => ["acc"]), "rhs" => "total"))
+        write(joinpath(dir, "model.esm"), JSON.json(doc))
+        ic_dir = joinpath(dir, "ic-plan")
+        ESI.write_plan(ESI.plan(rc), ic_dir)
+        server = ESI.PlanServer(ic_dir)
+        initial(offset) = ESI.initial_with_defaults(server, Dict("M.offset" => offset), Dict())
+        @test initial(0.0) == server.u0
+        @test server.ic_program.fixed["M.offset"] == 0.0
+        builds() = count(b -> b.label == "initial state", pass_builds(server.pp))
+        before = builds()
+        @test initial(1.0)[server.dofs["M.acc"]] == [8.0, 0.0]
+        @test builds() == before + 1
     end
 end
 

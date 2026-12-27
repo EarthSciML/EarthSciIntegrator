@@ -40,6 +40,7 @@ mutable struct PlanServer
     # first needs it: `missing` before, `nothing` when it could not be built.
     ic_program::Any
     array_defaults::Dict{String, Any}
+    flat_array_defaults::Dict{String, Vector{Float64}}
     initial_seconds::Float64   # the last run's time to make its initial state
     # The array parameters the host named (D265), or `nothing`: every one.
     named::Union{Nothing, Set{String}}
@@ -108,7 +109,7 @@ function PlanServer(
     pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames) if named === nothing || !occursin('[', x))
     return PlanServer(
         run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, input, projection_fired, unset_initial, ic_names, ic_forcing, missing,
-        Dict{String, Any}(), 0.0, named
+        Dict{String, Any}(), Dict{String, Vector{Float64}}(), 0.0, named
     )
 end
 
@@ -190,10 +191,21 @@ function initial_program(s::PlanServer)
     flat = s.initial_input isa EarthSciAST.PreparedRun ? s.initial_input.flat : s.initial_input
     (flat isa EarthSciAST.FlattenedSystem && isempty(flat.initialization_equations)) || return nothing
     targets = Set{String}(first.(flat.field_ics))
+    length(targets) == length(flat.field_ics) || return nothing
     defined = Set{String}(n for n in (defined_name(eq.lhs) for eq in flat.equations) if n !== nothing)
     all(n -> haskey(flat.state_variables, n) && haskey(s.dofs, n) && !(n in defined), targets) || return nothing
     equations = EarthSciAST.Equation[eq for eq in flat.equations if defined_name(eq.lhs) !== nothing]
     for (n, rhs) in flat.field_ics
+        # A partial faq leaves the other cells at their seeds. A derivative
+        # writes the whole state, so let the initialization build handle it.
+        if rhs isa EarthSciAST.OpExpr && rhs.op == "faq"
+            rhs.filter === nothing || return nothing
+            ranges = EarthSciAST._ranges_dict(rhs)
+            for (idx, extent) in zip(EarthSciAST._output_idx_strings(rhs), s.pp.layout.extents[n])
+                r = get(ranges, idx, nothing)
+                r isa AbstractVector && !(r == [1, extent] || r == [1, 1, extent]) && return nothing
+            end
+        end
         lhs = EarthSciAST.expression_from_json(Dict{String, Any}("op" => "D", "args" => Any[n], "wrt" => "t"))
         push!(equations, EarthSciAST.Equation(lhs, rhs))
     end
@@ -230,21 +242,20 @@ function initial_program(s::PlanServer)
 end
 
 """
-    evaluate_initial(I::InitialProgram, defaults, ic_names, u0, t) -> Union{Nothing, Vector{Float64}}
+    evaluate_initial(I::InitialProgram, buffers, ic_names, u0, t) -> Union{Nothing, Vector{Float64}}
 
 The plan's initial state `u0` with its `ic` equations evaluated at the run's
-`defaults` and start `t`; `nothing` when a value the equations read is one the
+`buffers` of flat values and start `t`; `nothing` when a value the equations read is one the
 program does not take at a call.
 """
-function evaluate_initial(I::InitialProgram, defaults, ic_names, u0, t)
+function evaluate_initial(I::InitialProgram, buffers, ic_names, u0, t)
     p = copy(I.p)
     fs = EarthSciAST.default_forcing_set(I.prog)
     bufs = collect(fs.bufs)
     slots = Dict{String, Int}(x.name => i for (i, x) in enumerate(EarthSciAST.forcing_slots(I.prog)))
     index = Dict{String, Int}(n => i for (i, n) in enumerate(I.names))
-    for (n, value) in defaults
+    for (n, x) in buffers
         n in ic_names || continue
-        _, x = flatten_default(value)
         if haskey(slots, n)
             length(x) == length(bufs[slots[n]]) || return nothing
             bufs[slots[n]] = x
@@ -294,7 +305,10 @@ can read parameters but cannot read states. When an IC equation reads data,
 rebuild from the edited document with providers.
 The IC dependencies are found when the plan is loaded.
 """
-function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
+function initial_with_defaults(
+        s::PlanServer, defaults::AbstractDict, given,
+        buffers = Dict(n => last(flatten_default(v)) for (n, v) in defaults if n in s.ic_names)
+    )
     if isempty(defaults) || !any(in(s.ic_names), keys(defaults))
         u = copy(s.u0)
         validate_serve_initial!(s, u, given)
@@ -308,7 +322,7 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
     end
     u = try
         s.ic_program === missing && (s.ic_program = initial_program(s))
-        s.ic_program === nothing ? nothing : evaluate_initial(s.ic_program, defaults, s.ic_names, s.u0, s.run.tspan[1])
+        s.ic_program === nothing ? nothing : evaluate_initial(s.ic_program, buffers, s.ic_names, s.u0, s.run.tspan[1])
     catch e
         e isa InterruptException && rethrow()
         rebuild_initial(s, defaults, given)
@@ -377,6 +391,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     arrays = Dict{String, Tuple{UnitRange{Int}, Vector{Float64}, Any}}()
     stored = Dict{String, Tuple{Vector{Float64}, Any}}()
     given = Dict{String, Vector{Float64}}()
+    buffers = copy(s.flat_array_defaults)
     for (name, value) in values
         name = String(name)
         shape, x = try
@@ -385,6 +400,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
             e isa ConfigError || rethrow()
             throw(ConfigError("$name: $(e.msg)"))
         end
+        buffers[name] = x
         if haskey(s.dofs, name)
             length(x) == length(s.dofs[name]) ||
                 throw(ConfigError("$name: $(length(x)) values for $(length(s.dofs[name])) elements"))
@@ -429,7 +445,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
     t0 = time()
-    u = initial_with_defaults(s, defaults, given)
+    u = initial_with_defaults(s, defaults, given, buffers)
     s.initial_seconds = time() - t0
     for (name, x) in given
         u[s.dofs[name]] = x
@@ -468,9 +484,11 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     for (name, (r, x, value)) in arrays
         s.p[r] = x
         s.array_defaults[name] = value
+        s.flat_array_defaults[name] = x
     end
     for (name, (_, value)) in stored
         s.array_defaults[name] = value
+        s.flat_array_defaults[name] = s.pp.arrays[name].values
     end
     run.u0 = u
     run.p = p
