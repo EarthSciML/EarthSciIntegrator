@@ -183,6 +183,9 @@ class RunOptions:
     correct_stages: Callable[..., Any] | None = None
     """A `kernels.newton.StageCorrection` for every implicit stage. It is for the checks of a
     gradient, and a run has none."""
+    correct_solves: Callable[..., Any] | None = None
+    """A `kernels.linearized.SolveCorrection` for every linear system of a leaf that is solved by
+    iteration or with factors in single precision, for the same checks."""
 
 
 @dataclass(frozen=True, kw_only=True)

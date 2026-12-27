@@ -2,22 +2,34 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from ..kernels.explicit import first_failed
+from ..kernels.linear import LeafGMRES, shifted
+from ..kernels.linear.rows import BlockLayout, meets_transposed
 from ..kernels.linearized import of_differential_rows
+from ..kernels.newton import KAPPA
 from ..kernels.sums import add_up
-from ..operators.interface import no_document_fault
+from ..operators.interface import DecoupledLayout
 from ..program.linearization import Linearization
 from ..tableau import Tableau
 from ..time_arithmetic import stage_time
-from .equations import AdjointEquations, Cotangents, combined, state_shapes
+from .equations import (
+    AdjointEquations,
+    Cotangents,
+    Unsolved,
+    combined,
+    first_unsolved,
+    state_shapes,
+)
 from .stages import Number, Stages
 
-type _Solve = Callable[[jax.Array], jax.Array]
+type _Solve = Callable[[jax.Array], tuple[jax.Array, jax.Array]]
+"""Returns the solution for a right-hand side, and an `Unsolved`."""
 
 
 def transposed_solver(
@@ -26,19 +38,46 @@ def transposed_solver(
     u: jax.Array,
     t: jax.Array,
     sigma: jax.Array,
+    *,
+    of_stage: bool = False,
 ) -> tuple[_Solve, Cotangents]:
     """Factor M = sigma I - J, with the Jacobian at the leaf's states `u` and the time `t`.
 
     Returns the solution of Mᵀ x = b as a function of b, and cotangents of zero with the failed
     check of the Jacobian and whether the matrix is singular.
+
+    `gmres` solves to its own tolerance. With `of_stage` the system is that of a converged
+    implicit stage, which is solved at least as tightly as Newton's method solved the stage
+    (spec/adjoint.md §4.3): then no relative residual may be above `KAPPA`, for `gmres` and for
+    factors in single precision, whose residual is taken in f64 for each block.
     """
     linear = linearization.at_step(equations.place, equations.p, equations.forcing)
     jacobian = linear.jac(u, t)
-    factors, usable = linear.factor(jacobian.value, sigma)
+    matrix, solver = shifted(linear.layout, jacobian.value, sigma, linear.algebraic), linear.solver
+    if isinstance(solver, LeafGMRES) and of_stage:
+        solver = solver.at_most(KAPPA)
+    factors, usable = solver.factor(matrix)
+    singular = jnp.where(jnp.all(usable), Unsolved.NONE, Unsolved.SINGULAR)
     nothing = Cotangents(
-        jnp.zeros_like(u), jnp.zeros_like(equations.p), jacobian.fault, ~jnp.all(usable)
+        jnp.zeros_like(u),
+        jnp.zeros_like(equations.p),
+        jacobian.fault,
+        first_unsolved(jacobian.fault, Unsolved.NONE, singular),
     )
-    return lambda b: linear.solver.solve_transposed(factors, b), nothing
+
+    def solve(b: jax.Array) -> tuple[jax.Array, jax.Array]:
+        met: jax.Array | bool = True
+        if isinstance(solver, LeafGMRES):
+            x, _, met = solver.attempt(factors, b, transposed=True)
+        else:
+            x = solver.solve_transposed(factors, b)
+            if linearization.low_precision and of_stage:
+                met = meets_transposed(
+                    cast(BlockLayout | DecoupledLayout, linear.layout), matrix, x, b, KAPPA
+                )
+        return x, jnp.where(jnp.all(jnp.asarray(met)), Unsolved.NONE, Unsolved.MISSED)
+
+    return solve, nothing
 
 
 @dataclass(frozen=True)
@@ -97,7 +136,7 @@ class RosenbrockAdjoint:
             integral[i] = gamma * (b[i] + coupled)
 
         def stage(i: Number, done: tuple) -> tuple:
-            of_state, of_rhs, of_parameters, fault = done
+            of_state, of_rhs, of_parameters, fault, unsolved = done
             direct = stages.scaled(tuple(integral), i, h, equations.integrand)
             of_slope = [
                 *stages.scaled(b, i, 1.0, w),
@@ -108,27 +147,28 @@ class RosenbrockAdjoint:
                 ),
                 *direct,
             ]
-            mu = solve(add_up(of_slope))
+            mu, missed = solve(add_up(of_slope))
             made = equations.vjp(states[i], times[i], mu)
             return (
                 stages.put(of_state, i, add_up([made.u, *direct])),
                 stages.put(of_rhs, i, mu),
                 stages.put(of_parameters, i, made.p),
                 first_failed(fault, made.fault),
+                first_unsolved(fault, unsolved, missed),
             )
 
         none = stages.none(w)
-        start = none, none, stages.none(equations.p), no_document_fault()
-        of_state, of_rhs, of_parameters, fault = stages.backwards(stage, start)
+        start = none, none, stages.none(equations.p), matrix.fault, matrix.unsolved
+        of_state, of_rhs, of_parameters, fault, unsolved = stages.backwards(stage, start)
         mu = stages.stacked(of_rhs)
         parts = [
-            Cotangents(stages.total(of_state), stages.total(of_parameters), fault),
+            Cotangents(stages.total(of_state), stages.total(of_parameters), fault, unsolved),
             equations.of_jacobian(states[0], t, mu, slopes[np.array(stages.used)]),
         ]
         if any(d):
             weights = h * np.array(d)[np.array(stages.used)]
             parts.append(equations.of_time_derivative(states[0], t, weights @ mu))
-        return combined([matrix, *parts], w)
+        return combined(parts, w)
 
     def _rosenbrock23(
         self,
@@ -146,11 +186,15 @@ class RosenbrockAdjoint:
         # The second solution alone carries the integral's cotangent: that of the first is zero.
         direct = [] if equations.integrand is None else [h * equations.integrand]
         of_k2 = h * w
-        mu2 = solve(add_up([of_k2, *(size * x for x in direct)])) * sigma
+        mu2, missed = solve(add_up([of_k2, *(size * x for x in direct)]))
+        mu2 = mu2 * sigma
+        matrix = matrix._replace(unsolved=first_unsolved(matrix.fault, matrix.unsolved, missed))
         second = equations.vjp(states[1], t + h / 2.0, mu2)
         second = second._replace(u=add_up([second.u, *direct]))
-        mu1 = solve((of_k2 - mu2) + (h / 2.0) * second.u) * sigma
+        mu1, missed = solve((of_k2 - mu2) + (h / 2.0) * second.u)
+        mu1 = mu1 * sigma
         first = equations.vjp(states[0], t, mu1)
+        first = first._replace(unsolved=first_unsolved(second.fault, Unsolved.NONE, missed))
         vectors = size * jnp.stack([slopes[0], slopes[1] - slopes[0]])
         jacobian = equations.of_jacobian(states[0], t, jnp.stack([mu1, mu2]), vectors)
         time = equations.of_time_derivative(states[0], t, size * mu1)

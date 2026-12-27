@@ -937,18 +937,20 @@ NOT_IMPLEMENTED = [
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
     ("jacobian 'ad'", parse_node({**ROSENBROCK, "jacobian": "ad"})),
     *(
-        (
-            f"linsolve {kind!r} of a leaf (the specification gives no algorithm for it there)",
-            parse_node({**ROSENBROCK, "linsolve": kind}),
-        )
-        for kind in ("gmres", "bicgstab", "block_tridiagonal", "matrix_free")
+        (f"linsolve {kind!r}", parse_node({**ROSENBROCK, "linsolve": kind}))
+        for kind in ("bicgstab", "block_tridiagonal", "matrix_free")
     ),
     *(
         (
-            f"refine above 0 of linsolve {kind!r} (it needs low-precision factors, M5)",
-            parse_node({**ROSENBROCK, "linsolve": {kind: {"refine": 2}}}),
+            f"linsolve 'gmres' with {option} {name!r}",
+            parse_node({**ROSENBROCK, "linsolve": {"gmres": {option: name}}}),
         )
-        for kind in ("block_lu", "sparse_block_lu")
+        for option in ("precond", "fallback")
+        for name in ("asm_lu", "column_bjacobi")
+    ),
+    (
+        "linsolve 'sparse_block_lu' with iterative refinement",
+        parse_node({**ROSENBROCK, "linsolve": {"sparse_block_lu": {"refine": 2}}}),
     ),
     (
         "dt_scope 'cell' of a leaf that chooses its own steps",
@@ -973,6 +975,26 @@ def test_the_table_agrees_with_the_functions_that_build_a_node(construct, node):
         assert (error.value.construct, error.value.node) == (construct, node.id)
 
 
+@pytest.mark.parametrize(
+    ("kind", "factors", "construct"),
+    [
+        ("gmres", "f64", "linsolve 'gmres' of a coupled node"),
+        ("block_lu", "f32", "factors in f32 of a coupled node"),
+    ],
+)
+def test_solvers_of_leaves_that_a_coupled_node_does_not_have(kind, factors, construct):
+    linsolve = LinsolveSpec(kind=kind)
+    node = CoupledNode(id="n", operators=("a",), alg="Rosenbrock23", dt=1.0, linsolve=linsolve)
+    context = context_of(problem(), node, precision={"n": PrecisionRoles(factors=factors)})
+    for refuse in (
+        lambda: require_supported(context.config),
+        lambda: build_node(node, context),
+    ):
+        with pytest.raises(UnsupportedError) as error:
+            refuse()
+        assert (error.value.construct, error.value.node) == (construct, "n")
+
+
 def test_a_low_precision_is_not_supported():
     for precision in (
         {"default": PrecisionRoles(state="f32")},
@@ -987,16 +1009,37 @@ def test_a_low_precision_is_not_supported():
                 refuse()
 
 
-@pytest.mark.parametrize("factors", ["f16", "bf16", "f32"])
-def test_factors_below_f64_are_not_supported(factors):
-    node = parse_node({"leaf": "a", "alg": "Rosenbrock23", "dt": 1, "linsolve": "block_lu"})
+@pytest.mark.parametrize(
+    ("kind", "factors", "construct"),
+    [
+        ("block_lu", "f16", "factors in f16"),
+        ("block_lu", "bf16", "factors in bf16"),
+        *((kind, "f32", f"factors in f32 of linsolve {kind!r}") for kind in ("dense_lu", "gmres")),
+    ],
+)
+def test_only_the_factors_of_block_lu_have_a_low_precision(kind, factors, construct):
+    node = parse_node({"leaf": "a", "alg": "Rosenbrock23", "dt": 1, "linsolve": kind})
     context = context_of(problem(), node, precision={node.id: PrecisionRoles(factors=factors)})
     for refuse in (
         lambda: require_supported(context.config),
         lambda: build_node(node, context),
     ):
-        with pytest.raises(UnsupportedError, match=r"factors below f64 .*low-precision.*M5"):
+        with pytest.raises(UnsupportedError) as error:
             refuse()
+        assert error.value.construct == construct
+
+
+def test_an_explicit_method_has_no_factors_in_f32():
+    node = parse_node(LEAF)
+    context = context_of(problem(), node, precision={node.id: PrecisionRoles(factors="f32")})
+    with pytest.raises(UnsupportedError, match="factors in f32 of a method without a matrix"):
+        require_supported(context.config)
+
+
+def test_factors_of_block_lu_in_f32_are_supported():
+    node = parse_node({"leaf": "a", "alg": "Rosenbrock23", "dt": 1, "linsolve": "block_lu"})
+    precision = {node.id: PrecisionRoles(factors="f32")}
+    require_supported(context_of(problem(), node, precision=precision).config)
 
 
 @pytest.mark.parametrize("role", ["jacobian", "factors"])

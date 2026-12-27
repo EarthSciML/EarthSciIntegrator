@@ -29,8 +29,10 @@ from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
 from .program.initialization import (
     FROZEN_OF_COUPLED,
+    GMRES_OF_COUPLED,
     UNKNOWNS_WITHOUT_MACRO_STEP,
     check_coupled,
+    solved_by_gmres,
     takes_the_macro_steps,
 )
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
@@ -1040,6 +1042,7 @@ _NOT_SUPPORTED: tuple[
         UNKNOWNS_WITHOUT_MACRO_STEP,
         lambda node, config: takes_the_macro_steps(node, config.step),
     ),
+    (CoupledNode, GMRES_OF_COUPLED, lambda node, _: solved_by_gmres(node)),
     (
         SubcycleNode,
         "a subcycle with tolerance.locate",

@@ -93,6 +93,9 @@ def rosenbrock_step(
     factors, usable = linear.factor(jacobian.value, jnp.float64(1.0) / (h * gamma))
     usable = jnp.all(usable)
 
+    if linear.may_miss:
+        f = _unchecked_at_nan(f)
+
     def solve(b: jax.Array) -> jax.Array:
         return linear.solve(factors, b)
 
@@ -115,6 +118,21 @@ def rosenbrock_step(
         finite=jnp.all(jnp.isfinite(new)),
         fault=first_failed(fault, in_stages),
     )
+
+
+def _unchecked_at_nan(f: RightHandSide) -> RightHandSide:
+    """Return `f` without the checks that fail at a state with a NaN.
+
+    Such a state follows from a linear solve that missed its tolerance, which rejects the attempt
+    and does not end the run (spec/methods.md §4.5).
+    """
+
+    def evaluated(u: jax.Array, t: jax.Array) -> Evaluation:
+        value, fault = f(u, t)
+        check = jnp.where(jnp.any(jnp.isnan(u)), -1, fault.check)
+        return Evaluation(value, fault._replace(check=check))
+
+    return evaluated
 
 
 def _transformed(

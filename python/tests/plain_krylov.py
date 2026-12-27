@@ -33,9 +33,10 @@ def plain_ilu0(matrix, entries=None):
     return a
 
 
-def plain_ilu0_solve(factors, b):
+def plain_ilu0_solve(factors, b, *, transposed=False):
     lower, upper = np.tril(factors, -1) + np.eye(len(b)), np.triu(factors)
-    return np.linalg.solve(upper, np.linalg.solve(lower, b))
+    first, second = (upper.T, lower.T) if transposed else (lower, upper)
+    return np.linalg.solve(second, np.linalg.solve(first, b))
 
 
 def plain_gmres(matrix, b, precondition, tolerance, *, restart=None, maxiter=None):

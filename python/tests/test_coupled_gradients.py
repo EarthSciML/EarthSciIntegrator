@@ -8,16 +8,19 @@ and of the first solve.
 
 from dataclasses import replace
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from algebraic_problem import METHODS, algebraic_problem, by_cell
 from algebraic_problem import coupled as node_of
-from earthsci_integrator import UnsupportedError, gradient
+from earthsci_integrator import RunError, UnsupportedError, gradient, run
+from earthsci_integrator.adjoint import prepare
 from earthsci_integrator.conformance.adjoint_checks import (
     dot_product_mismatch,
     finite_difference_error,
 )
+from earthsci_integrator.host.replay import clock_of_run
 from earthsci_integrator.schedule import Control, ScaleParameter, SubcycleNode
 from plain_adjoint import EPSILONS, differentiating
 from plain_run import spec_of
@@ -114,3 +117,32 @@ def test_a_first_solve_that_changes_a_parameter_is_refused():
     node = coupled("TRBDF2")
     recover = (ScaleParameter(name="s", by=2.0, max=2),)
     refused("scale_param", replace(node, initialize=replace(node.initialize, recover=recover)))
+
+
+@pytest.mark.parametrize(
+    ("whole", "where"),
+    [
+        (True, "the step from t = 0.75 of size 0.25"),
+        (False, "the solve for its unknowns at t = 0.75"),
+    ],
+)
+def test_a_transposed_system_without_a_solution_names_its_node_and_place(whole, where):
+    """The run is that of an equation whose Jacobian the reverse sweep then finds changed. Without
+    any entry the matrix of a step is singular. Without those of the unknowns, only that of the
+    solve before the steps is."""
+    spec, sweep, *_ = prepare(differentiated(coupled("TRBDF2", dt=0.25)))
+    forward = run(spec)
+    sweep.begin(clock_of_run(spec, forward.tape), forward.checkpoints)
+    replayed = next(sweep.backwards())
+    equation = spec.problem.operators["g"]
+    jac, z = equation.jac, equation.writes
+
+    def changed(*arguments):
+        made = jac(*arguments)
+        value = jnp.zeros_like(made.value) if whole else made.value.at[np.ix_(z, z)].set(0.0)
+        return made._replace(value=value)
+
+    equation.jac = changed
+    carry = sweep.take_back(sweep.cotangents(np.ones(spec.problem.u0.size)), replayed)
+    with pytest.raises(RunError, match=f"singular matrix in schedule node 'root', in {where}"):
+        sweep.on_host(carry)

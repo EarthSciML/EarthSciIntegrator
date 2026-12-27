@@ -30,6 +30,7 @@ UNKNOWNS_WITHOUT_MACRO_STEP = (
     "does not say whether each of its steps makes the unknowns consistent)"
 )
 """What a node with this construct is refused with. See `takes_the_macro_steps`."""
+GMRES_OF_COUPLED = "linsolve 'gmres' of a coupled node"
 
 type Initialization = Callable[[Carry, Local, Interval, SegmentInputs], Carry]
 
@@ -37,6 +38,12 @@ type Initialization = Callable[[Carry, Local, Interval, SegmentInputs], Carry]
 def takes_the_macro_steps(node: CoupledNode, step: MacroStep) -> bool:
     """Whether the node has unknowns and its own steps are the macro steps (spec/run-config.md §5)."""
     return node.initialization is not None and step.dt is None and not step.limits
+
+
+def solved_by_gmres(node: CoupledNode) -> bool:
+    """Whether the node's steps would solve by `gmres`, which is not among the solvers of
+    spec/methods.md §14.5."""
+    return node.linsolve is not None and node.linsolve.kind == "gmres"
 
 
 def check_coupled(node: CoupledNode, problem: Problem) -> None:

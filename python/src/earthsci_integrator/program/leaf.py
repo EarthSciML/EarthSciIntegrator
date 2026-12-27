@@ -49,8 +49,10 @@ from .carry import (
 from .context import BuildContext
 from .initialization import (
     FROZEN_OF_COUPLED,
+    GMRES_OF_COUPLED,
     UNKNOWNS_WITHOUT_MACRO_STEP,
     build_initialization,
+    solved_by_gmres,
     takes_the_macro_steps,
 )
 from .integrands import Integrand
@@ -1028,10 +1030,11 @@ def _refuse_unsupported(node: StepOptions, context: BuildContext) -> None:
         UNKNOWNS_WITHOUT_MACRO_STEP: (
             isinstance(node, CoupledNode) and takes_the_macro_steps(node, context.config.step)
         ),
+        GMRES_OF_COUPLED: isinstance(node, CoupledNode) and solved_by_gmres(node),
     }
     for construct, applies in UNSUPPORTED_PRECISIONS:
         if applies(node, context.config.precision):
-            raise UnsupportedError(construct, node.id)
+            raise UnsupportedError(construct.format(node), node.id)
     for construct, present in refused.items():
         if present:
             raise UnsupportedError(construct, node.id)

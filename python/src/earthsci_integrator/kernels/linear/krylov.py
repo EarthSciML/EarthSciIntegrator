@@ -1,17 +1,20 @@
-"""Restarted GMRES with right preconditioning (spec/methods.md §15.3)."""
+"""Restarted GMRES with right preconditioning (spec/methods.md §15.3), and as the linear solver of
+a leaf (§4.5)."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from ...operators.interface import SparseBlockLayout
 from ...schedule import LinsolveSpec
 from .incomplete import IncompleteLU
-from .rows import BlockLayout, product
+from .rows import BlockLayout, product, product_transposed
 
 type _Map = Callable[[jax.Array], jax.Array]
 type _Three = tuple[jax.Array, jax.Array, jax.Array]
@@ -27,6 +30,8 @@ class KrylovSolution(NamedTuple):
     x: jax.Array
     iterations: jax.Array
     """int32: over all cycles."""
+    converged: jax.Array
+    """Whether the residual met the tolerance, and the matrix did not turn out to be singular."""
 
 
 class _Cycle(NamedTuple):
@@ -44,12 +49,16 @@ class _Cycle(NamedTuple):
     """Its last element, whose magnitude is the norm of the residual."""
     length: jax.Array
     ended: jax.Array
+    singular: jax.Array
+    """Whether the last column has a zero on the diagonal. The matrix then is singular, whatever
+    `rest` says."""
 
 
 class _State(NamedTuple):
     x: jax.Array
     cycle: _Cycle
     iterations: jax.Array
+    converged: jax.Array
     ended: jax.Array
 
 
@@ -109,6 +118,7 @@ def gmres(
             length=j + 1,
             # Without a new vector, the solution in the space is exact unless A is singular.
             ended=~(jnp.abs(rest) > tolerance) | (beyond == 0) | ~jnp.isfinite(rest),
+            singular=radius == 0,
         )
 
     def run_cycle(state: _State) -> _State:
@@ -123,13 +133,16 @@ def gmres(
                 rest=size_of_r,
                 length=jnp.int32(0),
                 ended=~(size_of_r > tolerance) | ~jnp.isfinite(size_of_r),
+                singular=jnp.bool_(False),
             ),
         )
         x = state.x + precondition(_combination(cycle) @ cycle.basis)
+        x = jnp.where(cycle.length == 0, state.x, x)
         return _State(
             x=jnp.where(jnp.isfinite(size_of_r), x, jnp.nan),
             cycle=cycle,
             iterations=state.iterations + cycle.length,
+            converged=(jnp.abs(cycle.rest) <= tolerance) & ~cycle.singular,
             ended=cycle.ended,
         )
 
@@ -148,12 +161,14 @@ def gmres(
                 rest=jnp.zeros((), b.dtype),
                 length=jnp.int32(0),
                 ended=jnp.bool_(False),
+                singular=jnp.bool_(False),
             ),
             iterations=jnp.int32(0),
+            converged=jnp.bool_(False),
             ended=jnp.bool_(False),
         ),
     )
-    return KrylovSolution(end.x, end.iterations)
+    return KrylovSolution(end.x, end.iterations, end.converged)
 
 
 def _combination(cycle: _Cycle) -> jax.Array:
@@ -190,6 +205,9 @@ class Preconditioner(Protocol):
     def solve(self, factors: Any, b: jax.Array) -> jax.Array:
         """Return the solution x of P x = b."""
 
+    def solve_transposed(self, factors: Any, b: jax.Array) -> jax.Array:
+        """Return the solution x of Pᵀ x = b."""
+
 
 @dataclass(frozen=True)
 class Unpreconditioned:
@@ -200,6 +218,8 @@ class Unpreconditioned:
 
     def solve(self, factors: Any, b: jax.Array) -> jax.Array:
         return b
+
+    solve_transposed = solve
 
 
 @dataclass(frozen=True)
@@ -212,8 +232,10 @@ class DiagonalPreconditioner:
     def solve(self, factors: jax.Array, b: jax.Array) -> jax.Array:
         return b / factors
 
+    solve_transposed = solve
 
-# The solver
+
+# The solvers
 
 
 class KrylovFactors(NamedTuple):
@@ -256,14 +278,135 @@ class GMRES:
         factors, usable = self.preconditioner.factor(matrix)
         return KrylovFactors(matrix, factors), usable
 
-    def solve(self, factors: KrylovFactors, b: jax.Array, tolerance: jax.Array) -> KrylovSolution:
-        """Return the last iterate for A x = b, whether or not the norm of its residual came
-        down to `tolerance`."""
+    def solve(
+        self,
+        factors: KrylovFactors,
+        b: jax.Array,
+        tolerance: jax.Array,
+        *,
+        transposed: bool = False,
+    ) -> KrylovSolution:
+        """Return the last iterate for A x = b, or with `transposed` for Aᵀ x = b, whether or not
+        the norm of its residual came down to `tolerance`.
+
+        The transposed system has the transposed preconditioner, also applied on the right.
+        """
+        multiply = product_transposed if transposed else product
+        own = self.preconditioner
+        precondition = own.solve_transposed if transposed else own.solve
         return gmres(
-            lambda x: product(self.layout, factors.matrix, x),
-            lambda x: self.preconditioner.solve(factors.preconditioner, x),
+            lambda x: multiply(self.layout, factors.matrix, x),
+            lambda x: precondition(factors.preconditioner, x),
             b,
             tolerance=tolerance,
             restart=self.restart,
             maxiter=self.maxiter,
         )
+
+
+LEAF_RESTART = 30
+"""The iterations of a cycle on a leaf, where `restart` does not say."""
+
+LEAF_ITERATIONS = 300
+"""The iterations of a solve on a leaf over all its cycles, where `maxiter` does not say."""
+
+
+class _Attempt(NamedTuple):
+    """A matrix with one preconditioner."""
+
+    factors: KrylovFactors
+    usable: jax.Array
+    """bool[cells]: whether the preconditioner could be factored."""
+
+
+@dataclass(frozen=True, eq=False)
+class LeafGMRES:
+    """`gmres` of a leaf: a solver like the direct ones, whose solution is NaN where it was not
+    found (spec/methods.md §4.5).
+
+    Each cell of `layout` is a system of its own, with its own iterations and its own fallback.
+    """
+
+    layout: SparseBlockLayout
+    solvers: tuple[GMRES, ...]
+    """For one cell each. The second, if there is one, starts from zero in the cells in which the
+    first does not converge or cannot be used."""
+
+    @classmethod
+    def of(cls, spec: LinsolveSpec, layout: SparseBlockLayout) -> "LeafGMRES":
+        """Return the solver with the options of a leaf's `linsolve`."""
+        cell = SparseBlockLayout(np.arange(layout.block_size), 1, layout.rows, layout.columns)
+        first = replace(
+            spec,
+            restart=LEAF_RESTART if spec.restart is None else spec.restart,
+            maxiter=LEAF_ITERATIONS if spec.maxiter is None else spec.maxiter,
+        )
+        specs = [first]
+        if spec.fallback is not None:
+            specs.append(replace(first, precond=spec.fallback))
+        return cls(layout, tuple(GMRES.of(own, cell) for own in specs))
+
+    def at_most(self, limit: float) -> "LeafGMRES":
+        """Return the same with a relative tolerance of `limit`, unless its own is smaller."""
+        solvers = tuple(replace(own, rtol=min(own.rtol, limit)) for own in self.solvers)
+        return replace(self, solvers=solvers)
+
+    def factor(self, matrix: jax.Array) -> tuple[tuple[_Attempt, ...], jax.Array]:
+        """Factor the preconditioners, and say for each cell whether one can be used."""
+        cells = matrix.T[:, :, None]
+        made = tuple(_Attempt(*self._each(own.factor)(cells)) for own in self.solvers)
+        return made, jnp.any(jnp.stack([own.usable for own in made]), axis=0)
+
+    def solve(self, factors: tuple[_Attempt, ...], b: jax.Array) -> jax.Array:
+        """Return the solution x of A x = b, or NaN in the cells that miss the tolerance."""
+        return self.attempt(factors, b).x
+
+    def solve_transposed(self, factors: tuple[_Attempt, ...], b: jax.Array) -> jax.Array:
+        """Return the solution x of Aᵀ x = b, or NaN in the cells that miss the tolerance."""
+        return self.attempt(factors, b, transposed=True).x
+
+    def attempt(
+        self, factors: tuple[_Attempt, ...], b: jax.Array, *, transposed: bool = False
+    ) -> KrylovSolution:
+        """Return the same as `solve` or `solve_transposed`, with the iterations in each cell,
+        those of the fallback included, and whether it converged."""
+        by_cell = b.reshape(self.layout.block_size, self.layout.cells).T
+
+        def run(own: GMRES, attempt: _Attempt, needed: jax.Array) -> KrylovSolution:
+            def cell(
+                factors: KrylovFactors, usable: jax.Array, needed: jax.Array, b: jax.Array
+            ) -> KrylovSolution:
+                # A zero right-hand side takes no iteration.
+                right = jnp.where(usable & needed, b, 0.0)
+                found = own.solve(factors, right, own.rtol * _norm(right), transposed=transposed)
+                return found._replace(converged=found.converged & usable)
+
+            return self._each(cell)(*attempt, needed, by_cell)
+
+        found = run(self.solvers[0], factors[0], jnp.ones(self.layout.cells, bool))
+        for own, attempt in zip(self.solvers[1:], factors[1:], strict=True):
+            missed = ~found.converged
+            again = lax.cond(
+                jnp.any(missed), partial(run, own, attempt, missed), lambda found=found: found
+            )
+            found = KrylovSolution(
+                x=jnp.where(missed[:, None], again.x, found.x),
+                iterations=found.iterations + jnp.where(missed, again.iterations, 0),
+                converged=found.converged | again.converged,
+            )
+        x = jnp.where(found.converged[:, None], found.x, jnp.nan)
+        return found._replace(x=x.T.reshape(b.shape))
+
+    def _each[**P, T](self, function: Callable[P, T]) -> Callable[P, T]:
+        """Return a function that applies `function` to each cell of its arguments' first axis.
+
+        One cell alone is not a batch: a conditional in a batch computes both of its sides.
+        """
+        if self.layout.cells > 1:
+            return jax.vmap(function)
+
+        def alone(*args: P.args, **options: P.kwargs) -> T:
+            made = function(*jax.tree.map(lambda x: x[0], args), **options)
+            return jax.tree.map(lambda x: x[None], made)
+
+        return alone

@@ -40,7 +40,7 @@ from ..schedule import (
     StrangNode,
     SubcycleNode,
 )
-from .equations import AdjointEquations, Cotangents
+from .equations import AdjointEquations, Cotangents, Unsolved, first_unsolved
 from .rosenbrock import transposed_solver
 from .steps import adjoint_method, adjoint_operators
 
@@ -58,6 +58,26 @@ class ReverseCarry(NamedTuple):
     """Those of the model state and of the parameters."""
     cursors: jax.Array
     """`Carry.cursors` at the end of the macro steps not reversed yet."""
+    unsolved_in: "LeafStep"
+    """The step in which `Cotangents.unsolved` was found. It means nothing without one."""
+
+
+class LeafStep(NamedTuple):
+    """One step of a leaf, or the solve at the start of an invocation of a `coupled` node."""
+
+    node: jax.Array
+    """int32: `BuildContext.node_numbers`."""
+    t: jax.Array
+    h: jax.Array
+    """The size of the step. That of the solve is zero."""
+
+
+def first_unsolved_in(
+    before: jax.Array | np.int32, after: jax.Array | np.int32, here: LeafStep, there: LeafStep
+) -> LeafStep:
+    """Return `here` if an `Unsolved` that was `NONE` before it no longer is, and else `there`."""
+    found = (jnp.asarray(before) == Unsolved.NONE) & (jnp.asarray(after) != Unsolved.NONE)
+    return jax.tree.map(lambda new, old: jnp.where(found, new, old), here, there)
 
 
 class ReverseInputs(NamedTuple):
@@ -214,7 +234,7 @@ def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction
             p=after.p + made.p if wants_p else after.p,
             fault=first_failed(after.fault, made.fault),
         )
-        return ReverseCarry(before, cursors)
+        return carry._replace(cotangents=before, cursors=cursors)
 
     return reverse
 
@@ -233,7 +253,7 @@ def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) ->
     parts = tuple(as_index(np.searchsorted(positions, op.writes)) for op in operators)
     states = as_index(positions)
     size, dtype = context.problem.u0.size, context.problem.u0.dtype
-    table_number = context.table_numbers[node.id]
+    table_number, number = context.table_numbers[node.id], context.node_numbers[node.id]
     before_steps = None
     if isinstance(node, CoupledNode):
         before_steps = _initialization(node, context, wants_p)
@@ -260,7 +280,8 @@ def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) ->
             integrand=None if of_leaf is None else jnp.asarray(of_leaf),
         )
 
-        def step(done: jax.Array, after: Cotangents) -> Cotangents:
+        def step(done: jax.Array, state: tuple[Cotangents, LeafStep]) -> tuple:
+            after, unsolved_in = state
             row = first + (steps - 1 - done)
             t, h = table.t[row], table.h[row]
             w = after.u
@@ -272,22 +293,23 @@ def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) ->
             made = lax.cond(
                 h != 0.0,  # a stop step too short to compute left the state as it was
                 lambda: method.step(equations, kept, t, h, w),
-                lambda: Cotangents(w, jnp.zeros_like(after.p), no_document_fault()),
+                lambda: Cotangents(
+                    w, jnp.zeros_like(after.p), no_document_fault(), jnp.int32(Unsolved.NONE)
+                ),
             )
-            return Cotangents(
-                made.u,
-                after.p + made.p,
-                first_failed(after.fault, made.fault),
-                after.singular | made.singular,
-            )
+            unsolved = first_unsolved(after.fault, after.unsolved, made.unsolved)
+            here = LeafStep(jnp.int32(number), t, h)
+            unsolved_in = first_unsolved_in(after.unsolved, unsolved, here, unsolved_in)
+            fault = first_failed(after.fault, made.fault)
+            return Cotangents(made.u, after.p + made.p, fault, unsolved), unsolved_in
 
         after = carry.cotangents
         own = after._replace(u=after.u[states])
-        before = lax.fori_loop(0, steps, step, own)
+        before, unsolved_in = lax.fori_loop(0, steps, step, (own, carry.unsolved_in))
         u = after.u.at[states].set(before.u)
         if outside is not None and outside.any():
             u = u + interval.dt * outside
-        carry = ReverseCarry(before._replace(u=u), cursors)
+        carry = ReverseCarry(before._replace(u=u), cursors, unsolved_in)
         if before_steps is None:
             return carry
         if (part := inputs.segment.parts) is None:
@@ -328,6 +350,7 @@ def _initialization(
     operators = tuple(context.problem.operators[name] for name in solve.operators)
     linearization = build_solve_linearization(solve, linsolve, context, operators)
     size, number = context.problem.u0.size, context.map_numbers[node.id]
+    node_number = context.node_numbers[node.id]
 
     def reverse(carry: ReverseCarry, interval: Interval, inputs: ReverseInputs) -> ReverseCarry:
         place = context.map_cursors + number, 0
@@ -346,14 +369,20 @@ def _initialization(
         solve_transposed, matrix = transposed_solver(
             linearization, equations, u, interval.t0, jnp.float64(0.0)
         )
-        made = equations.vjp(u, interval.t0, solve_transposed(after.u[unknowns]))
+        m, missed = solve_transposed(after.u[unknowns])
+        made = equations.vjp(u, interval.t0, m)
+        fault = first_failed(after.fault, matrix.fault)
+        unsolved = first_unsolved(after.fault, after.unsolved, matrix.unsolved)
+        unsolved = first_unsolved(fault, unsolved, missed)
         before = Cotangents(
             (after.u + made.u).at[unknowns].set(0.0),
             after.p + made.p,
-            first_failed(first_failed(after.fault, matrix.fault), made.fault),
-            after.singular | matrix.singular,
+            first_failed(fault, made.fault),
+            unsolved,
         )
-        return ReverseCarry(before, cursors)
+        here = LeafStep(jnp.int32(node_number), interval.t0, jnp.float64(0.0))
+        unsolved_in = first_unsolved_in(after.unsolved, unsolved, here, carry.unsolved_in)
+        return ReverseCarry(before, cursors, unsolved_in)
 
     return reverse
 
