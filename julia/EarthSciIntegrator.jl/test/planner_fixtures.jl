@@ -687,7 +687,7 @@ end
         # §6.6: parameter products, and the second-order products of an
         # operator a Rosenbrock leaf advances (M4, D130).
         product_kinds(o) = Tuple(
-            k for k in ("vjp", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing") if haskey(p["operators"][o], k)
+            k for k in ("vjp", "frozen_vjp", "vjp_u", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing") if haskey(p["operators"][o], k)
         )
         # A time-derivative document (§6.7, D102) for each operator with structure.time_bands.
         time_kinds(o) = haskey(p["operators"][o]["structure"], "time_bands") ? ("time_derivative",) : ()
@@ -748,7 +748,19 @@ end
             algebraic = p["operators"][o]["kind"] == "algebraic"
             k == "frozen_vjp" && @test algebraic
             k == "vjp" && !algebraic && @test EarthSciIntegrator.wrt_names_parameters(JSON.parsefile(joinpath(PFIX, fixture, "$case.run.json")))
-            k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing") && @test !algebraic
+            k in ("vjp_u", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing") && @test !algebraic
+        end
+        # §6.6: with `adjoint`, an operator has a state product exactly when
+        # its one node's method is explicit for it.
+        for n in EarthSciIntegrator.allnodes(EarthSciIntegrator.build_snode(p["schedule"], "root", "/schedule", false))
+            alg = get(n.spec, "alg", nothing)
+            alg === nothing && continue
+            family = EarthSciIntegrator.TABLEAUS[alg].family
+            for o in vcat([haskey(n.spec, k) ? n.spec[k] : String[] for k in ("leaf", "coupled")]...)
+                explicit = family === :explicit_rk || get(n.spec, "theta", nothing) == 0 ||
+                    (family === :imex && o in n.spec["imex"]["explicit"])
+                @test haskey(p["operators"][o], "vjp_u") == (haskey(p, "checkpoint_schedule") && explicit)
+            end
         end
         for (path, x) in p["derived"]
             bytes = read(joinpath(dir, path))
@@ -784,7 +796,7 @@ end
                 @test !haskey(x, "operator")
                 @test doc["esm"] == "2.6.0"
                 @test !occursin("\"op\":\"ic\"", String(copy(bytes)))
-            elseif x["kind"] in ("vjp", "frozen_vjp", "vjp_forcing", "initial_vjp", "initial_vjp_forcing")
+            elseif x["kind"] in ("vjp", "frozen_vjp", "vjp_u", "vjp_forcing", "initial_vjp", "initial_vjp_forcing")
                 # EarthSciASTDiff's product document (§6.6): its inputs and
                 # outputs are the plan entry's, declared in `VjpEval`.
                 @test doc["esm"] == "1.1.0" && doc["metadata"] == Dict("name" => "VjpEval")

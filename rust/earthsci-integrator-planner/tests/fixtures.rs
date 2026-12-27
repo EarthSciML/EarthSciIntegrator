@@ -83,6 +83,8 @@ const CASES: &[(&str, &str)] = &[
     ("toy_source_decay_map", "subcycle_no_resolution"),
     ("toy_column_imex", "imex_default"),
     ("toy_column_imex", "stored"),
+    ("toy_column_imex", "adjoint_imex"),
+    ("toy_column_imex", "adjoint_split"),
     ("toy_solve_limit", "after"),
     ("toy_solve_limit", "before"),
     ("toy_resolve_decay", "resolve"),
@@ -296,6 +298,34 @@ fn rosenbrock_stages_exclude_linearized_steps() {
     let be = planned("forcing_box", "backward_euler_linearized");
     assert!(be.rosenbrock_stages().is_empty());
     assert_eq!(be.second_order_stages()["a"], 1);
+}
+
+/// spec/plan.md §6.6: the operators whose Jacobian no reverse step forms, and
+/// no other, get a state product, and only with `adjoint`.
+#[test]
+fn state_products_follow_the_method() {
+    for (fixture, case, want) in [
+        ("forcing_box", "tsit5", &["a", "b", "c"][..]),
+        ("forcing_box", "rosenbrock", &[]),
+        ("forcing_box", "backward_euler_linearized", &[]),
+        ("forcing_box", "imex_linearized", &["c"]),
+        ("toy_column_imex", "imex", &[]),
+        ("toy_column_imex", "adjoint_imex", &["horizontal"]),
+        (
+            "toy_column_imex",
+            "adjoint_split",
+            &["chemistry", "horizontal"],
+        ),
+        ("toy_robertson_dae", "kvaerno4_adjoint", &[]),
+        ("adjoint_cubic", "newton", &[]),
+    ] {
+        let plan = planned(fixture, case).plan_json();
+        let with: Vec<&str> = (plan["operators"].as_object().unwrap().iter())
+            .filter(|(_, e)| e.get("vjp_u").is_some())
+            .map(|(o, _)| o.as_str())
+            .collect();
+        assert_eq!(with, want, "{fixture}/{case}");
+    }
 }
 
 fn plan_observed_shape_variant(
