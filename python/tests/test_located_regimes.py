@@ -9,8 +9,12 @@ same switching function for both.
 """
 
 import math
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 
 import jax.numpy as jnp
 import numpy as np
@@ -267,6 +271,35 @@ def test_the_program_does_not_depend_on_the_switches():
         switches.append(result.locations.switches)
     assert len(set(traces)) == 1
     assert switches[0] == switches[1] == 3 and switches[2] < 3
+
+
+ON_SOME_PROCESSORS = """
+import os, sys
+os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[: int(sys.argv[1])])
+import jax
+jax.config.update("jax_enable_x64", True)
+from earthsci_integrator import run
+from regime_problem import located, one_leaf, spec_with
+result = run(spec_with(located(one_leaf("speeds up"))))
+print(result.final_state.tobytes().hex(), result.locations, result.tape.records)
+"""
+
+
+def test_the_threads_change_no_bit():
+    """XLA has a thread for each processor. The program is the same."""
+    path = os.pathsep.join([str(Path(__file__).parent), *filter(None, sys.path)])
+    command = [sys.executable, "-c", ON_SOME_PROCESSORS]
+    one, two = (
+        subprocess.run(
+            [*command, count],
+            env={**os.environ, "PYTHONPATH": path},
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        for count in "12"
+    )
+    assert "switches=3" in one and one == two
 
 
 def test_a_resumed_run_is_the_rest_of_the_whole_one(tmp_path):
