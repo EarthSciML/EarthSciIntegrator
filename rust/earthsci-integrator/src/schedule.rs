@@ -1102,7 +1102,7 @@ fn after_count<T: Scalar>(
         .ok_or_else(|| Error::Config(format!("{what}: {id} is not a child of the sequence")))?;
     for c in &children[..=j] {
         let leading = match c {
-            SNode::Solve { .. } | SNode::GroupedSubcycle { .. } => true,
+            SNode::Solve { .. } => true,
             SNode::Map { idx, .. } => maps[*idx].binds.is_empty(),
             _ => false,
         };
@@ -4418,12 +4418,10 @@ fn run_pooled_group_batch(
     })
 }
 
-/// Refuse changes to the immutable values baked into a document's build.
-pub(crate) fn check_fixed_parameters<T: Scalar>(
+pub(crate) fn fixed_parameters<T: Scalar>(
     problem: &ToyProblem<T>,
-    p: &[f64],
-) -> Result<(), Error> {
-    let fixed = problem
+) -> impl Iterator<Item = (&str, &[(usize, f64, String)])> {
+    problem
         .operators
         .iter()
         .map(|op| (op.name(), op.fixed_parameters()))
@@ -4438,8 +4436,15 @@ pub(crate) fn check_fixed_parameters<T: Scalar>(
                 .limits
                 .iter()
                 .map(|(name, limit)| (name.as_str(), limit.fixed_parameters())),
-        );
-    for (operator, parameters) in fixed {
+        )
+}
+
+/// Refuse changes to the immutable values baked into a document's build.
+pub(crate) fn check_fixed_parameters<T: Scalar>(
+    problem: &ToyProblem<T>,
+    p: &[f64],
+) -> Result<(), Error> {
+    for (operator, parameters) in fixed_parameters(problem) {
         for (i, built, why) in parameters {
             let name = &problem.param_names[*i];
             let Some(&given) = p.get(*i) else {
@@ -8691,11 +8696,10 @@ impl<T: Scalar> RunSpec<T> {
         if children.start == 0 && crate::profile::active() {
             crate::profile::macro_steps(columns.len());
         }
-        let mut scopes = Vec::with_capacity(columns.len());
+        let arrays = has_array_parameters(&self.problem.param_names);
         let mut lanes = Vec::with_capacity(columns.len());
         let mut every = Vec::with_capacity(columns.len());
         for ((c, guesses), seen) in columns.iter_mut().zip(initial.1).zip(&mut *seen) {
-            scopes.push(self.param_scope(&c.p));
             let mut ex = self.macro_exec(
                 k,
                 &mut c.leaves,
@@ -8706,6 +8710,7 @@ impl<T: Scalar> RunSpec<T> {
             );
             ex.occ = std::mem::take(seen);
             lanes.push(ColumnLane {
+                params: crate::planned::ParamCache::new(&c.p, arrays),
                 ex,
                 u: &mut c.u,
                 handed: Default::default(),
@@ -8728,6 +8733,7 @@ impl<T: Scalar> RunSpec<T> {
 
 /// A column of a chunk in the walk of a macro step.
 struct ColumnLane<'a, T: Scalar> {
+    params: crate::planned::ParamCache<'a>,
     ex: Exec<'a, 'a, T>,
     u: &'a mut [T],
     /// Its open spans of handed-on values (spec/plan.md §6.14).
@@ -8805,6 +8811,7 @@ fn each_lane<'a, T: Scalar>(
     mut f: impl FnMut(usize, &mut Exec<'a, 'a, T>, &mut [T]) -> Result<(), Error>,
 ) -> Result<(), (usize, Error)> {
     for (c, lane) in lanes.iter_mut().enumerate() {
+        let _params = lane.params.enter();
         let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
         f(c, &mut lane.ex, lane.u).map_err(|e| (c, e))?;
     }
@@ -8867,9 +8874,31 @@ mod tests {
     use super::*;
 
     use crate::planned::ParamScope;
+
+    #[test]
+    fn grouped_subcycle_cannot_precede_step_sizing() {
+        let seq = SNode::Sequence {
+            id: "root".into(),
+            increments: None,
+            children: vec![SNode::GroupedSubcycle {
+                id: "advance".into(),
+                sets: Arc::from([]),
+                groups: vec![],
+                limits: None,
+                after: 0,
+                tolerance: None,
+            }],
+        };
+        assert!(meets(&seq));
+        assert!(after_count::<f64>(&seq, "advance", "step.after", &[]).is_err());
+    }
+
     struct ScopedLimit(usize);
     impl crate::algebraic::FrozenEval for ScopedLimit {
         fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            // Only the column and its map-updated parameters can be live,
+            // independent of the number of columns in the chunk.
+            assert!(ParamScope::context().len() <= 2);
             assert_eq!(p[self.0], 0.25, "the map's parameter value");
             assert!(
                 ParamScope::has_binding_buffers(p),
@@ -9007,6 +9036,27 @@ mod tests {
                 "probe".into(),
                 Arc::new(ScopedLimit(k)),
             )];
+            // Exercise the scope bound above with a full-grid chunk.
+            for size in [1, 256] {
+                let column = Checkpoint {
+                    macro_index: 0,
+                    t: 0.,
+                    u: spec.u0(),
+                    p: spec.problem.p.clone(),
+                    leaves: spec.schedule.initial_persist(),
+                    every: HashMap::new(),
+                };
+                let mut columns = vec![column; size];
+                spec.macro_step_columns(
+                    0,
+                    &mut columns,
+                    (&[], &vec![vec![]; size]),
+                    (0., 2., 2.),
+                    0..spec.schedule.root_children(),
+                    &mut vec![HashMap::new(); size],
+                )
+                .unwrap();
+            }
             for threads in [1, 2] {
                 spec.set_threads(threads);
                 let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
