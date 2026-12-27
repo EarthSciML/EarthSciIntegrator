@@ -115,7 +115,7 @@ function method_for(tab::Tableau; theta::Float64 = NaN, linearized::Bool = false
 end
 
 # `y .= x + coef * K`, elementwise, with coef converted to the element type.
-@inline function _axpy!(y, x, coef::Float64, K)
+@inline function _axpy!(y, x, coef::Real, K)
     T = eltype(y)
     ct = convert(T, coef)
     @inbounds for k in eachindex(y)
@@ -132,9 +132,9 @@ What one forward step attempt produced: the new state, the scaled error
 computed it (for first-same-as-last reuse, spec/methods.md §3.3), and the
 number of right-hand-side evaluations.
 """
-struct StepResult{V}
+struct StepResult{V, R <: Real}
     u::V
-    E::Float64
+    E::R                    # f64, or a dual number when the step size carries a tangent
     fsal::Union{Nothing, V}
     nf::Int
     singular::Bool          # Rosenbrock: W failed to factor (spec/methods.md §4.2)
@@ -322,7 +322,7 @@ function rk4_residual_error(m::ButcherERK, f!, un, u1, t, h, k1, tol)
     f!(k5, u1, t + h)
     nf = 1
     σs = something(m.tab.residual_sigma)
-    Es = Float64[]
+    Es = typeof(wide(zero(eltype(u1))))[]
     # A shard unit keeps the ratios of the norm that gives the maximum, the
     # first on a tie (spec/partitioning.md §6.2).
     cr = tol.cells
