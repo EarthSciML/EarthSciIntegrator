@@ -2257,9 +2257,9 @@ type WriteRuns = Arc<[(usize, usize, usize)]>;
 const SCOPE_CELL_CAPACITY: usize = 1;
 
 /// How many cells one batch holds inside a [`CellScope`] of several, such as
-/// the blocks a solve has yet to converge (spec/methods.md §15.2). A batch
-/// that fewer cells fill runs at a quarter of the size, and so on down
-/// (EarthSciAST's `smaller_batches`): 32, 8, 2 and 1. Of 1, 16, 32 and 64 it
+/// the blocks a solve has yet to converge (spec/methods.md §15.2). EarthSciAST's
+/// `smaller_batches` runs each batch at the smallest capacity that fits
+/// among 32, 8, 2 and 1. Of 1, 16, 32 and 64 it
 /// takes the least work on the chemistry column, whose solves have two or
 /// about fifty blocks left.
 const SCOPE_CELLS_TOGETHER: usize = 32;
@@ -10768,8 +10768,16 @@ mod tests {
                 assert_eq!(du[c].to_bits(), whole[c].to_bits(), "{n} cells, cell {c}");
             }
             let programs = doc.cells_over(&sets).expect("cell programs");
-            let together = matches!(programs.several.get(), Some(Some(_)));
-            assert_eq!(together, n > 1, "{n} cells");
+            // Drain the returned workspace so each call proves which pool it used.
+            let single = programs.pool.lock().unwrap().pop();
+            assert_eq!(single.is_some(), n == 1, "{n} cells");
+            if n == 1 {
+                assert!(programs.several.get().is_none());
+            } else {
+                let (cp, pool) = programs.several.get().unwrap().as_ref().unwrap();
+                assert_eq!(cp.capacity(), 32);
+                assert!(pool.lock().unwrap().pop().is_some(), "{n} cells");
+            }
         }
     }
 
