@@ -8775,8 +8775,12 @@ mod tests {
         assert_eq!(tol.abstol, [1e-5]);
         for (entries, want) in [
             (
-                serde_json::json!({"y": "bad"}),
+                serde_json::json!({"y": true}),
                 "abstol for y is not a number or a name",
+            ),
+            (
+                serde_json::json!({"y": "bad"}),
+                "the absolute tolerance bad has no document",
             ),
             (serde_json::json!({"unknown": 1e-4}), "is not a variable"),
         ] {

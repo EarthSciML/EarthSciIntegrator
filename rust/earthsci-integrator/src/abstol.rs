@@ -48,6 +48,11 @@ pub(crate) fn resolve<'v, T: Scalar>(
     what: &str,
 ) -> Result<(Vec<f64>, Option<Arc<NamedAbstol>>), Error> {
     let bad = |m: String| Error::Config(format!("{what}: {m}"));
+    let document = |name: &str| {
+        pb.abstols.get(name).cloned().ok_or_else(|| {
+            bad(format!("the absolute tolerance {name} has no document; named tolerances come from a plan (spec/plan.md §6.8)"))
+        })
+    };
     let mut out = vec![1e-6; dofs.len()];
     let of: Box<dyn Fn(usize) -> Option<&'v Value> + '_> = match abstol {
         None => return Ok((out, None)),
@@ -60,6 +65,9 @@ pub(crate) fn resolve<'v, T: Scalar>(
             for (name, val) in m {
                 if !val.is_number() && !val.is_string() {
                     return Err(bad(format!("abstol for {name} is not a number or a name")));
+                }
+                if let Some(name) = val.as_str() {
+                    document(name)?;
                 }
                 // The plan's layout indexes its states by name. The
                 // hand-written toys do not have that index.
@@ -93,10 +101,7 @@ pub(crate) fn resolve<'v, T: Scalar>(
         let d = match docs.iter().position(|d| d.0 == *name) {
             Some(d) => d,
             None => {
-                let f = pb.abstols.get(name).ok_or_else(|| {
-                    bad(format!("the absolute tolerance {name} has no document; named tolerances come from a plan (spec/plan.md §6.8)"))
-                })?;
-                docs.push((name.clone(), f.clone()));
+                docs.push((name.clone(), document(name)?));
                 docs.len() - 1
             }
         };
