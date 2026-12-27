@@ -60,9 +60,13 @@ mutable struct GroupLane
     # What the test of the groups' writes compares (`GROUP_WRITE_CHECK`): a
     # state and its values before a node, for each node that is running.
     const watched::Vector{Tuple{Any, Any}}
+    # Its values in the bound parameter vectors that the lanes of a batch
+    # share (`group_bound_params`): by node and use, a vector, the bound
+    # positions in it, and the values there.
+    const bound::Dict{Tuple{String, Bool}, Tuple{Any, Vector{Int}, Any}}
 end
 GroupLane(batch, index) =
-    GroupLane(batch, index, Channel{Symbol}(1), 0, 0, nothing, nothing, nothing, NaN, nothing, :served, false, Tuple{Any, Any}[])
+    GroupLane(batch, index, Channel{Symbol}(1), 0, 0, nothing, nothing, nothing, NaN, nothing, :served, false, Tuple{Any, Any}[], Dict{Tuple{String, Bool}, Tuple{Any, Vector{Int}, Any}}())
 
 struct LaneBatch
     lanes::Vector{GroupLane}
@@ -121,8 +125,39 @@ function watched_state(f, before, u)
     end
 end
 
+"""
+Keep what the current lane wrote at the positions `at` of the shared vector
+`q`, which it uses as `key`: it finds these values there again after each wait.
+"""
+function keep_bound!(key, q, at)
+    l = current_lane()
+    l === nothing && return nothing
+    kept = get(l.bound, key, nothing)
+    if kept === nothing || kept[1] !== q
+        kept = l.bound[key] = (q, collect(Int, at), q[collect(Int, at)])
+    end
+    _copy_bound!(kept[3], eachindex(kept[3]), q, kept[2])
+    return nothing
+end
+
+function _copy_bound!(to, at, from, is)
+    for (i, j) in zip(at, is)
+        to[i] = from[j]
+    end
+    return nothing
+end
+
 # Wait for the driver: how the lane goes on.
 function _wait!(l::GroupLane)
+    outcome = _wait_watched!(l)
+    # The other lanes left their own step lengths there.
+    for (q, at, kept) in values(l.bound)
+        _copy_bound!(q, at, kept, eachindex(kept))
+    end
+    return outcome
+end
+
+function _wait_watched!(l::GroupLane)
     held = isempty(l.watched) ? nothing : [copy(u) for (u, _) in l.watched]
     put!(l.batch.back, nothing)
     outcome = take!(l.resume)

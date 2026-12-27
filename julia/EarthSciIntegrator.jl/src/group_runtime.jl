@@ -392,7 +392,8 @@ copies `p` into a buffer for the node and updates its bound entries across
 the groups of the subcycle. A leaf has a separate step buffer because it
 can read the invocation parameters during an attempt. Bound buffers are
 updated between evaluations and are never a macro step's scoped vector
-(D261).
+(D261). The lanes of a batch share the buffers, and each finds its own bound
+entries there whenever it runs ([`keep_bound!`](@ref)).
 Outside a group, or before a subcycle has set up its vectors, it is
 `apply_bindings`.
 """
@@ -409,6 +410,7 @@ function group_bound_params(ctx, id, p, bindings, Δleaf, Δnode, Δmacro; step 
     for (i, kind) in bindings
         q[i] = kind === :leaf ? Δleaf : kind === :node ? Δnode : Δmacro
     end
+    keep_bound!(key, q, (i for (i, _) in bindings))
     return q
 end
 
@@ -1345,16 +1347,17 @@ function _advance_groups_lanes!(run, ctx, node::GroupedSubcycleNode, u, ta, tb; 
     failed = Threads.Atomic{Int}(G + 1)
     bound = Set{Int}(i for n in allnodes(node.children[1]) if hasproperty(n, :bindings) for (i, _) in n.bindings)
     ut = copy(u)
+    # The lanes run one at a time, so one copy of the parameters serves them.
+    params = Dict{Tuple{String, Bool}, Tuple{Any, Any}}()
     # One scope for the batch: the groups have the same array parameters.
     task_local_storage(:esi_scoped_array_inputs, ScopedArrayInputs()) do
         run_lanes(G, bound, node.cells[1].programs) do γ
             tls = task_local_storage()
-            # Each lane keeps its own profile counters, LU scratch matrix and
-            # bound parameter vectors.
+            # Each lane keeps its own profile counters and LU scratch matrix.
             for k in (:esi_profile_solves, :esi_profile_leaves, :esi_sparse_block_work)
                 delete!(tls, k)
             end
-            tls[:esi_group_params] = Dict{Tuple{String, Bool}, Tuple{Any, Any}}()
+            tls[:esi_group_params] = params
             results[γ] = _group_result(run, ctx, node, γ, ut, ta, tb, occ0, failed, profiled)
         end
     end
