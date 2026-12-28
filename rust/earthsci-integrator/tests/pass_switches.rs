@@ -129,11 +129,18 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
     let (fd, fo) = (fuse(&d), fuse(&o));
     assert!(fd.on && fd.builds == d.builds, "{d}");
     assert!(!fo.on && fo.builds == 0 && fo.fired == 0, "{o}");
-    // The other backend passes are untouched.
+    // Disabling fusion leaves the other switches alone, but the tape
+    // pass `read_axes` requires fusion to run.
     for (a, b) in d.passes.iter().zip(&o.passes) {
         assert_eq!(a.name, b.name);
         if a.name != "fuse" && a.level == PassLevel::Backend {
-            assert_eq!((a.on, a.builds), (b.on, b.builds), "{}", a.name);
+            assert_eq!(a.on, b.on, "{}", a.name);
+            if a.name == "read_axes" {
+                assert_eq!((a.on, a.builds), (true, d.builds), "{}", a.name);
+                assert_eq!((b.builds, b.fired), (0, 0), "{}", a.name);
+            } else {
+                assert_eq!(a.builds, b.builds, "{}", a.name);
+            }
         }
     }
     assert!(d.measuring().is_empty() && o.measuring().is_empty());
