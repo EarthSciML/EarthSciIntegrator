@@ -12,7 +12,6 @@ import numpy as np
 from earthsci_integrator.operators.interface import DenseLayout, no_document_fault, ok
 from earthsci_integrator.problem import Problem, RunOptions, RunSpec
 from earthsci_integrator.program.carry import (
-    ForcingEpochs,
     Local,
     SegmentInputs,
     StepTable,
@@ -20,6 +19,7 @@ from earthsci_integrator.program.carry import (
     make_interval,
 )
 from earthsci_integrator.program.context import build_context
+from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.nodes import build_node
 from earthsci_integrator.schedule import LeafNode, MacroStep, RunConfig
 
@@ -122,11 +122,10 @@ def inputs_of(tables=()):
         macro_t0=jnp.zeros(1),
         macro_t1=jnp.ones(1),
         tables=tuple(tables),
-        fires=jnp.zeros((1, 0), bool),
         stops=jnp.full(1, jnp.inf),
         stop_count=jnp.int32(0),
         stop_sample=jnp.full(1, -1, jnp.int32),
-        forcing=ForcingEpochs((), ()),
+        forcing=ForcingEpochs(()),
         initial_floor=jnp.float64(5e-324),
     )
 

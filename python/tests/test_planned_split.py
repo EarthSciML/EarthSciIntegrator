@@ -14,8 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from earthsci_integrator import load_plan, run
-from earthsci_integrator.errors import ConfigError
+from earthsci_integrator import ConfigError, load_plan, run
 from earthsci_integrator.operators.interface import MapEvaluation, SparseBlockLayout
 from earthsci_integrator.problem import Problem, StateLayout
 from made_plans import at, derivative_of, op, unknown
@@ -412,11 +411,11 @@ def test_operators_of_a_plan_add_up_to_the_right_hand_side(tmp_path, rng):
     """Every term of the model is in one operator, and in only one."""
     problem = planned(tmp_path / "made", SAMPLED).spec.problem
     u = rng.uniform(0.3, 1.7, problem.u0.size)
+    here = jnp.asarray(u), jnp.asarray(problem.p), jnp.float64(0.0), ()
     total = np.zeros(u.size)
     for operator in problem.operators.values():
-        here = jnp.asarray(u), jnp.asarray(problem.p), jnp.float64(0.0), ()
-        samples = operator.sample(operator.observeds, *here)
-        total[operator.writes] += operator.given(samples.values).rhs(*here).value
+        given = operator.given(operator.sample(operator.observeds, *here).values)
+        total[operator.writes] += given.rhs(*here).value
     cc = 0.7 * (1.0 + 0.3 * u[Q] + 0.6 * u[P] ** 2)
     expected = np.concatenate(
         [

@@ -69,6 +69,8 @@ pub(crate) struct LaneLeaf<'a, T: Scalar> {
     maxiters: u64,
     kpp_rule: bool,
     forms_ft: bool,
+    /// The invocation's tolerances ([`LeafSpec::tolerances`]).
+    tol: std::borrow::Cow<'a, Tolerances>,
     cur: Option<Current>,
     /// Whether the attempt in flight formed `f_t`.
     has_ft: bool,
@@ -187,13 +189,32 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         let mut x = std::mem::take(&mut lw.x);
         x.clear();
         x.extend_from_slice(x0);
+        let delta = t1 - t0;
+        let args = CallArgs {
+            t0,
+            t1,
+            delta,
+            macro_dt,
+            macro_step,
+            tight_newton,
+        };
+        let tol = {
+            let u = model.borrow();
+            leaf.tolerances(
+                &|j| match leaf.dofs.binary_search(&j) {
+                    Ok(i) => x0[i].to_f64(),
+                    Err(_) => u[j].to_f64(),
+                },
+                u.len(),
+                &args.call(&p),
+            )?
+        };
         let b = leaf.bound_over(model);
         let held = RefCell::new(HeldFrozen {
             held: std::mem::take(&mut persist.held),
             pending: Vec::new(),
         });
         let pbuf = leaf.bound_params(&p);
-        let delta = t1 - t0;
         let mut lane = LaneLeaf {
             leaf,
             m,
@@ -204,14 +225,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             x,
             p,
             pbuf,
-            args: CallArgs {
-                t0,
-                t1,
-                delta,
-                macro_dt,
-                macro_step,
-                tight_newton,
-            },
+            args,
             t0,
             t1,
             out: LeafOutcome {
@@ -237,6 +251,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             maxiters: leaf.maxiters.unwrap_or(1_000_000),
             kpp_rule: ctrl.kind == ControllerKind::KPP,
             forms_ft: leaf.forms_ft(),
+            tol,
             cur: None,
             has_ft: false,
             outcome: None,
@@ -263,13 +278,13 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
                 None if self.kpp_rule => fix_dt(dtmin.max(1e-5), t0, dtmin, dtmax),
                 None => {
                     let call = self.args.call(&self.p);
-                    let pb = leaf.params(&self.p, self.pbuf.as_mut_slice(), 0.0, &call);
+                    let pb = leaf.params(&self.p, self.pbuf.as_mut_slice(), Some(0.0), &call);
                     let inp = InitDtInput {
                         u0: &self.x,
                         t0,
                         dtmin,
                         dtmax: dtmax.min(t1 - t0),
-                        tol: &leaf.tol,
+                        tol: &self.tol,
                         order: leaf.method.order(),
                         small: 1e-6,
                     };
@@ -392,7 +407,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         let call = self.args.call(&self.p);
         let pb = self
             .leaf
-            .params(&self.p, self.pbuf.as_mut_slice(), c.h, &call);
+            .params(&self.p, self.pbuf.as_mut_slice(), Some(c.h), &call);
         self.b.set_step(c.t, c.h);
         self.b.freeze(&self.x, pb, c.t, c.h, &self.held);
     }
@@ -494,7 +509,8 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         let m = self.m;
         let mut lw = self.lw.take().expect("a lane's workspace");
         let w = lw.ros().expect("a Rosenbrock lane's workspace");
-        let mut norm = |e: &[f64], un: &[T], unew: &[T]| leaf.error_norm_noting(e, un, unew);
+        let mut norm =
+            |e: &[f64], un: &[T], unew: &[T]| leaf.error_norm_noting(&self.tol, e, un, unew);
         let o = m.finish(w, &self.x, Some(&mut norm));
         self.lw = Some(lw);
         self.outcome = Some(o);

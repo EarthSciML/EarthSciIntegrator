@@ -720,6 +720,15 @@ end
 function frozen_observeds_flat(flat)
     terms = [EarthSciAST.TermOrigin(; component = FROZEN_COMPONENT)]
     flat, _, _ = EarthSciAST._select_flat(flat, :all, terms)
+    return live_definitions_flat(flat)
+end
+
+"""Whether a node of `expr` has its `id` in `ids`."""
+has_node_id(expr, ids) = (expr isa OpExpr && expr.id !== nothing && expr.id in ids) ||
+    any(x -> has_node_id(x, ids), EarthSciAST.child_exprs(expr))
+
+"""`flat` without the definitions that none of its other equations and initial conditions reads, directly or through definitions."""
+function live_definitions_flat(flat)
     # EarthSciAST 0.20's selection treats indexed definitions as roots. Follow
     # those definitions only when a retained equation actually reads them.
     equations = EarthSciAST._tpl_augmented_equations(flat.equations, flat.template_registry)
@@ -731,7 +740,11 @@ function frozen_observeds_flat(flat)
     defs = Dict{String, Vector{ASTExpr}}()
     # Arrayed definitions can be filed as states in the flattened system.
     names = [defined_name(eq.lhs) for eq in flat.equations]
+    # The definition that produces a derived index set sizes every array on it,
+    # though no expression reads it by name.
+    producers = Set{String}(x.from_faq for x in values(flat.index_sets) if x.from_faq !== nothing)
     for (eq, n) in zip(equations, names)
+        n === nothing || isempty(producers) || !has_node_id(eq.rhs, producers) || push!(roots, n)
         if n === nothing
             union!(roots, EarthSciAST.free_variables(eq.lhs), EarthSciAST.free_variables(eq.rhs))
         else
@@ -1082,9 +1095,11 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     pool = gc === nothing && d.threads > 1 && get(task_local_storage(), :esi_executor_task, false) === true ?
         d.serial_pool : d.pool
     profiled = _profile_document_start()
-    w = _acquire(d, pool)
+    # A lane of a batch of groups fills the batch's buffers at its cell.
+    shared = shared_call(d, gc)
+    w = shared === nothing ? _acquire(d, pool) : shared.w
     try
-        U, P = w.U, w.P
+        U, P = w.U, shared === nothing ? w.P : shared.P[current_lane().index]
         # An evaluation at cells leaves the output of no whole-domain one.
         gc === nothing || (w.valid = false)
         batches = nothing
@@ -1155,8 +1170,10 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
                 EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), set)
                 w.valid = true
             end
-        else
+        elseif shared === nothing
             group_cells_rhs!(gc, w.du, U, w.aux, P, Float64(t), set)
+        else
+            lane_rhs!(shared, gc, Float64(t), set)
         end
         remap === nothing && return f(w.du)
         gc === nothing && return f(w.du[remap])
@@ -1164,7 +1181,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         # whole-domain bounds scan so only the callback's indices are read.
         return f(@inbounds view(w.du, remap))
     finally
-        _release(d, w, pool)
+        shared === nothing && _release(d, w, pool)
         _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2), whole)
     end
 end
@@ -3379,7 +3396,7 @@ function build_plan_problem(
     # The map and limit documents and the split and leaf sampling documents.
     observed = Dict{Tuple{String, String}, PlanDocument}()
     for (path, e) in plan["derived"]
-        e["kind"] in ("map", "limit", "held", "lagged", "switching") || continue
+        e["kind"] in ("map", "limit", "abstol", "held", "lagged", "switching") || continue
         e["kind"] in ("held", "lagged") && !(e["operator"] in names) && continue
         observed[(String(e["operator"]), String(e["kind"]))] = doc(String(e["operator"]), String(e["kind"]))
     end
@@ -3769,6 +3786,7 @@ function build_plan_problem(
     # §6.8 (D132): the map operators and the limits.
     maps = Dict{String, AbstractMapOperator}()
     limits = Dict{String, Any}()
+    abstols = Dict{String, Any}()
     grouped_limits = grouped_limit_names(plan["schedule"])
     # §6.10 (D212): each subcycle's switching document, of its located
     # regimes and then their switching functions.
@@ -3785,13 +3803,17 @@ function build_plan_problem(
         end
     end
     for ((n, kind), d) in observed
-        kind in ("map", "limit") || continue
+        kind in ("map", "limit", "abstol") || continue
         ev = observed_eval(n, kind, d, L, pnames; handed = get(handed_readers, "derived/" * basename(d.path), nothing))
         if haskey(handed_readers, "derived/" * basename(d.path))
             bound_readers["derived/" * basename(d.path)] = ev.resid
         end
         feeds = reads_data(d.prog, kv)
-        if kind == "map"
+        if kind == "abstol"
+            length(ev.fdofs) == 1 || throw(ConfigError("absolute tolerance '$n': derived/$n.abstol.esm must evaluate one value"))
+            feeds && F === nothing && throw(ConfigError("absolute tolerance '$n' reads forcing absent from the plan"))
+            abstols[n] = feeds ? PlannedLimit(ev, F, EpochSetRef()) : ev
+        elseif kind == "map"
             entry = plan["operators"][n]
             targets = String.(entry["writes"])
             length(targets) == length(ev.fdofs) ||
@@ -3847,7 +3869,7 @@ function build_plan_problem(
     end
     for rel in keys(handed_readers)
         haskey(bound_readers, rel) || throw(
-            ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map or limit document the plan runs")
+            ConfigError("plan.json: handed lists the reader $rel, which is not a right-hand-side, map, limit or tolerance document the plan runs")
         )
     end
     # D287: the initial condition's products, when the plan gives them.
@@ -3857,7 +3879,7 @@ function build_plan_problem(
         Function[], nothing, false, algebraic, limits, switching, dims,
         isempty(hspans) ? nothing :
             (hspans, hdocs, [PlanDocument[d for d in values(bound_readers) if any(x -> x.source == key, d.handed)] for key in eachindex(hspans)]),
-        initial
+        initial, abstols
     )
     baked_defaults = Dict{String, Float64}()
     pending_baked_defaults = Tuple{PlanDocument, Set{String}}[]

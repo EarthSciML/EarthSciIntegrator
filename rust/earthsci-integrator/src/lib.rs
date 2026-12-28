@@ -13,8 +13,11 @@
 //!   norm, controllers, first step and the direct linear solvers,
 //!   independent of the operator interface.
 
+pub mod abstol;
 pub mod adjoint;
 pub mod algebraic;
+#[cfg(all(feature = "esio", not(target_arch = "wasm32")))]
+pub mod cell_file;
 pub(crate) mod clock;
 pub mod config;
 pub mod conformance;
@@ -38,6 +41,7 @@ pub mod restart;
 pub mod schedule;
 pub mod scope;
 pub mod serve;
+pub(crate) mod solve_lanes;
 pub mod split;
 pub mod switching;
 pub mod tape;

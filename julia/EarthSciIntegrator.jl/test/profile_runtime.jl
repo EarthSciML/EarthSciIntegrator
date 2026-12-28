@@ -81,7 +81,9 @@ function PR.frozen_values(limit::_ProfileInterruptedLimit, u, p, t)
     return [[0.0]]
 end
 
-function _overlapping_profiles(expected_groups)
+# `reached` is whether the second group starts before the first one fails: as
+# lanes of one batch the groups run together, alone one after another.
+function _overlapping_profiles(expected_groups; reached)
     sensitivity = _profile_case("toy_robertson", "adjoint_rodas4")
     failed = _profile_case("toy_subcycle_groups", "tolerance")
     healthy = _profile_case("toy_subcycle_groups", "tolerance")
@@ -122,8 +124,8 @@ function _overlapping_profiles(expected_groups)
     end
     report = profile_report()
     aborted = _row(report, "subcycles", "interrupted/groups")
-    @test aborted["trials_by_group"] == [1, 0]
-    @test aborted["substeps_by_group"] == [2, 0]
+    @test aborted["trials_by_group"] == [1, reached ? 1 : 0]
+    @test aborted["substeps_by_group"] == [2, reached ? 2 : 0]
     @test _row(report, "subcycles", "root/groups")["trials_by_group"] == 2 .* expected_groups
 
     roots = filter(n -> n["path"] == "root", report["nodes"])
@@ -252,7 +254,15 @@ end
     end
 
     @testset "overlapping forward runs and replay" begin
-        _overlapping_profiles(sub["trials_by_group"])
+        lanes = EarthSciIntegrator.LANE_CALLS
+        for on in (true, false)
+            before, lanes.on = lanes.on, on
+            try
+                _overlapping_profiles(sub["trials_by_group"]; reached = on)
+            finally
+                lanes.on = before
+            end
+        end
     end
 
     @testset "scoped Rosenbrock leaf" begin
