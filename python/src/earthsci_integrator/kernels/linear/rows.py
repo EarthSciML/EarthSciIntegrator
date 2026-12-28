@@ -31,6 +31,16 @@ def by_row(layout: BlockLayout, x: jax.Array) -> jax.Array:
     return by_cell[:, None]
 
 
+def _by_column(layout: BlockLayout, x: jax.Array) -> jax.Array:
+    """Return an array that broadcasts to a matrix and holds `x[j]` in every entry of column j."""
+    if isinstance(layout, CellBlockLayout):
+        return _by_column(layout.blocks, x[layout.order])
+    if isinstance(layout, DenseLayout):
+        return x
+    by_cell = x.reshape(layout.block_size, layout.cells)
+    return by_cell[layout.columns] if isinstance(layout, SparseBlockLayout) else by_cell
+
+
 def _on_diagonal(layout: BlockLayout) -> np.ndarray:
     if isinstance(layout, CellBlockLayout):
         return _on_diagonal(layout.blocks)
@@ -54,6 +64,11 @@ def system_matrix(
     return jnp.where(by_row(layout, held), diagonal.astype(jacobian.dtype), free)
 
 
+def without_columns(layout: BlockLayout, matrix: jax.Array, held: jax.Array) -> jax.Array:
+    """Return the matrix with zeros in the columns of the `held` unknowns, but in their rows."""
+    return jnp.where(_by_column(layout, held) & ~by_row(layout, held), 0.0, matrix)
+
+
 def product(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
     """Return the matrix times `x`."""
     if isinstance(layout, CellBlockLayout):
@@ -67,6 +82,26 @@ def product(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
     else:
         made = jnp.einsum("rcn,cn->rn", matrix, by_cell)
     return made.ravel()
+
+
+def ordered_product(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
+    """GMRES sums each row in ascending column order (§15.3)."""
+    if isinstance(layout, CellBlockLayout):
+        made = ordered_product(layout.blocks, matrix, x[layout.order])
+        return jnp.zeros_like(made).at[layout.order].set(made)
+    if isinstance(layout, SparseBlockLayout):
+        order = np.lexsort((layout.columns, layout.rows))
+        by_cell = x.reshape(layout.block_size, layout.cells)
+        terms = matrix[order] * by_cell[layout.columns[order]]
+
+        def add(i: jax.Array, result: jax.Array) -> jax.Array:
+            return result.at[rows[i]].add(terms[i])
+
+        rows = jnp.asarray(layout.rows[order])
+        return jax.lax.fori_loop(0, len(order), add, jnp.zeros_like(by_cell)).ravel()
+    vector = x if isinstance(layout, DenseLayout) else x.reshape(layout.block_size, layout.cells)
+    terms = jnp.moveaxis(matrix * vector, 1, 0)
+    return jax.lax.scan(lambda y, term: (y + term, None), jnp.zeros_like(vector), terms)[0].ravel()
 
 
 def by_position(layout: BlockLayout, usable: jax.Array) -> jax.Array:
