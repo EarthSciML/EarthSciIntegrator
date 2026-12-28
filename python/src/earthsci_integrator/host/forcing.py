@@ -25,12 +25,18 @@ def _endpoint_buffers(spec: RunSpec) -> set[int]:
     for node in walk(spec.config.schedule):
         if isinstance(node, StepOptions):
             if node.locates_surfaces:
+                decides = False
                 for name in node.operators:
                     surfaces = getattr(problem.operators[name], "surfaces", None)
                     if surfaces is not None:
                         if surfaces.buffers is None:
                             return set(range(len(problem.forcing)))
                         readers.append(surfaces)
+                        decides |= not surfaces.state_free.all()
+                if decides:
+                    # Choosing the outgoing side evaluates the whole leaf at the crossing.
+                    readers.extend(problem.operators[name] for name in node.operators)
+                    continue
             table = tableau(node.alg)
             if table.form == "rosenbrock23" and not node.is_adaptive:
                 continue

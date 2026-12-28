@@ -243,3 +243,23 @@ def test_ros3_locates_with_the_next_pair_at_a_refresh():
     assert result.succeeded
     # The level passes 1 at t=0.5, leaving a full unit of time above it.
     np.testing.assert_allclose(result.final_state, [2.0], atol=1e-9, rtol=0)
+
+
+def test_ros3_decides_with_rhs_records_at_a_refresh():
+    records = np.array([-1.0, 1.0, 1.0])
+    buffer = DataBuffer.of_values(
+        "rate", np.arange(2.0), [records[k : k + 2, None] for k in range(2)], records_per_sample=2
+    )
+    operator = Switching(
+        lambda xp, u, t, side, rate: xp.where(side < 0, 1.0, between(xp, t, rate)),
+        lambda xp, u, t, rate: u,
+        1,
+        1,
+    )
+    # Start just inside the location tolerance so the endpoint is strictly across.
+    # At t=1 the old pair would give -1 above the surface and suggest a slide.
+    result = run(
+        spec_for(operator, [-1.0 + 1e-14], alg="KPP_Ros3", tf=1.5, dt0=1.0, forcing=[buffer])
+    )
+    assert result.succeeded
+    np.testing.assert_allclose(result.final_state, [0.5], atol=1e-9, rtol=0)

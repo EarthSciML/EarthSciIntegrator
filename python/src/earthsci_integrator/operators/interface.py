@@ -451,8 +451,9 @@ class Surfaces:
     buffers: frozenset[int] | None = None
     """The numbers of the forcing buffers that the functions read. `None` stands for all."""
     independent_cells: bool = False
-    """One surface per independent cell. Each block of writes follows the surface order,
-    and a shift changes only its cell's tendencies, which affect only its own function."""
+    """Each site and block of writes follows the same independent cell order."""
+    sites_per_cell: int = 1
+    """Number of consecutive site blocks when cells are independent."""
 
 
 class SwitchingOperator(Operator, Protocol):
