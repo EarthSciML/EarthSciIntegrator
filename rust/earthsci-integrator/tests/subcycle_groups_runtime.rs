@@ -1224,7 +1224,8 @@ fn lockstep_lanes_match_groups_alone() {
     let mut rodas3 = pi.clone();
     rodas3["dt0"] = json!(0.6);
     let max = json!({"max": 1.5});
-    let own = json!({"name": "lim", "expr": {"op": "/", "args": [40, "Box.r"]}});
+    // Keep different start times but limit the fastest group to 60 substeps.
+    let own = json!({"name": "lim", "expr": {"op": "/", "args": [4000, "Box.r"]}});
     let cases = [
         ("kpp_max", "KPP_Rodas3", kpp.clone(), max.clone()),
         ("kpp_own", "KPP_Rodas3", kpp, own.clone()),
@@ -1554,7 +1555,7 @@ fn node_inputs(test: &str, n: usize, solve: Value, wrap: impl Fn(Value) -> Value
             ],
             "guesses": {"E": "E0"}
         }},
-        "solver": {"time_span": {"start": 0, "end": 2}}
+        "solver": {"time_span": {"start": 0, "end": 0.2}}
     });
     let child = json!({"sequence": [
         {"id": "take", "map": "take"},
@@ -1570,7 +1571,8 @@ fn node_inputs(test: &str, n: usize, solve: Value, wrap: impl Fn(Value) -> Value
             "salt": {"select": {"variables": "Salt.E"}},
             "take": {"map": {"Salt.T": "Salt.T_taken"}}
         },
-        "step": {"dt": 1},
+        // Two steps with 1 to 10 substeps per group (limit 0.3 / r).
+        "step": {"dt": 0.1},
         "schedule": {"sequence": [{
             "id": test,
             "subcycle": wrap(child),
