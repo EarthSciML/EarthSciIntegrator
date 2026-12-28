@@ -695,7 +695,7 @@ fn plan_read(
             .filter(|c| *c > 0)
             .collect()
     };
-    let sources = |side| -> BTreeSet<String> {
+    let sources = |side| {
         split
             .pieces
             .iter()
@@ -721,10 +721,10 @@ fn plan_read(
         &host.resolved_schedule,
         &host.maps,
     ))?;
-    // The host's plan lists the data that only a value it hands to the cells
-    // reads too (§7.8), so that a run supplies it.
-    let handed = lift.data_handed_on(&sources(Side::Host))?;
-    schedule::handed_refresh_hit(&rc, &host.model, &handed)?;
+    // The host's plan lists the data that only an input of the cells reads
+    // too (§7.8), so that a run supplies it.
+    let handed = lift.data_handed_on()?;
+    schedule::crossing_refresh_hit(&rc, &host.model, &handed)?;
     host.model.used.extend(handed);
     // The documents the host evaluates for the cells declare the data its
     // `ic` equations read, which its plan has found (§4.1, §6.3).
@@ -942,6 +942,7 @@ fn plan_named(
     }
     // The scale of the used data-fed parameters, after pass 3 (§4.1).
     check_forcing_scale(&info)?;
+    schedule::crossing_refresh_hit(&rc, &info, &crossing_sources)?;
     let scales = check_sampling_scale(&rc, &info)?;
 
     // D151: an operator the schedule runs only frozen gets no Jacobian

@@ -289,11 +289,10 @@ impl Lift {
         Self::closure(roots, reads)
     }
 
-    /// The host's data-fed parameters that the values handed to the cells
-    /// read: the inputs, and the host's observeds `sources`. Each needs a
+    /// The host's data-fed parameters that the inputs read. Each needs a
     /// default: a program is built with it before the data are known (§6.3).
-    pub(crate) fn data_handed_on(&self, sources: &BTreeSet<String>) -> Result<BTreeSet<String>> {
-        let mut names = sources.clone();
+    pub(crate) fn data_handed_on(&self) -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
         for input in self.inputs.values() {
             crate::kept::read_strings(&input.source, &mut names);
         }
@@ -303,7 +302,7 @@ impl Lift {
             Some(n) => Err(refuse(
                 codes::FORCING_WITHOUT_SCALE,
                 "/model",
-                format!("the data-fed parameter {n}, which a value handed to the cells of a recorded lift reads, has no default that fits its shape"),
+                format!("the data-fed parameter {n}, which an input of the cells of a recorded lift reads, has no default that fits its shape"),
             )),
             None => Ok(data),
         }

@@ -474,12 +474,11 @@ fn what_would_read_a_shared_state_as_it_moves_is_refused() {
     }
 }
 
-/// Data that only the source of a map to the cells reads is in the host's
-/// `forcing`, under the rules of the data an operator reads (spec/plan.md
-/// §7.8).
+/// Data that only an input of the cells reads is in the host's `forcing`, with
+/// any default that fits its shape (spec/plan.md §7.8).
 #[test]
 fn data_that_only_the_cells_take_is_listed_for_the_run() {
-    let fed = |of: &str| {
+    let fed = || {
         let mut doc = host(2);
         doc["data_sources"] = json!({"Field": {
             "kind": "grid", "source": {"url_template": "field_{date:%Y%m%d}.nc"},
@@ -488,19 +487,17 @@ fn data_that_only_the_cells_take_is_listed_for_the_run() {
         }});
         doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
         let wind = &mut doc["models"]["Wind"];
-        wind["variables"]["F"] = json!({"type": "parameter", "default": 0.5,
+        wind["variables"]["F"] = json!({"type": "parameter", "default": 0.0,
             "update": {"kind": "data", "source": "Field", "from": {"file_variable": "F"}}});
+        wind["variables"]["seen"] = json!({"type": "unknown", "shape": GRID});
         let equations = wind["equations"].as_array_mut().unwrap();
-        let e = equations
-            .iter_mut()
-            .find(|e| e["lhs"] == json!(of))
-            .unwrap();
-        e["rhs"] = times(json!("F"), e["rhs"].clone());
+        equations.push(eq(json!("seen"), times(json!("F"), json!("T"))));
+        doc["coupling"][0]["from"] = json!("Wind.seen");
         doc
     };
     let mut rc = run_config();
     rc["step"]["hit"] = json!(["forcing_refresh"]);
-    let (plan, _) = files("data", &fed("Q_out"), &rc);
+    let (plan, _) = files("data", &fed(), &rc);
     let listed = &plan["lifts"][0]["host"]["forcing"];
     assert_eq!(listed.as_object().unwrap().len(), 1, "{listed}");
     assert_eq!(listed["Wind.F"]["cadence"], "discrete");
@@ -508,9 +505,9 @@ fn data_that_only_the_cells_take_is_listed_for_the_run() {
         Ok(_) => panic!("planned"),
         Err(e) => e.to_string(),
     };
-    let e = refused(&fed("Q_out"), &run_config());
+    let e = refused(&fed(), &run_config());
     assert!(e.contains(codes::FORCING_REFRESH_NOT_HIT), "{e}");
-    let mut doc = fed("Q_out");
+    let mut doc = fed();
     let f = doc["models"]["Wind"]["variables"]["F"]
         .as_object_mut()
         .unwrap();
@@ -569,4 +566,40 @@ fn keywords_and_ids_are_not_operator_references() {
     rc["schedule"]["sequence"][0] = leaf("leaf");
     rc["schedule"]["sequence"][2]["id"] = json!("in");
     files("keywords", &host(2), &rc);
+}
+
+/// Data that only the source of a map between the sides reads needs the
+/// refresh times among the steps' ends, as in the written form (spec/plan.md
+/// §7.3).
+#[test]
+fn data_that_only_a_map_between_the_sides_reads_needs_the_refresh_times() {
+    let mut doc = host(2);
+    doc["data_sources"] = json!({"Field": {
+        "kind": "grid", "source": {"url_template": "field_{date:%Y%m%d}.nc"},
+        "temporal": {"start": "2016-01-01T00:00:00Z", "frequency": "PT1H",
+            "file_period": "P1D", "records_per_file": 24, "time_variable": "time"}
+    }});
+    doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["F"] = json!({"type": "parameter", "default": 0.5,
+        "update": {"kind": "data", "source": "Field", "from": {"file_variable": "F"}}});
+    let equations = wind["equations"].as_array_mut().unwrap();
+    let source = equations.iter_mut().find(|e| e["lhs"] == json!("Q_out"));
+    let source = source.unwrap();
+    source["rhs"] = times(json!("F"), source["rhs"].clone());
+    for lifts in ["recorded", "written"] {
+        let mut rc = run_config();
+        rc["lifts"] = json!(lifts);
+        let Err(e) = try_plan("refresh", &doc, &rc) else {
+            panic!("{lifts}: planned")
+        };
+        let e = e.to_string();
+        assert!(e.contains(codes::FORCING_REFRESH_NOT_HIT), "{lifts}: {e}");
+        rc["step"]["hit"] = json!(["forcing_refresh"]);
+        if lifts == "recorded" {
+            let (plan, _) = files("refresh-hit", &doc, &rc);
+            let listed = plan["lifts"][0]["host"]["forcing"].as_object().unwrap();
+            assert!(listed.keys().eq(["Wind.F"]), "{listed:?}");
+        }
+    }
 }

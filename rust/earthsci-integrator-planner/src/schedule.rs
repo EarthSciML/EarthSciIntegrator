@@ -2013,8 +2013,25 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
     }
 }
 
-/// §7.3: `step.hit` names `forcing_refresh`, as the time-varying data-fed
-/// parameter `p` requires.
+/// The same rule for the data that the sources of the maps between the sides
+/// of a recorded lift read (§7.8): no operator of a side has such a map.
+pub(crate) fn crossing_refresh_hit(
+    rc: &RunConfig,
+    info: &ModelInfo,
+    sources: &BTreeSet<String>,
+) -> Result<()> {
+    let read = crate::derived::forcing_of(info, sources);
+    match read
+        .iter()
+        .find(|p| info.data_fed[*p].cadence == "discrete")
+    {
+        Some(p) => require_refresh_hit(rc, p),
+        None => Ok(()),
+    }
+}
+
+/// `step.hit` names `forcing_refresh`, as the time-varying data-fed parameter
+/// `p` requires.
 fn require_refresh_hit(rc: &RunConfig, p: &str) -> Result<()> {
     let hit = rc.at("/step/hit");
     if hit
@@ -2030,20 +2047,6 @@ fn require_refresh_hit(rc: &RunConfig, p: &str) -> Result<()> {
             "an operator or step limit reads the time-varying data-fed parameter {p}, so step.hit must name forcing_refresh"
         ),
     ))
-}
-
-/// The same rule for data that only a value handed to the cells of a recorded
-/// lift reads (§7.8), of which `names` are the parameters.
-pub(crate) fn handed_refresh_hit(
-    rc: &RunConfig,
-    info: &ModelInfo,
-    names: &BTreeSet<String>,
-) -> Result<()> {
-    let discrete = |p: &&String| info.data_fed[*p].cadence == "discrete";
-    match names.iter().find(discrete) {
-        Some(p) => require_refresh_hit(rc, p),
-        None => Ok(()),
-    }
 }
 
 /// Rule 13: a leaf with `dt` omitted uses a method with an error estimate.
