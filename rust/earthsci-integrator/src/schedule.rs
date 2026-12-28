@@ -8942,8 +8942,8 @@ fn solves_of_columns<T: Scalar>(
 /// several columns: each finds the forcing sets of its own column's
 /// parameters. Between such nodes only the running column's scope is live
 /// ([`each_lane`]).
-fn enter_all<'a, T: Scalar>(lanes: &[ColumnLane<'a, T>]) -> Vec<crate::planned::ParamScope<'a>> {
-    lanes.iter().map(|lane| lane.params.enter()).collect()
+fn enter_all<'a, T: Scalar>(lanes: &[ColumnLane<'a, T>]) -> crate::planned::ParamScope<'a> {
+    crate::planned::ParamScope::enter_columns(lanes.iter().map(|lane| &lane.params))
 }
 
 /// Runs the grouped subcycle `node` for every lane as [`Exec::exec_node`]

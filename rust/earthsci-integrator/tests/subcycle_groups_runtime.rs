@@ -1855,9 +1855,11 @@ fn lockstep_nodes_match_groups_alone() {
 #[test]
 fn groups_of_several_columns_share_calls() {
     let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-    use earthsci_integrator::lanes::GROUP_CALL_OBSERVER;
+    use earthsci_integrator::lanes::{COLUMN_BUFFER_OBSERVER, GROUP_CALL_OBSERVER};
     use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
     thread_local! {
+        static BUFFERS: std::cell::RefCell<std::collections::BTreeSet<(String, bool)>> =
+            const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
         static WIDTHS: std::cell::RefCell<std::collections::BTreeSet<usize>> =
             const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     }
@@ -1991,7 +1993,20 @@ fn groups_of_several_columns_share_calls() {
                 GROUP_CALL_OBSERVER.set(Some(|width, _, _| {
                     WIDTHS.with_borrow_mut(|w| _ = w.insert(width))
                 }));
+                let check_buffers = case == "relax" && chunk == X;
+                if check_buffers {
+                    COLUMN_BUFFER_OBSERVER.set(Some(|name, shared| {
+                        BUFFERS.with_borrow_mut(|b| _ = b.insert((name.to_owned(), shared)));
+                    }));
+                }
                 let run = bits(&spec);
+                if check_buffers {
+                    COLUMN_BUFFER_OBSERVER.set(None);
+                    let buffers = BUFFERS.take();
+                    assert!(buffers.contains(&("Salt.w".into(), true)), "{buffers:?}");
+                    assert!(!buffers.contains(&("Salt.w".into(), false)), "{buffers:?}");
+                    assert!(buffers.contains(&("Salt.r".into(), false)), "{buffers:?}");
+                }
                 GROUP_CALL_OBSERVER.set(None);
                 assert_eq!(run, alone, "{case}, {rounds:?}, {chunk} columns");
                 let widths = WIDTHS.take();
