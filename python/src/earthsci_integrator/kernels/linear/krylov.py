@@ -14,7 +14,7 @@ from jax import lax
 from ...operators.interface import SparseBlockLayout
 from ...schedule import LinsolveSpec
 from .incomplete import IncompleteLU
-from .rows import BlockLayout, product, product_transposed
+from .rows import BlockLayout, ordered_product, product_transposed
 
 type _Map = Callable[[jax.Array], jax.Array]
 type _Three = tuple[jax.Array, jax.Array, jax.Array]
@@ -98,7 +98,7 @@ def gmres(
             """Take one vector of the basis out of `w`, and rotate the element of the new
             column that this gives with the one before it."""
             i, w, column, last = state
-            h = jnp.dot(w, cycle.basis[i])
+            h = _dot(w, cycle.basis[i])
             w = w - h * cycle.basis[i]
             before = jnp.where(i > 0, i - 1, length)  # past the end for the first element
             cosine = jnp.where(i > 0, cycle.cosines[i - 1], 1.0)
@@ -108,7 +108,7 @@ def gmres(
 
         start = jnp.int32(0), w, jnp.zeros_like(cycle.rotated), jnp.zeros((), b.dtype)
         _, w, column, last = lax.while_loop(lambda state: state[0] <= j, orthogonalize, start)
-        beyond = _norm(w)
+        beyond = two_norm(w)
         radius = jnp.sqrt(last * last + beyond * beyond)
         cosine = jnp.where(radius == 0, 1.0, last / _nonzero(radius))
         sine = jnp.where(radius == 0, 0.0, beyond / _nonzero(radius))
@@ -128,7 +128,7 @@ def gmres(
 
     def run_cycle(state: _State) -> _State:
         r = lax.cond(state.iterations == 0, lambda x: b, lambda x: b - apply(x), state.x)
-        size_of_r = _norm(r)
+        size_of_r = two_norm(r)
         limit = jnp.minimum(length, maxiter - state.iterations)
         cycle = lax.while_loop(
             lambda cycle: ~cycle.ended & (cycle.length < limit),
@@ -141,7 +141,11 @@ def gmres(
                 singular=jnp.bool_(False),
             ),
         )
-        x = state.x + precondition(_combination(cycle) @ cycle.basis)
+        weights = _combination(cycle)
+        correction = lax.fori_loop(
+            0, cycle.length, lambda i, x: x + weights[i] * cycle.basis[i], jnp.zeros_like(b)
+        )
+        x = state.x + precondition(correction)
         x = jnp.where(cycle.length == 0, state.x, x)
         if by_residual:
             # The last pass finds the iterations used up, or nothing left to do.
@@ -196,8 +200,13 @@ def _combination(cycle: _Cycle) -> jax.Array:
     return lax.while_loop(lambda state: state[0] >= 0, eliminate, start)[2]
 
 
-def _norm(x: jax.Array) -> jax.Array:
-    return jnp.sqrt(jnp.dot(x, x))
+def _dot(x: jax.Array, y: jax.Array) -> jax.Array:
+    return lax.scan(lambda total, term: (total + term, None), jnp.zeros((), x.dtype), x * y)[0]
+
+
+def two_norm(x: jax.Array) -> jax.Array:
+    """Euclidean norm with a left-to-right sum (§15.3)."""
+    return jnp.sqrt(_dot(x, x))
 
 
 def _nonzero(x: jax.Array) -> jax.Array:
@@ -304,7 +313,7 @@ class GMRES:
 
         The transposed system has the transposed preconditioner, also applied on the right.
         """
-        multiply = product_transposed if transposed else product
+        multiply = product_transposed if transposed else ordered_product
         own = self.preconditioner
         precondition = own.solve_transposed if transposed else own.solve
         return gmres(
@@ -313,7 +322,8 @@ class GMRES:
             b,
             tolerance=tolerance,
             restart=self.restart,
-            maxiter=self.maxiter,
+            # For inexact Newton with block LU, P = A (§15.3).
+            maxiter=1 if self.factors_blocks else self.maxiter,
             by_residual=self.by_residual,
         )
 
@@ -393,7 +403,7 @@ class LeafGMRES:
             ) -> KrylovSolution:
                 # A zero right-hand side takes no iteration.
                 right = jnp.where(usable & needed, b, 0.0)
-                found = own.solve(factors, right, own.rtol * _norm(right), transposed=transposed)
+                found = own.solve(factors, right, own.rtol * two_norm(right), transposed=transposed)
                 return found._replace(converged=found.converged & usable)
 
             return self._each(cell)(*attempt, needed, by_cell)

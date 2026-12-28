@@ -24,7 +24,7 @@ def plain_ilu0(matrix, entries=None):
     for i in range(size):
         for k in range(i):
             if entries[i, k]:
-                a[i, k] = a[i, k] / a[k, k]
+                a[i, k] = a[i, k] * (1 / a[k, k])
                 for j in range(k + 1, size):
                     if entries[i, j] and entries[k, j]:
                         a[i, j] = a[i, j] - a[i, k] * a[k, j]
@@ -37,6 +37,17 @@ def plain_ilu0_solve(factors, b, *, transposed=False):
     lower, upper = np.tril(factors, -1) + np.eye(len(b)), np.triu(factors)
     first, second = (upper.T, lower.T) if transposed else (lower, upper)
     return np.linalg.solve(second, np.linalg.solve(first, b))
+
+
+def _dot(x, y):
+    total = 0.0
+    for a, b in zip(x, y, strict=True):
+        total += a * b
+    return total
+
+
+def _product(matrix, x):
+    return np.array([_dot(row, x) for row in matrix])
 
 
 def plain_gmres(
@@ -52,20 +63,20 @@ def plain_gmres(
     restart = min(restart or size, maxiter)
     x, total = np.zeros(size), 0
     while True:
-        r = b - matrix @ x
-        norm = np.linalg.norm(r)
+        r = b - _product(matrix, x)
+        norm = np.sqrt(_dot(r, r))
         if norm <= tolerance:
             return PlainSolution(x, total, True)
         if total >= maxiter:
             return PlainSolution(x, total, False)
         basis, columns, turns, g = [r / norm], [], [], [norm]
         while True:
-            w = matrix @ precondition(basis[-1])
+            w = _product(matrix, precondition(basis[-1]))
             h = []
             for v in basis:
-                h.append(w @ v)
+                h.append(_dot(w, v))
                 w = w - h[-1] * v
-            beyond = np.linalg.norm(w)
+            beyond = np.sqrt(_dot(w, w))
             for i, (c, s) in enumerate(turns):
                 h[i], h[i + 1] = c * h[i] + s * h[i + 1], c * h[i + 1] - s * h[i]
             radius = np.sqrt(h[-1] ** 2 + beyond**2)
@@ -86,8 +97,8 @@ def plain_gmres(
         y = np.zeros(count)
         for i in reversed(range(count)):
             if upper[i, i] != 0:
-                y[i] = (g[i] - upper[i, i + 1 :] @ y[i + 1 :]) / upper[i, i]
-        x = x + precondition(np.array(basis).T @ y)
+                y[i] = (g[i] - _dot(upper[i, i + 1 :], y[i + 1 :])) / upper[i, i]
+        x = x + precondition(_product(np.array(basis).T, y))
         if by_residual and radius == 0:
             return PlainSolution(x, total, False)
         if ended and not by_residual:

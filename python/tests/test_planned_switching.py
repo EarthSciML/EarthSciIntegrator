@@ -12,6 +12,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -19,7 +20,7 @@ import pytest
 from earthsci_integrator import RunOptions, UnsupportedError, load_plan, replay, run
 from earthsci_integrator.operators import plan_problem
 from earthsci_integrator.operators.sites import Sites, discover, shift_name, with_shifts
-from made_plans import at, derivative_of, document, op, structure, unknown, write_plan
+from made_plans import at, cellwise, derivative_of, document, op, structure, unknown, write_plan
 from planner import PLANNER, needs_compiler, needs_planner
 from switching_problem import lowered
 
@@ -354,3 +355,40 @@ def test_a_document_without_the_sites_is_left_as_it_is():
     assert with_shifts(comparing("<", left="t"), sites, [number]) is None
     shifted = json.dumps(with_shifts(comparing("<"), sites, [number]))
     assert shift_name(number) in shifted
+
+
+@pytest.mark.parametrize("time_switch", [False, True])
+def test_two_pointwise_sites_take_constant_grid_calls(tmp_path, monkeypatch, time_switch):
+    seen = []
+    original = plan_problem.PlannedOperator.rhs
+
+    def counted(self, u, p, t, forcing):
+        jax.debug.callback(seen.append, t)
+        return original(self, u, p, t, forcing)
+
+    monkeypatch.setattr(plan_problem.PlannedOperator, "rhs", counted)
+
+    def calls(n):
+        seen.clear()
+        x = at("M.x")
+        above = op("ifelse", op(">", x, 1.0), -2.0, -1.0)
+        if time_switch:
+            above = op("ifelse", op("<", "t", 1.0), above, -3.0)
+        rate = op("ifelse", op("<", x, 0.0), 1.0, above)
+        grid = op("makearray", regions=[[[1, n]]], values=[cellwise(rate, n)])
+        model = {
+            "variables": {"x": unknown(0.0, "cell")},
+            "equations": [derivative_of("M.x", grid)],
+        }
+        entry = {"writes": ["M.x"], "structure": structure()}
+        documents = {("a", "rhs"): document({"M": model}, n)}
+        path = write_plan(tmp_path / str(n), documents, {"a": entry}, {"alg": "Tsit5"})
+        spec = load_plan(path).spec
+        assert spec.problem.surfaces == 2 * n + time_switch
+        result = run(spec)
+        jax.effects_barrier()
+        assert result.succeeded
+        np.testing.assert_allclose(result.final_state, 0.0, atol=1e-12)
+        return len(seen)
+
+    assert calls(4) == calls(64) > 0

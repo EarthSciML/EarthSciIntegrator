@@ -131,6 +131,8 @@ class _Attempt:
             newton_solves=self.work.newton_solves + needed,
             newton_iterations=self.work.newton_iterations + made.iterations,
         )
+        if newton.correct is not None:
+            return newton.correct(f, self.linear, stage, made.z)
         return made.z
 
     def result(self, u: jax.Array, error: jax.Array | None = None) -> ImplicitResult:

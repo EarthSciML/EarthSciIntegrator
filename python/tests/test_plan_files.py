@@ -32,6 +32,7 @@ from earthsci_integrator.schedule import (
     StepOptions,
     StrangNode,
     SubcycleNode,
+    names_a_value,
     walk,
 )
 from earthsci_integrator.tableau import tableau
@@ -123,6 +124,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
             case LeafNode():
                 stages = node.domain.check_stages and tableau(node.alg).family != "rosenbrock"
                 bounded = node.domain.nonnegative and stages
+                named = names_a_value(node.control.abstol)
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
                 solvable = node.linsolve is None or (
                     node.jacobian == "symbolic"
@@ -131,13 +133,14 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 in_blocks = node.linsolve is not None and node.linsolve.kind == "block_lu"
                 precisions = [PrecisionRoles()] + [PrecisionRoles(factors="f32")] * in_blocks
                 precise = config.precision[node.id] in precisions
-                return solvable and precise and not scoped and not bounded
+                return solvable and precise and not scoped and not bounded and not named
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
                 tolerance = node.tolerance
                 located = tolerance is not None and tolerance.locate
-                return not node.group and not located
+                named = tolerance is not None and names_a_value(tolerance.abstol)
+                return not node.group and not located and not named
             case EveryNode():
                 return node.hold == "none"
             case SolveNode():

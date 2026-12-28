@@ -135,6 +135,8 @@ class Switching:
     """The number of each of the leaf's operators that has surfaces, and their places here."""
     zero_side: np.ndarray
     state_free: np.ndarray
+    cells: int
+    """Width of each independent site block, or one for serial decisions."""
     can_slide: bool
     """Whether the leaf's method can integrate a sliding mode."""
     buffers: frozenset[int]
@@ -162,12 +164,22 @@ class Switching:
             zero_side[own] = surfaces.zero_side
             state_free[own] &= surfaces.state_free
             places.append((number, as_index(own)))
+        cells = 1
+        if len(operators) == 1 and found[0].independent_cells:
+            width = np.count_nonzero(~state_free) // found[0].sites_per_cell
+            if (
+                width
+                and operators[0].writes.size % width == 0
+                and np.array_equal(operators[0].writes, context.positions(node))
+            ):
+                cells = width
         return cls(
             slots=slots,
             total=context.problem.surfaces,
             operators=tuple(places),
             zero_side=zero_side,
             state_free=state_free,
+            cells=cells,
             can_slide=tableau(node.alg).family != "rosenbrock",
             buffers=frozenset(
                 number
@@ -185,6 +197,30 @@ class Switching:
     def may_slide(self) -> bool:
         """Whether a step can be taken in a sliding mode."""
         return self.can_slide and not bool(self.state_free.all())
+
+    @property
+    def grid_order(self) -> jax.Array:
+        """Number slots consecutively across grid blocks, ignoring state-free sites."""
+        if self.cells > 1 and self.state_free.any():
+            return jnp.asarray(np.cumsum(~self.state_free) - 1)
+        return jnp.arange(self.count)
+
+    def blocks(self, values: jax.Array) -> jax.Array:
+        """One row per state-dependent site, keeping the original cell order."""
+        if self.cells > 1 and self.state_free.any():
+            values = values[~self.state_free]
+        return values.reshape(-1, self.cells)
+
+    def batch(self, left: jax.Array, number: jax.Array) -> jax.Array:
+        """Take the remaining cells of the first pending site in document order."""
+        if self.cells == self.count:
+            return left
+        blocks = self.grid_order // self.cells
+        return left & (blocks == blocks[number])
+
+    def simultaneous(self, active: jax.Array) -> jax.Array:
+        """Whether any cell has more than one active surface."""
+        return jnp.any(jnp.sum(self.blocks(active), axis=0) > 1)
 
     def held(self, p: jax.Array, side: jax.Array) -> jax.Array:
         """Return the parameters with the shifts that hold each surface on its side."""
@@ -264,13 +300,19 @@ class Located:
 
         def step(progress: Progress) -> Progress:
             started, left, first, made = progress
-            here = started & (jnp.arange(count) == jnp.argmax(left))
+            here = self.surfaces.batch(left, jnp.argmax(left))
+            here = started & here
             side = jnp.where(here, jnp.int8(1), base)
             value, fault = equations.as_written(self.surfaces.held(p, side))(u, t)
             rate, failed = self.rates(equations, value, u, t)
             below = jnp.where(started, made.below, rate)
             weights = _weight(below, rate)
-            share = jnp.sum(jnp.where(here, weights, 0.0)).astype(u.dtype)
+            shares = jnp.where(here, weights, 0.0).astype(u.dtype)
+            cells = self.surfaces.cells
+            if cells > 1:
+                share = jnp.tile(self.surfaces.blocks(shares).sum(axis=0), u.size // cells)
+            else:
+                share = jnp.sum(shares)
             return Progress(
                 started=jnp.bool_(True),
                 left=left & ~here,
@@ -373,7 +415,8 @@ class Located:
 
         def step(progress: Progress) -> Progress:
             number = jnp.argmax(progress.left)
-            here = order == number
+            index = slice(None) if surfaces.cells > 1 else number
+            here = surfaces.batch(progress.left, number)
             side = jnp.where(at_once & (order < number), settled, progress.mode.side)
             others = progress.mode.sliding & ~here
 
@@ -381,19 +424,19 @@ class Located:
                 mode = Mode(jnp.where(here, held, side), others)
                 value, fault = self.field(equations, mode, u, t)
                 made = self.rates(equations, value, u, t)
-                return made.value[number], first_failed(fault, made.fault)
+                return made.value[index], first_failed(fault, made.fault)
 
             (below, above), faults = lax.map(rate, jnp.array([-1, 1], jnp.int8))
             fault = _first_of_two(faults)
             slides = (below > 0.0) & (above < 0.0)
-            chosen = _side(below, above, otherwise[number])
+            chosen = _side(below, above, otherwise[index])
             side = jnp.where(here & ~slides, chosen, side)
             sliding = others | (here & slides)
             found = Hindrance.none()._replace(fault=fault)
             if check:
                 found = found.then(
                     lax.cond(
-                        slides,
+                        jnp.any(here & slides) if surfaces.cells > 1 else slides,
                         lambda: self._sliding_fails(equations, Mode(side, sliding), here, u, t),
                         Hindrance.none,
                     )
@@ -418,23 +461,37 @@ class Located:
         if not surfaces.can_slide:
             return Hindrance.none()._replace(obstacle=jnp.int32(Obstacle.SLIDES), first=first)
 
+        if surfaces.cells == surfaces.count:
+            return Hindrance.none()
+
         def coupled() -> Hindrance:
             made = self.slide(equations, self.p, mode, u, t)
             least = _COUPLED * (jnp.abs(made.below) + jnp.abs(made.above))
             base = jnp.where(sliding, jnp.int8(-1), mode.side)
-            order = jnp.arange(surfaces.count)
 
             def step(
                 progress: tuple[jax.Array, Hindrance],
             ) -> tuple[jax.Array, Hindrance]:
                 left, found = progress
                 number = jnp.argmax(left)
-                here = order == number
+                here = surfaces.batch(left, number)
                 held = surfaces.held(self.p, jnp.where(here, jnp.int8(1), base))
                 value, fault = equations.as_written(held)(u, t)
                 rates, failed = self.rates(equations, value, u, t)
                 moved = jnp.abs(rates - made.below) > least
-                moved &= sliding & ~here & (joined | joined[number])
+                moved &= sliding & ~here
+                if surfaces.cells > 1:
+                    # Only the shifted surface in the same cell can change this rate.
+                    indices = surfaces.grid_order % surfaces.cells
+                    start = number - indices[number]
+                    source = start + indices
+                    moved &= here[source] & (joined | joined[source])
+                    # Report the first shifted cell, then the first affected site in it.
+                    cell = jnp.argmax(surfaces.blocks(moved).any(axis=0))
+                    number = start + cell
+                    moved &= indices == cell
+                else:
+                    moved &= joined | joined[number]
                 return left & ~here, found.then(
                     Hindrance(
                         jnp.where(jnp.any(moved), Obstacle.COUPLED, 0).astype(jnp.int32),
@@ -451,7 +508,7 @@ class Located:
             start = sliding, Hindrance.none()._replace(fault=made.fault)
             return lax.while_loop(remain, step, start)[1]
 
-        return lax.cond(jnp.sum(sliding) > 1, coupled, Hindrance.none)
+        return lax.cond(surfaces.simultaneous(sliding), coupled, Hindrance.none)
 
     def start(
         self, equations: Equations, value: jax.Array, u: jax.Array, t: jax.Array
@@ -480,7 +537,7 @@ class Located:
         def step(progress: Progress) -> Progress:
             before = progress.mode
             after, found = self._decide(equations, before, on, zero_side, u, t, check=False)
-            settled = _same(after, before) | (jnp.sum(on) <= 1)
+            settled = _same(after, before) | ~surfaces.simultaneous(on)
             cycles = ~settled & _same(after, progress.earlier)
             found = found._replace(
                 obstacle=jnp.where(cycles, Obstacle.CYCLE, found.obstacle).astype(jnp.int32),
@@ -779,7 +836,10 @@ class Watcher:
         return replace(self.equations, mode=InMode(self.located, watch.mode))
 
     def begin(
-        self, u: jax.Array, t: jax.Array, frozen: Callable[[], jax.Array] | None
+        self,
+        u: jax.Array,
+        t: jax.Array,
+        frozen: Callable[[], tuple[jax.Array, DocumentFault]] | None,
     ) -> tuple[Watch, Hindrance]:
         """Return the mode and the monitors at the start of the invocation.
 
@@ -788,8 +848,14 @@ class Watcher:
         value, fault = self.located.functions(self.equations, u, t)
         added = None
         if frozen is not None:
-            added = lax.cond(jnp.any(value == 0.0), frozen, lambda: jnp.zeros_like(u))
+            added, failed = lax.cond(
+                jnp.any(value == 0.0), frozen, lambda: (jnp.zeros_like(u), no_document_fault())
+            )
+            fault = first_failed(fault, failed)
         equations = self._in_step(added)
+        # A failed frozen evaluation cannot supply a direction for a decision.
+        if frozen is not None:
+            value = jnp.where(fault.check >= 0, jnp.inf, value)
         mode, hindrance = self.located.start(equations, value, u, t)
         monitors, failed = self.located.monitors(equations, mode, u, t)
         fault = first_failed(first_failed(fault, hindrance.fault), failed)
@@ -828,13 +894,13 @@ class Watcher:
         """
         mode, before = watch.mode, watch.monitors
         added = _of_step(watch, added, computed)
-        taken = computed | skipped
+        searched = computed & sizes.searching
+        taken = accepted | skipped | (searched & (made.failure == Failure.NONE))
         monitors, fault = lax.cond(
             taken,
             lambda: self.located.monitors(self._in_step(added), mode, made.u, end),
             lambda: Evaluation(before, no_document_fault()),
         )
-        searched = computed & sizes.searching
         begins = accepted & ~sizes.searching & ~sizes.crosses
         begins &= jnp.any(crossed(before, monitors))
         bracket = watch.bracket.after(sizes.h, before, monitors, made.failure != Failure.NONE)
@@ -876,7 +942,7 @@ class Watcher:
             reaches, decided, lambda: (mode, ending.monitors, Hindrance.none())
         )
         monitors = jnp.where(advances, monitors, watch.monitors)
-        bracket = _where(advances, Bracket.none(), ending.bracket)
+        bracket = _where(ending.retried, ending.bracket, Bracket.none())
         return Watch(now, monitors, bracket, ending.added), ~_same(now, mode), hindrance
 
     def repeat(

@@ -1,0 +1,46 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/scaled_decay.esm",
+  "description": "One controller for each cell; Box.tol is a value of the object keyed by state.",
+  "operators": {
+    "plain": {
+      "select": {
+        "variables": "Box.y"
+      }
+    },
+    "scaled": {
+      "select": {
+        "variables": "Box.x"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.5
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "plain_leaf",
+        "leaf": "plain",
+        "alg": "Rosenbrock23",
+        "control": {
+          "reltol": 0.001,
+          "abstol": 0.001,
+          "dt_scope": "cell"
+        }
+      },
+      {
+        "id": "scaled_leaf",
+        "leaf": "scaled",
+        "alg": "Rosenbrock23",
+        "control": {
+          "reltol": 0.001,
+          "abstol": {
+            "Box.x": "Box.tol"
+          },
+          "dt_scope": "cell"
+        }
+      }
+    ]
+  }
+}

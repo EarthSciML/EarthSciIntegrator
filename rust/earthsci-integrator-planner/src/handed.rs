@@ -60,6 +60,31 @@ pub fn may_switch(bytes: &[u8]) -> bool {
     serde_json::from_slice::<Value>(bytes).is_ok_and(|v| has(&v))
 }
 
+/// The operators an adaptive `leaf` or `coupled` node of the resolved
+/// schedule names, its `frozen` and `imex` entries included: only such a
+/// leaf locates switching surfaces (spec/methods.md §16.3), so only their
+/// right-hand sides have to stay as written.
+pub fn adaptive_operators(schedule: &Value) -> BTreeSet<String> {
+    fn walk(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(m) => {
+                let leaf = m.contains_key("leaf") || m.contains_key("coupled");
+                if leaf && !m.contains_key("dt") {
+                    for k in ["leaf", "coupled", "frozen", "imex"] {
+                        m.get(k).into_iter().for_each(|x| strings(x, out));
+                    }
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(schedule, &mut out);
+    out
+}
+
 /// The identities of the observeds `p` defines that the definitions of its
 /// observed `o` read, directly or through other observeds.
 fn read_ids(p: &Parsed, o: &str) -> BTreeSet<String> {
@@ -348,11 +373,12 @@ struct Position {
     writes: BTreeSet<String>,
 }
 
-/// Every string of `node`'s subtree (keys excepted).
-fn strings(node: &Value, out: &mut BTreeSet<String>) {
+/// Schedule strings except keys and metadata of frozen `every` entries.
+fn strings(node: &Value, out: &mut impl Extend<String>) {
     match node {
-        Value::String(s) => {
-            out.insert(s.clone());
+        Value::String(s) => out.extend([s.clone()]),
+        Value::Object(m) if m.get("every").is_some_and(Value::is_string) => {
+            strings(&m["every"], out)
         }
         Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
         Value::Object(m) => m.values().for_each(|v| strings(v, out)),
@@ -459,14 +485,6 @@ type Occurrence = Option<(String, usize)>;
 /// sequence after `after`).
 fn occurrences(schedule: &Value, step: &Value) -> BTreeMap<String, Vec<Occurrence>> {
     const CHILDREN: [&str; 4] = ["sequence", "strang", "subcycle", "every"];
-    fn strings(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::String(s) => out.push(s.clone()),
-            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
-            Value::Object(m) => m.values().for_each(|x| strings(x, out)),
-            _ => {}
-        }
-    }
     fn walk(node: &Value, at: Occurrence, out: &mut BTreeMap<String, Vec<Occurrence>>) {
         let Some(m) = node.as_object() else { return };
         let mut docs = Vec::new();
@@ -479,7 +497,7 @@ fn occurrences(schedule: &Value, step: &Value) -> BTreeMap<String, Vec<Occurrenc
                 .or_default()
                 .push(None);
         }
-        let mut names = Vec::new();
+        let mut names = Vec::<String>::new();
         for (k, v) in m {
             if !CHILDREN.contains(&k.as_str()) && !matches!(k.as_str(), "limits" | "id" | "map") {
                 strings(v, &mut names);
@@ -558,7 +576,9 @@ struct Sequence {
     /// The first child after the leading children of an `after` (of the
     /// enclosing subcycle, or `step.after` for the root): no span holds
     /// children on both sides of it.
-    boundary: Option<usize>,
+    /// The same holds of a cut of the root, where the other side of a
+    /// recorded lift runs (§7.8).
+    boundaries: BTreeSet<usize>,
 }
 
 /// The position of the child after the one `after` names among `children`.
@@ -610,7 +630,7 @@ fn sequences(
                 limits,
                 group_writes: group.map(|(writes, _)| writes.clone()),
                 group_sets: group.map_or_else(Vec::new, |(_, sets)| sets.to_vec()),
-                boundary: after_boundary(after, children),
+                boundaries: after_boundary(after, children).into_iter().collect(),
             });
         }
         for key in ["sequence", "strang"] {
@@ -645,18 +665,34 @@ fn sequences(
     out
 }
 
+/// The resolved schedule the pass walks.
+pub struct Walk<'a> {
+    pub schedule: &'a Value,
+    pub step: &'a Value,
+    pub tspan: (f64, f64),
+    /// Children of the root sequence no span may reach across (§7.8).
+    pub cuts: &'a [usize],
+}
+
 /// The pass (§6.14). `docs` are the plan's documents; the consumer kinds
 /// among them are read and, when they read handed values, rewritten.
 pub fn apply(
     info: &ModelInfo,
     changeable: &BTreeSet<String>,
-    schedule: &Value,
-    step: &Value,
-    tspan: (f64, f64),
+    walk: &Walk<'_>,
     writes_of: &dyn Fn(&str) -> Option<Vec<String>>,
     docs: &mut [Doc<'_>],
 ) -> Result<Option<Outcome>, String> {
-    let seqs = sequences(info, schedule, step.get("after"), writes_of);
+    let Walk {
+        schedule,
+        step,
+        tspan,
+        cuts,
+    } = *walk;
+    let mut seqs = sequences(info, schedule, step.get("after"), writes_of);
+    if let Some(root) = seqs.first_mut().filter(|_| !cuts.is_empty()) {
+        root.boundaries.extend(cuts);
+    }
     if seqs.is_empty() {
         return Ok(None);
     }
@@ -726,7 +762,7 @@ pub fn apply(
             }
             let mut open: Option<Span> = None;
             for (k, docs_at) in at.iter().enumerate() {
-                if s.boundary == Some(k) {
+                if s.boundaries.contains(&k) {
                     if let Some(sp) = open.take() {
                         spans.push(sp);
                     }
