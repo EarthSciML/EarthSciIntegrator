@@ -1879,7 +1879,7 @@ fn groups_of_several_columns_share_calls() {
         // A scalar beside the arrays: the total's inflow, scaled.
         vars["gain"] = json!({"type": "parameter", "default": 1.0});
         // An array with the same values in every column, summed over with a
-        // state, but backed by a separate buffer in each column.
+        // state, so that the lanes of a call read one buffer of it.
         vars["w"] = json!({"type": "parameter", "shape": ["salt"], "default": [0.25, 0.75]});
         let by_x = |v: &Value, f: &dyn Fn(usize, f64) -> f64| -> Value {
             fn each(v: &Value, f: &dyn Fn(f64) -> f64) -> Value {
