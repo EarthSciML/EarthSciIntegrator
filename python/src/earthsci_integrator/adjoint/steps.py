@@ -10,8 +10,10 @@ from typing import cast
 
 import numpy as np
 
-from ..errors import UnsupportedError
+from ..errors import ConfigError, UnsupportedError
 from ..operators.interface import AdjointOperator
+from ..operators.planned_products import DifferentiatedOperator
+from ..problem import RunSpec
 from ..program.context import BuildContext
 from ..program.leaf import tolerances_of
 from ..program.method import (
@@ -21,7 +23,7 @@ from ..program.method import (
     SdirkMethod,
     step_method,
 )
-from ..schedule import LeafNode
+from ..schedule import LeafNode, walk
 from .equations import AdjointMethod
 from .explicit import ExplicitAdjoint
 from .implicit import LinearizedAdjoint, OneStageAdjoint, SdirkAdjoint
@@ -90,6 +92,25 @@ def _require_products(
             if not hasattr(operator, product):
                 raise UnsupportedError(
                     f"the adjoint of operator {name!r}, which has no {product}", node.id
+                )
+
+
+def require_parameters(spec: RunSpec, chosen: np.ndarray) -> None:
+    """Raise `ConfigError` if a plan lacks an operator's derivatives by a chosen parameter.
+
+    `chosen` marks the parameters that `adjoint.wrt` names.
+    """
+    names = {spec.problem.param_names[i] for i in np.flatnonzero(chosen).tolist()}
+    for node in walk(spec.config.schedule):
+        for name in node.operators if isinstance(node, LeafNode) else ():
+            operator = spec.problem.operators[name]
+            if not isinstance(operator, DifferentiatedOperator):
+                continue
+            if missing := sorted(names & {*operator.not_differentiated}):
+                raise ConfigError(
+                    f"schedule node {node.id!r}: operator {name!r}: parameter {missing[0]!r} is "
+                    "outside the plan's adjoint parameter axis, which has those that the run "
+                    "configuration named when the plan was made"
                 )
 
 

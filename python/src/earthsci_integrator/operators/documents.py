@@ -5,7 +5,7 @@ states and parameters a document has, the order they are in, and its checks.
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from math import prod
@@ -50,6 +50,8 @@ class CompiledDocument:
     """The initial value of each of its states, column-major."""
     index_sets: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     """The name of each dimension of its arrays, where the document names them."""
+    initial_names: frozenset[str] = frozenset()
+    """What its `ic` equations read, directly or through observeds."""
 
     @property
     def shapes(self) -> dict[str, tuple[int, ...]]:
@@ -112,7 +114,7 @@ def compile_document(
     parts = np.split(state, np.cumsum(sizes)[:-1])
     names = [block.name for block in program.state_layout]
     start = dict(zip(names, parts, strict=False))
-    return CompiledDocument(path, program, start, _index_sets(document))
+    return CompiledDocument(path, program, start, _index_sets(document), _initial_names(document))
 
 
 def _index_sets(document: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
@@ -124,6 +126,45 @@ def _index_sets(document: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
             if all(isinstance(each, str) for each in shape):
                 found[f"{component}.{name}"] = tuple(shape)
     return found
+
+
+def _initial_names(document: Mapping[str, Any]) -> frozenset[str]:
+    """Return every name in a document's `ic` equations, and in the equations of the observeds
+    that these name."""
+    read: dict[str, set[str]] = {}
+    pending: set[str] = set()
+    models = list(document.get("models", {}).values())
+    while models:
+        model = models.pop()
+        models.extend(model.get("subsystems", {}).values())
+        for equation in model.get("equations", ()):
+            lhs = equation["lhs"]
+            while isinstance(lhs, dict) and lhs.get("op") == "faq":
+                lhs = lhs["expr"]
+            match lhs:
+                case str(name) | {"op": "index", "args": [str(name), *_]}:
+                    read.setdefault(name, set()).update(_strings(equation["rhs"]))
+                case {"op": "ic"}:
+                    pending.update(_strings(equation["rhs"]))
+    found: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name not in found:
+            found.add(name)
+            pending |= read.get(name, set())
+    return frozenset(found)
+
+
+def _strings(expression: Any) -> Iterator[str]:
+    match expression:
+        case str():
+            yield expression
+        case dict():
+            for each in expression.values():
+                yield from _strings(each)
+        case list():
+            for each in expression:
+                yield from _strings(each)
 
 
 @dataclass(frozen=True, eq=False)

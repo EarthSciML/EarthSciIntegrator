@@ -13,12 +13,21 @@ from jsonschema import Draft202012Validator
 
 from ..adjoint import Gradient, gradient
 from ..adjoint.objective import adjoint_of, differentiated
-from ..errors import IntegratorError, RunError, UnsupportedError
+from ..errors import ConfigError, IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
 from ..host.tape import write_tape
 from ..problem import RunOptions, RunSpec
-from .cases import Case, Plans, Suite, build_case, load_cases, load_expected, skipped_construct
+from .cases import (
+    Case,
+    Plans,
+    Suite,
+    build_case,
+    load_cases,
+    load_expected,
+    load_suite,
+    skipped_construct,
+)
 from .checks import check_case, gradient_refusal, reason_not_made
 
 
@@ -56,16 +65,28 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
     derivative = None
     if made is not None:
         u0 = None if made.u0 is None else made.u0[columns]
-        derivative = made.functional, {"u0": u0, "p": _matched(made, spec)}
+        derivative = made.functional, {"u0": u0, "p": _matched(made, spec, case)}
     write_result(result, case.id, result_path, derivative=derivative)
     write_tape(tape, tape_path)
     return result
 
 
-def _matched(made: Gradient, spec: RunSpec) -> np.ndarray | None:
-    """Return the derivatives by the parameters that `adjoint.wrt` matches, and no others."""
+def _matched(made: Gradient, spec: RunSpec, case: Case) -> np.ndarray | None:
+    """Return the derivatives by the parameters that `adjoint.wrt` matches, and no others.
+
+    Those of a plan are in the order of the case's parameters, without those that a
+    hand-written problem has not.
+    """
+    if made.p is None:
+        return None
     _, matched = differentiated(adjoint_of(spec), spec.problem)
-    return None if made.p is None else made.p[matched]
+    order = list(range(made.p.size))
+    if case.parameters is not None:
+        names = [name.rpartition(".")[2] for name in spec.problem.param_names]
+        if any(names.count(name) != 1 for name in case.parameters):
+            raise ConfigError(f"the plan of case {case.id!r} has the parameters {names}")
+        order = [names.index(name) for name in case.parameters]
+    return made.p[[i for i in order if matched[i]]]
 
 
 def run_cases(cases: Sequence[Case], out: Path, plans: Plans | None = None) -> int:
@@ -185,7 +206,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
     options = parser.parse_args(arguments)
     suite = Suite.find(options.suite)
-    cases = load_cases(suite.cases)
+    cases = load_suite(suite)
     if options.only is not None:
         if unknown := sorted(set(options.only) - {case.id for case in cases}):
             parser.error(f"suite {suite.name} has no case {', '.join(unknown)}")
