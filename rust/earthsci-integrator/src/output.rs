@@ -4,6 +4,17 @@ use crate::{Error, Scalar};
 use earthsci_integrator_planner::output::{check_destinations, node_name, valid_group, Output};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Where a state's elements are in the vector a run hands to
+/// [`Streams::sample`].
+pub(crate) type Places<'a> = dyn Fn(&str) -> std::ops::Range<usize> + 'a;
+
+/// The places of the states whose elements have the sorted names `names`.
+pub(crate) fn places(names: &[String]) -> impl Fn(&str) -> std::ops::Range<usize> + '_ {
+    |name| {
+        names.partition_point(|n| n.as_str() < name)..names.partition_point(|n| n.as_str() <= name)
+    }
+}
+
 /// Why the output streams could not be reopened at a restart (D198).
 pub(crate) enum ResumeError {
     /// A store holds fewer records than the restart needs: records a
@@ -336,17 +347,13 @@ mod filesystem {
         Ok(())
     }
 
-    fn fields(s: &Sink, names: &[String]) -> Vec<Field> {
+    fn fields(s: &Sink, places: &Places<'_>) -> Vec<Field> {
         s.variables
             .iter()
-            .map(|(name, v)| {
-                let start = names.partition_point(|n| n < name);
-                let end = names.partition_point(|n| n <= name);
-                Field {
-                    node: v.node.clone(),
-                    dofs: start..end,
-                    shape: v.axes.iter().map(|a| s.axes[a].length).collect(),
-                }
+            .map(|(name, v)| Field {
+                node: v.node.clone(),
+                dofs: places(name),
+                shape: v.axes.iter().map(|a| s.axes[a].length).collect(),
             })
             .collect()
     }
@@ -360,7 +367,7 @@ mod filesystem {
         /// records there. A destination it did not claim is still refused.
         pub(crate) fn open(
             output: Option<&'a Output>,
-            names: &[String],
+            places: &Places<'_>,
             time: f64,
             overwrite: bool,
         ) -> Result<Self, Error> {
@@ -413,7 +420,7 @@ mod filesystem {
                 active.push(Stream {
                     sink: s,
                     writer,
-                    fields: fields(s, names),
+                    fields: fields(s, places),
                     committed: 0,
                 });
             }
@@ -427,7 +434,7 @@ mod filesystem {
         /// positions, must agree.
         pub(crate) fn resume(
             output: Option<&'a Output>,
-            names: &[String],
+            places: &Places<'_>,
             time: f64,
             recorded: Option<&[crate::restart::SinkPosition]>,
         ) -> Result<Self, ResumeError> {
@@ -512,7 +519,7 @@ mod filesystem {
                 active.push(Stream {
                     sink: s,
                     writer,
-                    fields: fields(s, names),
+                    fields: fields(s, places),
                     committed,
                 });
             }
@@ -590,6 +597,21 @@ mod filesystem {
             Ok(())
         }
 
+        /// Whether a stream takes a record at `time`, after its first one.
+        pub(crate) fn takes(&self, time: f64) -> bool {
+            self.active.iter().any(|s| {
+                let times = &s.sink.times[s.committed.saturating_sub(1)..];
+                // Boundaries can only match the next record. Interior stops
+                // are collected before any of them are committed.
+                match times.first() {
+                    Some(&next) if next < time => {
+                        times.get(times.partition_point(|&t| t < time)) == Some(&time)
+                    }
+                    next => next == Some(&time),
+                }
+            })
+        }
+
         pub(crate) fn close(self, time: f64) -> Result<(), Error> {
             let prefix = self.prefix();
             for s in self.active {
@@ -615,7 +637,7 @@ pub(crate) struct Streams;
 impl Streams {
     pub(crate) fn open(
         output: Option<&Output>,
-        _: &[String],
+        _: &Places<'_>,
         _: f64,
         _: bool,
     ) -> Result<Self, Error> {
@@ -628,11 +650,11 @@ impl Streams {
     }
     pub(crate) fn resume(
         output: Option<&Output>,
-        names: &[String],
+        places: &Places<'_>,
         time: f64,
         _: Option<&[crate::restart::SinkPosition]>,
     ) -> Result<Self, ResumeError> {
-        Ok(Self::open(output, names, time, false)?)
+        Ok(Self::open(output, places, time, false)?)
     }
     pub(crate) fn sync(&self) -> Result<(), Error> {
         Ok(())
@@ -642,6 +664,9 @@ impl Streams {
     }
     pub(crate) fn sample<T: Scalar>(&mut self, _: f64, _: &[T]) -> Result<(), Error> {
         Ok(())
+    }
+    pub(crate) fn takes(&self, _: f64) -> bool {
+        false
     }
     pub(crate) fn close(self, _: f64) -> Result<(), Error> {
         Ok(())

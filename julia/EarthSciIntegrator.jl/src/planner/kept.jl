@@ -22,7 +22,7 @@ and no derivative document holds one ([`kept_no_derivative`](@ref) checks
 it). Parameter products are not eligible; state documents are evaluated once.
 """
 const KEPT_ELIGIBLE = (
-    "handed", "rhs", "residual", "frozen_residual", "map", "limit", "held", "lagged", "averaged", "step_start", "invariant",
+    "handed", "rhs", "residual", "frozen_residual", "map", "limit", "abstol", "held", "lagged", "averaged", "step_start", "invariant",
     "jacobian", "split_jacobian", "time_derivative", "switching",
 )
 """The kinds of derivative documents (§6.6, §6.7)."""
@@ -140,7 +140,7 @@ function parameter_observeds(m::PlanModel, changeable::Set{String})
     # The observeds the `ic` equations reach.
     ic = Set{String}()
     todo = Set{String}()
-    for (_, e) in flat.field_ics
+    for e in start_expressions(flat)
         _read_strings!(todo, _ser(e))
     end
     stack = collect(todo)

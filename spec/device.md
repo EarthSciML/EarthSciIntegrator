@@ -151,6 +151,7 @@ In a runtime without a host stepper, every recovery the specification defines is
 | Reject and shrink: a non-finite error, a domain violation, a Newton failure ($h/2$), a singular $W$ | spec/methods.md §8.5 |
 | The retry with the original matrix after row equilibration | spec/methods.md §4.2 |
 | The pivoted fallback of a block reduction whose factors are not accepted, and the dense fallback of a bordered column | spec/operator-interface.md §8.3, spec/methods.md §4.2 |
+| The second solve of a leaf's `gmres` with its `fallback` preconditioner | spec/methods.md §4.5 |
 | The shifted retry of a Newton system | spec/methods.md §15.3 (D235) |
 | The `recover` ladder of a `solve` node | spec/methods.md §15.7 |
 | Rejected trials and located switches | spec/methods.md §16.6, §18.3, §18.6 |

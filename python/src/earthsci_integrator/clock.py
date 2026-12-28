@@ -666,11 +666,13 @@ def _leaf_steps(
 
 
 @lru_cache(maxsize=1)
-def table_sizes(clock: RunClock, capacity: int) -> tuple[tuple[tuple[int, int, int], ...], int]:
+def table_sizes(
+    clock: RunClock, capacity: int
+) -> tuple[tuple[tuple[int, int, int], ...], int, tuple[int, ...]]:
     """Return the most entries that any `capacity` macro steps in a row need.
 
-    They are the invocations, the steps and the clipping steps of each table, and the number
-    of stops.
+    They are the invocations, the steps and the clipping steps of each table, the number
+    of stops and the invocations of each solve node.
     """
     first = np.arange(clock.macro.count)
     last = np.minimum(first + capacity, clock.macro.count)
@@ -686,7 +688,8 @@ def table_sizes(clock: RunClock, capacity: int) -> tuple[tuple[tuple[int, int, i
     start, end = (
         np.searchsorted(clock.stops, clock.macro.bounds[k], side="right") for k in (first, last)
     )
-    return tuple(tables), int((end - start).max())
+    solutions = tuple(node.most_within(capacity) for node in clock.solutions)
+    return tuple(tables), int((end - start).max()), solutions
 
 
 def segment_inputs(
@@ -712,7 +715,7 @@ def segment_inputs(
     if not (0 < count <= capacity and 0 <= first <= clock.macro.count - count):
         raise ValueError(f"{count} macro steps from number {first}, at most {capacity}")
     last = first + count
-    sizes_of_tables, stop_size = table_sizes(clock, capacity)
+    sizes_of_tables, stop_size, solution_sizes = table_sizes(clock, capacity)
     bounds = clock.macro.bounds
     start, end = np.searchsorted(clock.stops, bounds[[first, last]], side="right")
     in_segment = slice(start, end)
@@ -734,9 +737,8 @@ def segment_inputs(
             clipped=clipped,
         )
 
-    def solutions(node: RecordedSolutions) -> SolutionTable:
+    def solutions(node: RecordedSolutions, length: int) -> SolutionTable:
         rows = slice(*np.searchsorted(node.macro, [first, last]))
-        length = node.most_within(capacity)
         return SolutionTable(
             z=_padded(node.z[rows], length, 0.0),
             last_pass=_padded(node.last_pass[rows], length, 0.0),
@@ -761,7 +763,7 @@ def segment_inputs(
             if kept is None
             else _padded(_slots(kept[first + 1 : last + 1]), capacity, -1, np.int32)
         ),
-        solutions=tuple(map(solutions, clock.solutions)),
+        solutions=tuple(map(solutions, clock.solutions, solution_sizes)),
     )
 
 

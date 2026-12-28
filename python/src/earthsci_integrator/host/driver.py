@@ -28,6 +28,7 @@ from ..problem import Problem, RunSpec
 from ..program.carry import Carry, SegmentProgram, initial_carry, record_buffers
 from ..program.composite import build_program
 from ..program.context import BuildContext, build_context, visits_per_macro_step
+from ..program.forcing import ForcingEpochs
 from ..program.leaf import paused_leaf
 from ..program.records import (
     CLIPS,
@@ -499,8 +500,10 @@ class Program:
             return np.arange(done + 1, done + count + 1) % every == 0
         return self._kept[done + 1 : done + count + 1]
 
-    def _within_reach(self, first: int, t: float, count: int, until: float) -> tuple[int, float]:
-        """Return `count` and `until` for the longest call from `t` whose data can be read.
+    def _within_reach(
+        self, first: int, t: float, count: int, until: float
+    ) -> tuple[int, float, ForcingEpochs]:
+        """Return the step count, end and data for the longest call from `t` whose data can be read.
 
         It is one macro step shorter than asked for when only the end of the last one needs
         data that cannot be read. The host cannot leave out the last of the macro steps that
@@ -508,19 +511,20 @@ class Program:
         step alone needs such data.
         """
         try:
-            self._forcing.load(t, until)
+            forcing = self._forcing.of_call(t, until)
         except ForcingReadError:
             if count == 1 or self.context.has_limited_steps:
                 raise
             count -= 1
             until = float(self.clock.macro.bounds[first + count])
-            self._forcing.load(t, until)
-        return count, until
+            forcing = self._forcing.of_call(t, until)
+        return count, until, forcing
 
-    def _call(self, carry: Carry, first: int, t: float, count: int, until: float) -> Carry:
+    def _call(
+        self, carry: Carry, first: int, t: float, count: int, until: float, forcing: ForcingEpochs
+    ) -> Carry:
         """Take `count` macro steps from number `first`, or fewer if something ends the call."""
         options = self.context.options
-        forcing = self._forcing.of_call(t, until)
         if self.context.has_limited_steps:
             numbers = limited_inputs(
                 self.clock,
@@ -609,11 +613,11 @@ class Program:
             if self._parts.begins_several(done):
                 begun = _Begun(len(drained), _without_buffers(carry))
             try:
-                count, until = self._within_reach(done, t, *ahead)
+                count, until, forcing = self._within_reach(done, t, *ahead)
             except ForcingReadError as error:
                 failure = self._read_failure(error, done, t)
                 break
-            carry = self._call(carry, done, t, count, until)
+            carry = self._call(carry, done, t, count, until, forcing)
             # Copied, because the next call reuses the memory these could be views of.
             code, reached, completed, full, fill, needed = jax.tree.map(
                 np.array,

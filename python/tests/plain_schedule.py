@@ -284,7 +284,7 @@ class PlainSchedule:
         names = self.variables()
         counted = np.array([names[j] not in tolerance.uncontrolled for j in writes])
         abstol = np.broadcast_to(tolerance.abstol, writes.shape)
-        a, proposal, substeps = t0, None, []
+        a, proposal, substeps = t0, tolerance.first_step, []
         while a != t1:
             before = len(self.records)
             states = self.lead(child, after, a)

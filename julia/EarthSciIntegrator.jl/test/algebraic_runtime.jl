@@ -36,6 +36,12 @@ _algebraic_golden(fixture, case) = joinpath(PFIX, fixture, "$case.golden")
 # Several solver settings use the same residual and Jacobian documents.
 const ALGEBRAIC_DOCUMENT_CACHE = Dict()
 
+function _separate_residual(i)
+    F = i.frozen
+    F2 = AR.FrozenDocs(F.names, F.observeds, F.jac, F.nf, F.tolf, F.fdofs, F.points)
+    return AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, F2, i.blocks, i.doc, i.extents, i.vjp, i.fvjp, i.elems, i.keep)
+end
+
 """Run the fixture's checked plan and return the run and its problem."""
 function _run_case(fixture, case)
     run, pp = AR.build_plan_run(_algebraic_golden(fixture, case); cache = ALGEBRAIC_DOCUMENT_CACHE)
@@ -721,6 +727,23 @@ end
             @test (o.ok, o.iterations) == (w.ok, w.iterations) == (true, iters)
             @test isapprox(o.z, want; atol = 1.0e-12)
             node.cells === nothing && continue
+            # The cells evaluated in one call are a setting, which changes no value.
+            op = only(node.ops)
+            sets = AR._relax_sets(node.method, op)
+            info2 = _separate_residual(node.info)
+            batch = AR.RELAX_BATCH_CELLS[]
+            for n in (1, 2 * batch)
+                AR.RELAX_BATCH_CELLS[] = n
+                cells, cells2 = try
+                    AR.relax_cells(op, node.info, sets), AR.relax_cells(op, info2, sets)
+                finally
+                    AR.RELAX_BATCH_CELLS[] = batch
+                end
+                @test cells.fcp.lanes.C == cells.bcp.lanes.C == n
+                @test cells2.fcp.lanes.C == cells2.rcp.lanes.C == n
+                b = AR.run_solve(node.ops, node.info, u, run.p, 0.0, node.method, init, init, pp.prob.pnames; cells)
+                @test reinterpret(UInt64, b.z) == reinterpret(UInt64, o.z) && b.iterations == o.iterations
+            end
             if maxiter == 80
                 # Several passes run only cell 2.
                 @test length(u) >= 1 << 14
@@ -826,9 +849,7 @@ end
         F = node.info.frozen
         @test F.gives_residual
         # The same documents, read as two: G from the residual document.
-        F2 = AR.FrozenDocs(F.names, F.observeds, F.jac, F.nf, F.tolf, F.fdofs, F.points)
-        i = node.info
-        info2 = AR.AlgebraicInfo(i.dofs, i.names, i.lower, i.upper, F2, i.blocks, i.doc, i.extents, i.vjp, i.fvjp, i.elems, i.keep)
+        info2 = _separate_residual(node.info)
         sets = AR._relax_sets(node.method, only(node.ops))
         cells2 = AR.relax_cells(only(node.ops), info2, sets)
         if node.cells !== nothing
@@ -848,12 +869,12 @@ end
         # The memo of an invocation's last evaluation: G at the same
         # unknowns and parameters is the stored one, a different z evaluates.
         E = AR.SolveEvals()
-        g1 = AR.eval_residual!(E, node.ops, i.dofs, u, init, run.p, 0.0)
+        g1 = AR.eval_residual!(E, node.ops, node.info.dofs, u, init, run.p, 0.0)
         @test E.g == g1 && E.vals === nothing
-        v, g2 = AR.eval_both!(E, node.ops, F, i.dofs, u, init, run.p, 0.0)
+        v, g2 = AR.eval_both!(E, node.ops, F, node.info.dofs, u, init, run.p, 0.0)
         @test reinterpret(UInt64, g2) == reinterpret(UInt64, g1) && E.vals == v
         z2 = init .+ 0.5
-        g3 = AR.eval_residual!(E, node.ops, i.dofs, u, z2, run.p, 0.0)
+        g3 = AR.eval_residual!(E, node.ops, node.info.dofs, u, z2, run.p, 0.0)
         @test E.z == z2 && E.vals === nothing && g3 != g1
         # -0.0 is not 0.0 to the memo.
         @test !AR._same_values([0.0], [-0.0]) && AR._same_values([NaN], [NaN])

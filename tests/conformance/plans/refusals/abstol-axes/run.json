@@ -1,0 +1,44 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "Box.tol is over an index set that Box.x does not hold (rule 25).",
+  "operators": {
+    "plain": {
+      "select": {
+        "variables": "Box.y"
+      }
+    },
+    "scaled": {
+      "select": {
+        "variables": "Box.x"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.5
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "plain_leaf",
+        "leaf": "plain",
+        "alg": "Rosenbrock23",
+        "control": {
+          "reltol": 0.001,
+          "abstol": 0.001,
+          "dt_scope": "global"
+        }
+      },
+      {
+        "id": "scaled_leaf",
+        "leaf": "scaled",
+        "alg": "Rosenbrock23",
+        "control": {
+          "reltol": 0.001,
+          "abstol": "Box.tol",
+          "dt_scope": "global"
+        }
+      }
+    ]
+  }
+}
