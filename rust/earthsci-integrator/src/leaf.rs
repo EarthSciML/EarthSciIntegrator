@@ -1146,13 +1146,13 @@ impl<T: Scalar> LeafSpec<T> {
         LeafPersist::new(self.controller.as_ref().map(|c| c.initial_state()))
     }
 
-    /// Parameters with the bound ones set for a step of size `h`: `p` itself
+    /// Bind invocation parameters and, when given, the step size `h`: `p` itself
     /// when the leaf binds nothing, else `buf` (a copy of `p`) with them set.
     fn params<'b>(
         &self,
         p: &'b [f64],
         buf: &'b mut [f64],
-        h: f64,
+        h: Option<f64>,
         call: &LeafCall<'_>,
     ) -> &'b [f64] {
         if self.binds.is_empty() {
@@ -1160,7 +1160,7 @@ impl<T: Scalar> LeafSpec<T> {
         }
         for &(i, k) in &self.binds {
             buf[i] = match k {
-                BindKind::Leaf => h,
+                BindKind::Leaf => h.unwrap_or_else(|| p[i]),
                 BindKind::Node => call.delta,
                 BindKind::Macro => call.macro_dt,
             };
@@ -1202,7 +1202,7 @@ impl<T: Scalar> LeafSpec<T> {
             reuse_factor: None,
         };
         let mut buf = self.bound_params(p);
-        let params = self.params(p, buf.as_mut_slice(), h, &call);
+        let params = self.params(p, buf.as_mut_slice(), Some(h), &call);
         let b = self.bound_over(model);
         b.set_step(t, h);
         let held = RefCell::new(HeldFrozen {
@@ -1349,54 +1349,21 @@ impl<T: Scalar> LeafSpec<T> {
         }
     }
 
-    /// The tolerances of one invocation that starts at `t` from the leaf
-    /// state `x`, with `model` the model state (empty when the leaf writes
-    /// every DOF): a named absolute tolerance's values there, held for the
-    /// whole invocation (spec/run-config.md §4.2).
+    /// Evaluate once at invocation start. Step bindings have no value yet.
     pub(crate) fn tolerances(
         &self,
-        x: &[T],
-        model: &[T],
-        p: &[f64],
-        t: f64,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        call: &LeafCall<'_>,
     ) -> Result<std::borrow::Cow<'_, Tolerances>, Error> {
-        // The model state holds the leaf's start state at its DOFs.
-        let u = if self.is_partial() { model } else { x };
-        crate::abstol::NamedAbstol::at(
-            self.named_abstol.as_deref(),
-            &self.tol,
-            &|j| u[j].to_f64(),
-            u.len(),
-            p,
-            t,
-            &format!("leaf {}", self.id),
-            &|j| self.dof_names.describe(j),
-        )
-    }
-
-    /// [`tolerances`](Self::tolerances) for a lane, whose start state `x`
-    /// is not in `model`: the calls place it there only while they run.
-    fn tolerances_over(
-        &self,
-        x: &[T],
-        model: &RefCell<&mut [T]>,
-        p: &[f64],
-        t: f64,
-    ) -> Result<std::borrow::Cow<'_, Tolerances>, Error> {
-        let u = model.borrow();
-        crate::abstol::NamedAbstol::at(
-            self.named_abstol.as_deref(),
-            &self.tol,
-            &|j| match self.dofs.binary_search(&j) {
-                Ok(i) => x[i].to_f64(),
-                Err(_) => u[j].to_f64(),
-            },
-            u.len(),
-            p,
-            t,
-            &format!("leaf {}", self.id),
-            &|j| self.dof_names.describe(j),
-        )
+        let Some(named) = self.named_abstol.as_deref() else {
+            return Ok(std::borrow::Cow::Borrowed(&self.tol));
+        };
+        let mut buf = self.bound_params(call.p);
+        let p = self.params(call.p, buf.as_mut_slice(), None, call);
+        crate::abstol::NamedAbstol::at(Some(named), &self.tol, x, n, p, call.t0, &|j| {
+            self.dof_names.describe(j)
+        })
     }
 
     /// §7's error norm of an attempt's error estimate. A `shard` unit leaf
@@ -1723,7 +1690,7 @@ impl<T: Scalar> LeafSpec<T> {
         } = s;
         let skipped = tk1.is_none();
         if call.record_stages {
-            let bp = self.params(call.p, pbuf, h, call);
+            let bp = self.params(call.p, pbuf, Some(h), call);
             // A leaf with switching surfaces: the step's parameters with the
             // shifts of the mode it was taken in, which the adjoint's
             // products hold (spec/methods.md §16.7, D254).
@@ -2203,10 +2170,15 @@ impl<T: Scalar> LeafSpec<T> {
         mut compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal, .. } = lw;
-        let tol = match &background {
-            Background::Copy(bg) => self.tolerances(u, bg, call.p, call.t0)?,
-            Background::Shared(model) => self.tolerances(u, model, call.p, call.t0)?,
+        let model: &[T] = if self.is_partial() {
+            match &background {
+                Background::Copy(bg) => bg,
+                Background::Shared(model) => model,
+            }
+        } else {
+            u
         };
+        let tol = self.tolerances(&|j| model[j].to_f64(), model.len(), call)?;
         let tol: &Tolerances = &tol;
         let mut b = match background {
             Background::Copy(bg) => self.bound(bg),
@@ -2292,7 +2264,7 @@ impl<T: Scalar> LeafSpec<T> {
                     h: f64,
                     want_err: bool|
          -> Attempt {
-            let pb = self.params(call.p, pbuf, h, call);
+            let pb = self.params(call.p, pbuf, Some(h), call);
             // The forcing of each call is the one this step takes
             // (operator-interface.md §8.4.1).
             b.set_step(t, h);
@@ -2677,7 +2649,7 @@ impl<T: Scalar> LeafSpec<T> {
                 None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
-                    let pb = self.params(call.p, pbuf, 0.0, call);
+                    let pb = self.params(call.p, pbuf, Some(0.0), call);
                     let inp = InitDtInput {
                         u0: u,
                         t0,

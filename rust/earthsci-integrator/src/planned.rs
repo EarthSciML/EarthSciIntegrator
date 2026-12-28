@@ -9624,6 +9624,29 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         })
     }
 
+    /// Gather only the requested elements of the first frozen value.
+    fn selected_values(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        _n: usize,
+        p: &[f64],
+        t: f64,
+        elements: &[usize],
+    ) -> Result<Vec<f64>, String> {
+        self.eval_by(x, p, t, |du| {
+            let slots = self.fslots.first().map(Vec::as_slice).unwrap_or_default();
+            elements
+                .iter()
+                .map(|&e| {
+                    slots
+                        .get(e)
+                        .map(|&k| du[k])
+                        .ok_or_else(|| format!("missing frozen element {e}"))
+                })
+                .collect()
+        })?
+    }
+
     fn limit_value(
         &self,
         x: &dyn Fn(usize) -> f64,

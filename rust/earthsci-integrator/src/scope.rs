@@ -726,7 +726,7 @@ pub(crate) fn invoke_sampled<T: Scalar>(
         persist.units = units.iter().map(|_| leaf.initial_persist()).collect();
     }
     // One evaluation for every unit, whose cells take their own values.
-    let tol = leaf.tolerances(&leaf.gather(u), u, call.p, call.t0)?;
+    let tol = leaf.tolerances(&|j| u[j].to_f64(), u.len(), call)?;
     let bg = Arc::new(u.to_vec());
     let samples = sample
         .filter(|_| !call.stops.is_empty())

@@ -177,14 +177,32 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         let mut x = std::mem::take(&mut lw.x);
         x.clear();
         x.extend_from_slice(x0);
-        let tol = leaf.tolerances_over(x0, model, &p, t0)?;
+        let delta = t1 - t0;
+        let args = CallArgs {
+            t0,
+            t1,
+            delta,
+            macro_dt,
+            macro_step,
+            tight_newton,
+        };
+        let tol = {
+            let u = model.borrow();
+            leaf.tolerances(
+                &|j| match leaf.dofs.binary_search(&j) {
+                    Ok(i) => x0[i].to_f64(),
+                    Err(_) => u[j].to_f64(),
+                },
+                u.len(),
+                &args.call(&p),
+            )?
+        };
         let b = leaf.bound_over(model);
         let held = RefCell::new(HeldFrozen {
             held: std::mem::take(&mut persist.held),
             pending: Vec::new(),
         });
         let pbuf = leaf.bound_params(&p);
-        let delta = t1 - t0;
         let mut lane = LaneLeaf {
             leaf,
             m,
@@ -195,14 +213,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             x,
             p,
             pbuf,
-            args: CallArgs {
-                t0,
-                t1,
-                delta,
-                macro_dt,
-                macro_step,
-                tight_newton,
-            },
+            args,
             t0,
             t1,
             out: LeafOutcome {
@@ -254,7 +265,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
                 None if self.kpp_rule => fix_dt(dtmin.max(1e-5), t0, dtmin, dtmax),
                 None => {
                     let call = self.args.call(&self.p);
-                    let pb = leaf.params(&self.p, self.pbuf.as_mut_slice(), 0.0, &call);
+                    let pb = leaf.params(&self.p, self.pbuf.as_mut_slice(), Some(0.0), &call);
                     let inp = InitDtInput {
                         u0: &self.x,
                         t0,
@@ -376,7 +387,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         let call = self.args.call(&self.p);
         let pb = self
             .leaf
-            .params(&self.p, self.pbuf.as_mut_slice(), c.h, &call);
+            .params(&self.p, self.pbuf.as_mut_slice(), Some(c.h), &call);
         self.b.set_step(c.t, c.h);
         self.b.freeze(&self.x, pb, c.t, c.h, &self.held);
     }

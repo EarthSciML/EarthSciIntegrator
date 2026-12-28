@@ -10,7 +10,7 @@ using JSON
 
 const _NA_CASES = ("leaf", "leaf_cell", "group_limits", "group_tolerance")
 
-function _na_run(case; edit = (run, model) -> nothing)
+function _na_build(case; edit = (run, model) -> nothing)
     M = EarthSciIntegrator
     dir, out = mktempdir(), mktempdir()
     run = JSON.parsefile(joinpath(PFIX, "toy_scaled_decay", "$case.run.json"))
@@ -21,6 +21,12 @@ function _na_run(case; edit = (run, model) -> nothing)
     write(joinpath(dir, "run.json"), JSON.json(run))
     M.write_plan(M.plan(joinpath(dir, "run.json")), out)
     r, _ = M.build_plan_run(out)
+    return r
+end
+
+function _na_run(case; kw...)
+    M = EarthSciIntegrator
+    r = _na_build(case; kw...)
     M.forward!(r; history = true)
     m = repeat([1.0, 4.0, 1024.0]; inner = 2)
     at(name) = M.variable_dofs(r.prob, name)
@@ -86,4 +92,30 @@ end
         @test code == "InvalidTolerance"
         @test occursin("at t = 0.5", falls)
     end
+end
+
+@testset "tolerance reads invocation bindings" for case in ("leaf", "leaf_cell", "group_limits"), kind in ("node", "macro")
+    result = _na_run(
+        case; edit = (r, m) -> begin
+            m["models"]["Box"]["variables"]["a"]["default"] = 0.0
+            node = r["schedule"]["sequence"][2]
+            leaf = get(node, "subcycle", node)
+            leaf["bind_dt"] = Dict("Box.a" => kind)
+        end
+    )
+    @test result[4][1] == "Success"
+end
+
+@testset "a group selects one level of a mixed tolerance" begin
+    M = EarthSciIntegrator
+    r = _na_build("group_tolerance")
+    node = last(r.root.children)
+    named = last(node.tol)[3]
+    @test length(only(named.fdofs)) == 1
+    @test [node.writes[3][i] for (i, _, _, _) in named.at] == node.errdofs[3]
+    x, y = (M.variable_dofs(r.prob, n) for n in ("Box.x", "Box.y"))
+    ds = sort([x[5], x[6], y[6]])
+    a, n = M.resolve_abstol(r.prob, Dict("Box.x" => "Box.tol", "Box.y" => 0.001), Dict("Box.x" => [2]), ds, "mixed")
+    @test a[findfirst(==(y[6]), ds)] == 0.001
+    @test n.fdofs == named.fdofs
 end

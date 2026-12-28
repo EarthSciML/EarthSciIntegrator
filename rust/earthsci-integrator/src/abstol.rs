@@ -18,10 +18,13 @@ use earthsci_integrator_solvers::Scalar;
 /// The entries of a tolerance vector that documents give.
 #[derive(Clone)]
 pub struct NamedAbstol {
+    what: String,
+    // Distinct document elements needed by these DOFs, in local order.
+    elements: Vec<Vec<usize>>,
     /// Each document's evaluator, by the name of its value.
     docs: Vec<(String, Arc<dyn FrozenEval>)>,
     /// `(entry of the vector, its model DOF, document, element of the
-    /// document's value)`, ascending by entry.
+    /// document's local selection)`, ascending by entry.
     at: Vec<(usize, usize, usize, usize)>,
 }
 
@@ -89,6 +92,8 @@ pub(crate) fn resolve<'v, T: Scalar>(
     };
     let mut docs: Vec<(String, Arc<dyn FrozenEval>)> = Vec::new();
     let mut at = Vec::new();
+    let mut elements: Vec<Vec<usize>> = Vec::new();
+    let mut positions = std::collections::HashMap::new();
     for (i, &j) in dofs.iter().enumerate() {
         let name = match of(j) {
             None => continue,
@@ -101,6 +106,7 @@ pub(crate) fn resolve<'v, T: Scalar>(
         let d = match docs.iter().position(|d| d.0 == *name) {
             Some(d) => d,
             None => {
+                elements.push(Vec::new());
                 docs.push((name.clone(), document(name)?));
                 docs.len() - 1
             }
@@ -127,9 +133,20 @@ pub(crate) fn resolve<'v, T: Scalar>(
             stride *= e;
         }
         out[i] = f64::NAN;
-        at.push((i, j, d, element));
+        let local = *positions.entry((d, element)).or_insert_with(|| {
+            elements[d].push(element);
+            elements[d].len() - 1
+        });
+        at.push((i, j, d, local));
     }
-    let named = (!at.is_empty()).then(|| Arc::new(NamedAbstol { docs, at }));
+    let named = (!at.is_empty()).then(|| {
+        Arc::new(NamedAbstol {
+            what: what.to_owned(),
+            docs,
+            elements,
+            at,
+        })
+    });
     Ok((out, named))
 }
 
@@ -146,25 +163,19 @@ impl NamedAbstol {
         n: usize,
         p: &[f64],
         t: f64,
-        what: &str,
         describe: &dyn Fn(usize) -> String,
     ) -> Result<(), Error> {
+        let what = &self.what;
         let mut values = Vec::with_capacity(self.docs.len());
-        for (name, f) in &self.docs {
+        for ((name, f), elements) in self.docs.iter().zip(&self.elements) {
             let v = f
-                .values_by(x, n, p, t)
+                .selected_values(x, n, p, t, elements)
                 .map_err(|m| Error::Run(format!("{what}: absolute tolerance {name}: {m}")))?;
-            values.push(v.into_iter().next().unwrap_or_default());
+            values.push(v);
         }
         for &(i, j, d, e) in &self.at {
             let name = &self.docs[d].0;
-            let v = *values[d].get(e).ok_or_else(|| {
-                Error::Run(format!(
-                    "{what}: absolute tolerance {name}: its document gives {} values, none for {}",
-                    values[d].len(),
-                    describe(j)
-                ))
-            })?;
+            let v = values[d][e];
             if tol.counts(i) && !(v > 0.0 && v.is_finite()) {
                 return Err(Error::Run(format!(
                     "InvalidTolerance: {what}: absolute tolerance {name} is {v} at {} at t = {t}; it must be positive and finite (spec/run-config.md §4.2)",
@@ -185,14 +196,13 @@ impl NamedAbstol {
         n: usize,
         p: &[f64],
         t: f64,
-        what: &str,
         describe: &dyn Fn(usize) -> String,
     ) -> Result<Cow<'t, Tolerances>, Error> {
         let Some(named) = named else {
             return Ok(Cow::Borrowed(tol));
         };
         let mut tol = tol.clone();
-        named.fill(&mut tol, x, n, p, t, what, describe)?;
+        named.fill(&mut tol, x, n, p, t, describe)?;
         Ok(Cow::Owned(tol))
     }
 }

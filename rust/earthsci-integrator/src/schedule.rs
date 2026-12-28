@@ -5033,7 +5033,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 u.len(),
                 &self.p,
                 a,
-                "a subcycle's tolerance",
                 &|j| self.sched.leaves[gr.leaves[0]].dof_names.describe(j),
             )?;
             let y: Vec<T> = own(u);

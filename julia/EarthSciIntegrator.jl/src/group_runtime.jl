@@ -553,9 +553,10 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         if haskey(t, "abstol_dims")
             for γ in eachindex(errdofs)
                 _, named = resolve_abstol(prob, at, t["abstol_dims"], errdofs[γ], "subcycle $id: tolerance")
-                named === nothing || (
-                    nameds[γ] = NamedAbstol(named.what, named.docs, [(d, d, k, e) for (_, d, k, e) in named.at], named.variables, named.dims)
-                )
+                named === nothing && continue
+                W = keeps === nothing ? (1:prob.N) : keeps[γ]
+                entries = [(searchsortedfirst(W, d), d, k, e) for (_, d, k, e) in named.at]
+                nameds[γ] = NamedAbstol(named.what, named.docs, named.fdofs, entries, named.variables, named.dims)
             end
         end
         hold = String.(get(t, "hold", Any[]))
@@ -1409,11 +1410,11 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
 end
 
 """
-    _first_pair(run, ctx, child, u, p, a, hmax, tol, order) -> h
+    _first_pair(run, ctx, child, u, p, a, hmax, W, tol, order) -> h
 
 The size of a group's first step-doubling pair (spec/methods.md §18.3,
 D211): the first step of spec/methods.md §9 over the error elements
-`tol.dofs`, with the subcycle's tolerances and the child's `order`, its
+`W[tol.dofs]`, with the subcycle's tolerances and the child's `order`, its
 right-hand side the sum of the child's leaves' at the model state with
 only the error elements changed, each leaf's other states, held inputs and
 frozen operators taken at `u` and its parameters bound for a node of Δ
@@ -1421,7 +1422,7 @@ frozen operators taken at `u` and its parameters bound for a node of Δ
 here, relative to the interval. An estimate that is not finite, or too small
 to halve, gives `hmax`.
 """
-function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
+function _first_pair(run, ctx, child, u, p, a, hmax, W, tol, order)
     leaves = [l for l in allnodes(child) if l isa LeafNode]
     # The estimate's states are the leaves' DOFs `D`, ascending: its
     # right-hand side reads and writes no other element of the model state,
@@ -1430,7 +1431,7 @@ function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
     D = any(l -> l.state === nothing, leaves) ? collect(1:length(u)) :
         sort!(unique!(reduce(vcat, (l.state.dofs for l in leaves))))
     at(dofs) = Int[searchsortedfirst(D, j) for j in dofs]
-    tolD = Tolerances(tol.reltol, tol.abstol[D], at(tol.dofs))
+    tolD = Tolerances(tol.reltol, tol.abstol[searchsortedfirst.(Ref(W), D)], at(W[tol.dofs]))
     return with_held_inputs() do
         evals = map(leaves) do leaf
             step = any(b -> b.second === :leaf, leaf.bindings)

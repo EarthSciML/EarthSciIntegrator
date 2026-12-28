@@ -148,6 +148,7 @@ fn a_value_that_is_not_positive_ends_the_run() {
                 .to_string();
             assert!(
                 e.contains("InvalidTolerance")
+                    && (case != "group_tolerance" || e.contains("subcycle scaled_groups"))
                     && e.contains("absolute tolerance Box.tol")
                     && e.contains("at Box.x[1, 1]"),
                 "{case}: {e}"
@@ -172,4 +173,33 @@ fn a_value_that_is_not_positive_ends_the_run() {
             .to_string();
         assert!(e.contains("at t = 0.5"), "{case}: {e}");
     }
+}
+
+#[test]
+fn tolerance_reads_invocation_bindings() {
+    for case in ["leaf", "leaf_cell", "group_limits"] {
+        for kind in ["node", "macro"] {
+            let spec = load(case, kind, |r, m| {
+                m["models"]["Box"]["variables"]["a"]["default"] = json!(0.0);
+                let node = &mut r["schedule"]["sequence"][1];
+                let leaf = if case == "group_limits" {
+                    &mut node["subcycle"]
+                } else {
+                    node
+                };
+                leaf["bind_dt"] = json!({"Box.a": kind});
+            });
+            run(&spec);
+        }
+    }
+}
+
+#[test]
+fn gather_only_the_selected_tolerance_levels() {
+    let spec = load("group_tolerance", "selection", |_, _| {});
+    let u = spec.u0();
+    let values = spec.problem.abstols["Box.tol"]
+        .selected_values(&|j| u[j], u.len(), &spec.problem.p, 0.0, &[2, 0])
+        .unwrap();
+    assert_eq!(values, [0.001 / 1024.0, 0.001]);
 }
