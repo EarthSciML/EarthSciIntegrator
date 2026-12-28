@@ -20,3 +20,7 @@ debug = false
 [[example]]
 name = "forward_and_gradient"
 path = "forward_and_gradient.rs"
+
+# Match rust/Cargo.toml until the lane APIs ship. Patches apply only at the workspace root.
+[patch.crates-io]
+earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "f4ed207b5c3e3546066b7edd60828706d472bef7" }
