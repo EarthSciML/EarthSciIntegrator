@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import ConfigError, UnsupportedError, build_run, run
-from earthsci_integrator.operators.interface import BlockDiagonalLayout
+from earthsci_integrator.operators.interface import AlgebraicEquations, BlockDiagonalLayout
 from earthsci_integrator.parse_schedule import (
     parse_node,
     parse_run_config,
@@ -557,7 +557,7 @@ def with_ids(raw, ids):
 # Refusals
 
 
-SOLVE = {"id": "z", "solve": "g", "unknowns": ["z"], "method": NEWTON}
+SOLVE = {"id": "z", "solve": "g", "unknowns": ["x"], "method": NEWTON}
 USES = {"uses_increment": [{"from": "one", "states": {"p": "x"}}]}
 ONE = {"id": "one", **LEAF}
 
@@ -638,7 +638,7 @@ def test_a_method_left_to_the_planner_is_not_supported():
 
 
 def problem():
-    """A scalar `x`, an array `c`, and operators named `a`, `b` and `blocks`."""
+    """A scalar `x`, an array `c`, operators named `a`, `b` and `blocks`, and an algebraic `g`."""
     blocks = Formula("blocks", [1, 2, 3, 4], lambda u, p, t: -u[1:])
     blocks.layout = BlockDiagonalLayout(blocks.writes, 2, 2)
     operators = [
@@ -655,6 +655,7 @@ def problem():
         tspan=(0.0, 10.0),
         operators={operator.name: operator for operator in operators},
         maps={"m": None},
+        algebraic={"g": AlgebraicEquations()},
     )
 
 
@@ -910,7 +911,19 @@ NOT_IMPLEMENTED = [
         "an every node with hold 'tendency'",
         EveryNode(id="n", child=parse_node(LEAF), period=1.0, hold="tendency"),
     ),
-    ("the solve node", method_of(NEWTON)),
+    (
+        "linsolve 'gmres' of a solve node",
+        method_of({"newton": {}, "linsolve": {"gmres": {"rtol": 1e-6}}}),
+    ),
+    ("newton.inexact", method_of({**NEWTON, "newton": {"inexact": True}})),
+    ("newton.chord 'subcycle'", method_of({**NEWTON, "newton": {"chord": "subcycle"}})),
+    ("ptc.step_limit", method_of({"ptc": {"step_limit": 0.0625}})),
+    (
+        "ptc.step_limit",
+        method_of({**NEWTON, "recover": [{"method": {"ptc": {"step_limit": 1.0}}}]}),
+    ),
+    ("linesearch 'strong_wolfe'", method_of({**NEWTON, "linesearch": "strong_wolfe"})),
+    ("anderson acceleration", method_of({**NEWTON, "anderson": 3})),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
     ("linsolve 'gmres'", parse_node({**ROSENBROCK, "linsolve": "gmres"})),
     (

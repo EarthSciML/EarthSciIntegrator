@@ -11,6 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..kernels.algebraic import SolveWork
+from ..kernels.algebraic import no_work as no_solve_work
 from ..kernels.controllers import Controller, ControllerState
 from ..kernels.linearized import Work
 from ..operators.interface import Forcing
@@ -47,7 +49,8 @@ class LeafCarry(NamedTuple):
 
 
 class Counts(NamedTuple):
-    """The work done, per leaf. Each is int64[leaves], indexed by `leaf_numbers`.
+    """The work done, per leaf and per `solve` node. All but `solves` are int64[leaves], indexed
+    by `leaf_numbers`.
 
     A leaf that reads its steps from a table counts no steps here, because the host counts
     them, and its work only if the host cannot tell it from the table (`step_counts.counted_by_host`).
@@ -56,6 +59,14 @@ class Counts(NamedTuple):
     accepted: jax.Array
     rejected: jax.Array
     work: Work
+    solves: SolveWork
+    """Each field is int64[solve nodes], indexed by `solve_numbers`."""
+
+    def with_solve(self, solve: int, work: SolveWork) -> "Counts":
+        """Return the counts with the work of an invocation of a `solve` node added."""
+        return self._replace(
+            solves=jax.tree.map(lambda total, more: total.at[solve].add(more), self.solves, work)
+        )
 
     def with_work(self, leaf: int, work: Work) -> "Counts":
         """Return the counts with the work of some step attempts of a leaf added."""
@@ -98,12 +109,15 @@ class Carry(NamedTuple):
     fired: jax.Array
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
-    """The initial unknowns of each `solve` node that starts from them."""
+    """f64: the model's initial value of the unknowns of each `solve` node, indexed by
+    `solve_numbers`. A node with `warm_start: "initial"` starts from them, and so does a
+    recovery that reverts to them."""
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
     cursors: jax.Array
-    """int32[tables + maps, 2]: for each step table, the next invocation and the next row, and
-    for each of `BuildContext.map_numbers` the next invocation."""
+    """int32[tables + maps + solves, 2]: for each step table, the next invocation and the next
+    row, for each of `BuildContext.map_numbers` the next invocation, and in a replay for each
+    `solve` node the next invocation."""
     invocations: jax.Array
     """int32[leaves]: the invocations of each adaptive leaf in this call, indexed by
     `leaf_numbers`."""
@@ -162,6 +176,18 @@ class StepTable(NamedTuple):
     """uint8[C, bytes]: the states that a step clipped, as in `ClipRecords.states`."""
 
 
+class SolutionTable(NamedTuple):
+    """The solutions that one `solve` node takes from a tape in one segment of a replay.
+
+    There is one row for each invocation, in execution order, and padding after them.
+    """
+
+    z: jax.Array
+    """f64[I, unknowns]."""
+    last_pass: jax.Array
+    """f64[I, elements]: the values of the states that `last_pass` sets."""
+
+
 class ForcingEpochs(NamedTuple):
     """The forcing of a segment's epoch and of the epoch that starts at its end.
 
@@ -213,6 +239,8 @@ class SegmentInputs(NamedTuple):
     `None` for a program that keeps no checkpoints."""
     kept: Forcing = ()
     """The value of each kept observed, which the run's parameters alone determine."""
+    solutions: tuple[SolutionTable, ...] = ()
+    """In a replay, those of each `solve` node, indexed by `solve_numbers`."""
 
     @property
     def buffers(self) -> Forcing:
@@ -267,10 +295,7 @@ def initial_carry(
     t0: float,
     **rows: Any,
 ) -> Carry:
-    """Return the carry at the start of a run, with the buffers of `record_buffers`.
-
-    `warm` is empty: no construct that uses it is implemented.
-    """
+    """Return the carry at the start of a run, with the buffers of `record_buffers`."""
     # Copies, because a program may reuse the memory of the carry it is given.
     u = jnp.array(u0, copy=True)
     leaves = len(context.leaf_numbers)
@@ -292,7 +317,10 @@ def initial_carry(
             tuple(jnp.bool_(False) for _ in context.trial_observeds),
         ),
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
-        warm=(),
+        warm=tuple(
+            jnp.asarray(context.problem.u0[context.positions(node)], jnp.float64)
+            for node in context.solves
+        ),
         integrals=jnp.zeros(0 if context.integrand is None else 1, jnp.float64),
         cursors=initial_cursors(context),
         invocations=jnp.zeros(leaves, jnp.int32),
@@ -300,6 +328,9 @@ def initial_carry(
             accepted=jnp.zeros(leaves, jnp.int64),
             rejected=jnp.zeros(leaves, jnp.int64),
             work=Work(*(jnp.zeros(leaves, jnp.int64) for _ in Work._fields)),
+            solves=jax.tree.map(
+                lambda _: jnp.zeros(len(context.solves), jnp.int64), no_solve_work()
+            ),
         ),
         records=empty_records(steps=0, recoveries=0, samples=0, state_size=u.size, dtype=u.dtype),
         status=no_fault(),
@@ -309,7 +340,8 @@ def initial_carry(
 
 def initial_cursors(context: BuildContext) -> jax.Array:
     """Return `Carry.cursors` before the first invocation."""
-    return jnp.zeros((context.map_cursors + len(context.map_numbers), 2), jnp.int32)
+    solves = len(context.solves) if context.replayed else 0
+    return jnp.zeros((context.solve_cursors + solves, 2), jnp.int32)
 
 
 def record_buffers(
@@ -322,11 +354,13 @@ def record_buffers(
     clips: int = 0,
     intervals: int = 0,
     masks: tuple[int, ...] | None = None,
+    solutions: tuple[int, ...] | None = None,
     checkpoints: int = 0,
 ) -> Records:
     """Return empty record buffers for a run, with the given number of rows in each.
 
-    `masks` has one number for each map that takes decisions.
+    `masks` has one number for each map that takes decisions, and `solutions` one for each
+    `solve` node.
     """
     widths = context.decisions.values()
     return empty_records(
@@ -338,6 +372,12 @@ def record_buffers(
         clips=(clips, context.clip_bytes),
         intervals=intervals,
         masks=tuple(zip(masks or [0] * len(widths), widths, strict=True)),
+        solutions=tuple(
+            (rows, *of_node)
+            for rows, of_node in zip(
+                solutions or [0] * len(context.solves), context.solve_widths, strict=True
+            )
+        ),
         checkpoints=jax.tree.map(
             lambda x: jnp.zeros((checkpoints, *x.shape), x.dtype), Boundary.of(carry)
         ),

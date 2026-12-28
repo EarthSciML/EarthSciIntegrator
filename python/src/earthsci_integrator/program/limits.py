@@ -5,19 +5,23 @@ the distance to the next stop if that is less.
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import jax
 import jax.numpy as jnp
 
 from ..errors import ConfigError
 from ..numerics import call_operator
+from ..operators.interface import ReadingLimit
 from ..schedule import MaximumLimit, StepLimit
 from ..time_arithmetic import stop_rule
 from .carry import Carry, SegmentInputs
 from .context import BuildContext
 from .records import IntervalRecords, append_interval
 from .status import ReturnCode, first_document_fault, first_fault
+
+if TYPE_CHECKING:
+    from .composite import HandedToLimits
 
 MACRO_STEP = -1
 """The number of the macro step in `IntervalRecords.node`, which has no node of its own."""
@@ -81,7 +85,7 @@ class StepLimits:
         }
 
     def smallest(
-        self, carry: Carry, t: jax.Array, inputs: SegmentInputs
+        self, carry: Carry, t: jax.Array, inputs: SegmentInputs, handed: "HandedToLimits"
     ) -> tuple[Carry, jax.Array, jax.Array]:
         """Return the smallest limit at the state of `carry`, and which one it is.
 
@@ -93,6 +97,8 @@ class StepLimits:
                 value = jnp.float64(limit.seconds)
             else:
                 own = self.context.problem.limits[limit.source]
+                if limit.source in handed:
+                    own = cast(ReadingLimit, own).given(handed[limit.source])
                 made = call_operator(own.value, carry.u, carry.p, t, inputs.buffers)
                 value = jnp.reshape(made.value, ()).astype(jnp.float64)
                 carry = carry._replace(
@@ -109,10 +115,15 @@ class StepLimits:
         return carry, least, reason
 
     def next_end(
-        self, carry: Carry, t: jax.Array, stop: jax.Array, inputs: SegmentInputs
+        self,
+        carry: Carry,
+        t: jax.Array,
+        stop: jax.Array,
+        inputs: SegmentInputs,
+        handed: "HandedToLimits",
     ) -> tuple[Carry, jax.Array]:
         """Return the end of the interval from `t`, which is recorded, and at most `stop`."""
-        carry, least, reason = self.smallest(carry, t, inputs)
+        carry, least, reason = self.smallest(carry, t, inputs, handed)
         limited = least <= stop - t
         _, lands = stop_rule(jnp, t, jnp.where(limited, least, stop - t), stop)
         carry = self.fault(carry, t, ~lands & (t + least <= t), ReturnCode.DtLessThanMin)

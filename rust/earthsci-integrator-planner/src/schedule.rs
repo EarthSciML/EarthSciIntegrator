@@ -121,7 +121,7 @@ fn names(v: Option<&Value>) -> Vec<String> {
 }
 
 /// Builds the node tree of a written schedule.
-fn parse(v: &Value, path: String, pointer: String, generated: bool) -> Node {
+pub(crate) fn parse(v: &Value, path: String, pointer: String, generated: bool) -> Node {
     let value = v.as_object().cloned().unwrap_or_default();
     let given_id = value.get("id").and_then(Value::as_str).map(str::to_string);
     let child = |key: &str, sub: String| {
@@ -1371,27 +1371,32 @@ fn imex_ops(n: &Node) -> Vec<(String, String)> {
     out
 }
 
+/// Non-map operators referenced directly by this node.
+pub(crate) fn named_ops(n: &Node) -> Vec<(String, String)> {
+    let mut named: Vec<(String, String)> = Vec::new();
+    if let Kind::Leaf { ops, .. } = &n.kind {
+        named.extend(
+            ops.iter()
+                .enumerate()
+                .map(|(i, o)| (o.clone(), n.op_ptr(i))),
+        );
+    }
+    if matches!(n.kind, Kind::Solve) {
+        named.push((crate::algebraic::solve_op(n), n.key_ptr("solve")));
+    }
+    named.extend(split_ops(n));
+    named.extend(frozen_ops(n));
+    named.extend(imex_ops(n));
+    named
+}
+
 /// Rule 3 (spec/plan.md §7.1): every operator the schedule names is defined
 /// or an existing default operator; per node in tree order, its `leaf` or
 /// `coupled` list, then its `frozen` entries, then its `imex` entries. Rule 6
 /// then checks only partitions whose operators are defined.
 fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
     for n in root.preorder() {
-        let mut named: Vec<(String, String)> = Vec::new();
-        if let Kind::Leaf { ops, .. } = &n.kind {
-            named.extend(
-                ops.iter()
-                    .enumerate()
-                    .map(|(i, o)| (o.clone(), n.op_ptr(i))),
-            );
-        }
-        if matches!(n.kind, Kind::Solve) {
-            named.push((crate::algebraic::solve_op(n), n.key_ptr("solve")));
-        }
-        named.extend(split_ops(n));
-        named.extend(frozen_ops(n));
-        named.extend(imex_ops(n));
-        for (op, at) in named {
+        for (op, at) in named_ops(n) {
             if cx.maps.contains_key(&op) {
                 return Err(refuse(
                     codes::OPERATOR_KIND_MISMATCH,

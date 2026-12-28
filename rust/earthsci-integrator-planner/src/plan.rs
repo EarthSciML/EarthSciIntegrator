@@ -209,6 +209,12 @@ pub struct Planned {
     /// [`Planned::time_derivative_at`] evaluate these, which need no kept
     /// values.
     pub unkept: BTreeMap<String, Unkept>,
+    /// The children of the root sequence before which the other side of a
+    /// recorded lift runs (§7.8).
+    pub cuts: Vec<usize>,
+    /// §7.8: the plan of the components that are not lifted, when they have
+    /// states.
+    pub host: Option<HostPlan>,
     /// `plan.report.json` (§1): what differs between implementations.
     pub report: Value,
 }
@@ -594,12 +600,138 @@ pub fn plan_in_memory(
     plan_read(rc, info, options, bands)
 }
 
-/// §4 from step 8, once the run config and the model are read.
+/// The plan of the components that are not lifted, beside a recorded lift
+/// (spec/plan.md §7.8).
+#[derive(Debug, Clone)]
+pub struct HostPlan {
+    pub plan: Box<Planned>,
+    /// The order in which the host and the cells run.
+    pub pieces: Vec<crate::sides::Piece>,
+}
+
+/// §4 from step 8, once the run config and the model are read. Beside a
+/// recorded lift with states on both sides, the cell and the rest of the
+/// model are planned each on its own (spec/plan.md §7.8).
 fn plan_read(
     rc: RunConfig,
     mut info: ModelInfo,
     options: &Options,
     bands: &dyn BandSource,
+) -> Result<Planned> {
+    use crate::sides::{Piece, Side};
+    let Some(mut lift) = info.lift.clone().filter(|l| l.has_host()) else {
+        return plan_side(rc, info, options, bands, Vec::new(), BTreeSet::new());
+    };
+    lift.check_outputs(&info)?;
+    let owners = |model: &ModelInfo| -> BTreeSet<String> {
+        let flat = &model.flat;
+        let names = flat
+            .state_variables
+            .keys()
+            .chain(flat.observed_variables.keys());
+        let names = names.chain(flat.parameters.keys());
+        let owner = names.filter_map(|n| n.split('.').next().map(str::to_string));
+        owner.collect()
+    };
+    let cell: BTreeSet<String> = lift.components.iter().cloned().collect();
+    let host = owners(&lift.host).difference(&cell).cloned().collect();
+    let components = BTreeMap::from([(Side::Host, host), (Side::Cell(0), cell)]);
+    let axes: BTreeSet<String> = lift.axes.iter().map(|(a, _)| a.clone()).collect();
+    let mut split = crate::sides::split(&rc, &components, &[axes])?;
+    let mut config = |side| split.configs.remove(&side).expect("a config per side");
+    let (cell_config, host_config) = (config(Side::Cell(0)), config(Side::Host));
+    let cuts = |of| -> Vec<usize> {
+        let start = |p: &Piece| match p {
+            Piece::Children { side, range } if *side == of => Some(range.start),
+            _ => None,
+        };
+        split
+            .pieces
+            .iter()
+            .filter_map(start)
+            .filter(|c| *c > 0)
+            .collect()
+    };
+    let sources = |side| {
+        split
+            .pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Map(m) if m.from == side => Some(m.map.values()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect()
+    };
+    let mut host = plan_side(
+        host_config,
+        lift.host.clone(),
+        options,
+        bands,
+        cuts(Side::Host),
+        sources(Side::Host),
+    )?;
+    lift.check_set(&crate::kept::changeable_parameters(
+        &host.model,
+        &host.run_config.value,
+        &host.resolved_schedule,
+        &host.maps,
+    ))?;
+    // The documents the host evaluates for the cells declare the data its
+    // `ic` equations read, which its plan has found (§4.1, §6.3).
+    std::sync::Arc::make_mut(&mut lift).host.used = host.model.used.clone();
+    info.lift = Some(lift.clone());
+    let mut planned = plan_side(
+        cell_config,
+        info,
+        options,
+        bands,
+        cuts(Side::Cell(0)),
+        sources(Side::Cell(0)),
+    )?;
+    for piece in &split.pieces {
+        let Piece::Map(crossing) = piece else {
+            continue;
+        };
+        let document = lift.crossing_document(crossing, &planned.model)?;
+        let side = if crossing.from == Side::Host {
+            &mut host
+        } else {
+            &mut planned
+        };
+        let path = crossing.document();
+        // A map may be a node of the root more than once.
+        if side.observed_docs.iter().all(|(p, ..)| *p != path) {
+            side.observed_docs.push((
+                path,
+                crate::sides::CROSSING_KIND,
+                String::new(),
+                derived::to_bytes(&document),
+            ));
+        }
+    }
+    let inputs = |d: &(String, &'static str, String, Vec<u8>)| d.0 == crate::lift::INPUTS_DOCUMENT;
+    if let Some(at) = planned.observed_docs.iter().position(inputs) {
+        // The host evaluates it, at its own state.
+        host.observed_docs.push(planned.observed_docs.remove(at));
+    }
+    planned.output = crate::output::resolve(&rc, &planned.model, planned.interval)?;
+    planned.host = Some(HostPlan {
+        plan: Box::new(host),
+        pieces: split.pieces,
+    });
+    Ok(planned)
+}
+
+/// [`plan_read`] of one side of a model, or of a model without sides.
+fn plan_side(
+    rc: RunConfig,
+    mut info: ModelInfo,
+    options: &Options,
+    bands: &dyn BandSource,
+    cuts: Vec<usize>,
+    crossing_sources: BTreeSet<String>,
 ) -> Result<Planned> {
     trace("model read and flattened");
     // §4 step 8: the axes, then the time.
@@ -614,7 +746,7 @@ fn plan_read(
     // The used data-fed parameters (§4.1) include reads by both kinds of
     // operator and by initial conditions. Derived documents, including
     // probes, use this set for their declarations (§6.3).
-    info.set_used(terms.iter().map(|t| &t.names));
+    info.set_used(terms.iter().map(|t| &t.names).chain([&crossing_sources]));
     if !info.data_fed.is_empty() {
         let root = schedule::tree(&rc, &info, &BTreeMap::new());
         let limit_forcing = schedule::limit_forcing(&root, &rc, &info);
@@ -1386,7 +1518,12 @@ fn plan_read(
     trace("inputs");
     let inputs = settings::inputs(&rc, &info);
 
-    let output = crate::output::resolve(&rc, &info, interval)?;
+    // The cell of a lift with a host knows neither the run config's lift axes
+    // nor the order of the sides: [`plan_read`] resolves its output.
+    let output = match &info.lift {
+        Some(lift) if lift.has_host() => None,
+        _ => crate::output::resolve(&rc, &info, interval)?,
+    };
     let restart = crate::output::resolve_restart(&rc, &info, interval)?;
     let mut planned = Planned {
         held: held.clone(),
@@ -1426,6 +1563,8 @@ fn plan_read(
         resolved_schedule: Value::Null,
         documents: BTreeMap::new(),
         validation: Vec::new(),
+        cuts,
+        host: None,
         report: Value::Null,
     };
     // §5.5.3 for every leaf, in tree order, then §7.5's check for the
@@ -1938,6 +2077,17 @@ fn plan_read(
             planned.observed_docs.push((
                 crate::lift::INPUTS_DOCUMENT.to_string(),
                 "lift_inputs",
+                String::new(),
+                derived::to_bytes(&doc),
+            ));
+        }
+        if let Some(doc) = lift
+            .outputs_document(&planned.model)
+            .filter(|_| lift.has_host())
+        {
+            planned.observed_docs.push((
+                crate::lift::OUTPUTS_DOCUMENT.to_string(),
+                "lift_outputs",
                 String::new(),
                 derived::to_bytes(&doc),
             ));
@@ -2966,7 +3116,12 @@ impl Planned {
             out.insert("handed".into(), json!(handed));
         }
         if let Some(lift) = &self.model.lift {
-            out.insert("lifts".into(), lift.to_json());
+            let mut lifts = lift.to_json();
+            if let Some(host) = &self.host {
+                lifts[0]["pieces"] = crate::sides::pieces_json(&host.pieces);
+                lifts[0]["host"] = host.plan.plan_json();
+            }
+            out.insert("lifts".into(), lifts);
         }
         out.insert("derived".into(), self.derived_json());
         out.insert("validation".into(), Value::Array(self.validation.clone()));
@@ -3000,6 +3155,19 @@ impl Planned {
         }
         for (path, _, _, bytes) in &self.observed_docs {
             out.insert(path.clone(), bytes.clone());
+        }
+        if let Some(host) = &self.host {
+            for (path, bytes) in host.plan.files()? {
+                if !path.starts_with("derived/") {
+                    continue;
+                }
+                let path = crate::lift::host_path(&path);
+                if out.insert(path.clone(), bytes).is_some() {
+                    return Err(internal(format!(
+                        "two documents of the plan are named {path}"
+                    )));
+                }
+            }
         }
         let report = serde_json::to_vec_pretty(&self.report).map_err(internal)?;
         out.insert("plan.report.json".to_string(), report);
@@ -3089,9 +3257,12 @@ fn hand_on_observeds(
     let outcome = crate::handed::apply(
         &planned.model,
         &changeable,
-        &schedule,
-        &planned.step,
-        (planned.interval.start, planned.interval.end),
+        &crate::handed::Walk {
+            schedule: &schedule,
+            step: &planned.step,
+            tspan: (planned.interval.start, planned.interval.end),
+            cuts: &planned.cuts,
+        },
         &writes_of,
         &mut docs,
     )?;
@@ -3295,9 +3466,15 @@ fn remove_stale_derived(
     previous: &Value,
     current: &BTreeMap<String, Vec<u8>>,
 ) -> io::Result<()> {
-    let Some(derived) = previous["derived"].as_object() else {
-        return Ok(());
-    };
+    let own = previous["derived"].as_object().into_iter().flatten();
+    let own = own.map(|(path, entry)| (path.clone(), entry));
+    // §7.8: the documents of a lift's host.
+    let host = previous["lifts"][0]["host"]["derived"].as_object();
+    let host = host.into_iter().flatten();
+    let host = host
+        .filter(|(path, _)| path.starts_with("derived/"))
+        .map(|(path, entry)| (crate::lift::host_path(path), entry));
+    let derived: Vec<(String, &Value)> = own.chain(host).collect();
     if !fs::symlink_metadata(dir.join("derived"))?.is_dir() {
         return Ok(());
     }
@@ -3306,13 +3483,13 @@ fn remove_stale_derived(
         let Some(name) = path.strip_prefix("derived/") else {
             continue;
         };
-        if name.contains(['/', '\\']) || !name.ends_with(".esm") || current.contains_key(path) {
+        if name.contains(['/', '\\']) || !name.ends_with(".esm") || current.contains_key(&path) {
             continue;
         }
         let Some(expected) = entry["sha256"].as_str() else {
             continue;
         };
-        let path = dir.join(path);
+        let path = dir.join(&path);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => continue,

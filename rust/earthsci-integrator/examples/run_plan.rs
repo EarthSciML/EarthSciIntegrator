@@ -246,7 +246,7 @@ fn main() {
             println!("{v} = {:?}", &u[field(v)]);
         }
         if let Some(path) = &json_out {
-            std::fs::write(path, spec.states_json(&run.outputs).to_string())
+            std::fs::write(path, spec.run_json(&run).to_string())
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         }
         if pass_summary {
@@ -484,7 +484,7 @@ fn serve_lifted(spec: &mut LiftedSpec<f64>) {
             let seconds = t.elapsed().as_secs_f64();
             eprintln!("run {seconds:.2} s");
             if let Some(path) = req["json"].as_str() {
-                std::fs::write(path, spec.states_json(&out.outputs).to_string())
+                std::fs::write(path, spec.run_json(&out).to_string())
                     .map_err(|e| format!("{path}: {e}"))?;
             }
             Ok(seconds)

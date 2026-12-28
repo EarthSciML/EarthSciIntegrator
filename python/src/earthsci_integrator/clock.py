@@ -16,7 +16,7 @@ import numpy as np
 from .errors import ConfigError
 from .operators.interface import Forcing
 from .problem import RunSpec
-from .program.carry import ForcingEpochs, SegmentInputs, StepTable
+from .program.carry import ForcingEpochs, SegmentInputs, SolutionTable, StepTable
 from .program.context import BuildContext, visits_per_macro_step
 from .program.step_counts import FixedStepCalls, counted_by_host
 from .schedule import (
@@ -118,6 +118,21 @@ class LeafSteps:
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
+class RecordedSolutions:
+    """The solutions of a `solve` node on a tape, one row for each invocation of the run."""
+
+    macro: np.ndarray
+    """The macro step of each invocation, ascending."""
+    z: np.ndarray
+    last_pass: np.ndarray
+
+    def most_within(self, capacity: int) -> int:
+        """Return the most invocations that any `capacity` macro steps in a row have, or 1."""
+        ends = np.searchsorted(self.macro, self.macro + capacity)
+        return int(np.max(ends - np.arange(self.macro.size), initial=1))
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
 class RunClock:
     """All the times of a run."""
 
@@ -140,6 +155,8 @@ class RunClock:
     output inside a macro step has the number completed at the end of that step."""
     output_inside: np.ndarray
     """bool: whether each output falls inside a macro step."""
+    solutions: tuple[RecordedSolutions, ...] = ()
+    """Those of a replay's tape, indexed by `BuildContext.solve_numbers`."""
 
 
 def stop_times(spec: RunSpec) -> np.ndarray:
@@ -461,11 +478,13 @@ def _leaf_steps(
 
 
 @lru_cache(maxsize=1)
-def table_sizes(clock: RunClock, capacity: int) -> tuple[tuple[tuple[int, int, int], ...], int]:
+def table_sizes(
+    clock: RunClock, capacity: int
+) -> tuple[tuple[tuple[int, int, int], ...], int, tuple[int, ...]]:
     """Return the most entries that any `capacity` macro steps in a row need.
 
-    They are the invocations, the steps and the clipping steps of each table, and the number
-    of stops.
+    They are the invocations, the steps and the clipping steps of each table, the number
+    of stops and the invocations of each solve node.
     """
     first = np.arange(clock.macro.count)
     last = np.minimum(first + capacity, clock.macro.count)
@@ -481,7 +500,8 @@ def table_sizes(clock: RunClock, capacity: int) -> tuple[tuple[tuple[int, int, i
     start, end = (
         np.searchsorted(clock.stops, clock.macro.bounds[k], side="right") for k in (first, last)
     )
-    return tuple(tables), int((end - start).max())
+    solutions = tuple(node.most_within(capacity) for node in clock.solutions)
+    return tuple(tables), int((end - start).max()), solutions
 
 
 def segment_inputs(
@@ -507,7 +527,7 @@ def segment_inputs(
     if not (0 < count <= capacity and 0 <= first <= clock.macro.count - count):
         raise ValueError(f"{count} macro steps from number {first}, at most {capacity}")
     last = first + count
-    sizes_of_tables, stop_size = table_sizes(clock, capacity)
+    sizes_of_tables, stop_size, solution_sizes = table_sizes(clock, capacity)
     bounds = clock.macro.bounds
     start, end = np.searchsorted(clock.stops, bounds[[first, last]], side="right")
     in_segment = slice(start, end)
@@ -529,6 +549,13 @@ def segment_inputs(
             clipped=clipped,
         )
 
+    def solutions(node: RecordedSolutions, length: int) -> SolutionTable:
+        rows = slice(*np.searchsorted(node.macro, [first, last]))
+        return SolutionTable(
+            z=_padded(node.z[rows], length, 0.0),
+            last_pass=_padded(node.last_pass[rows], length, 0.0),
+        )
+
     as_array: Any = np.asarray
     return SegmentInputs(
         macro_count=as_array(count, np.int32),
@@ -548,6 +575,7 @@ def segment_inputs(
             if kept is None
             else _padded(_slots(kept[first + 1 : last + 1]), capacity, -1, np.int32)
         ),
+        solutions=tuple(map(solutions, clock.solutions, solution_sizes)),
     )
 
 

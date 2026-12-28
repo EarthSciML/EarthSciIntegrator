@@ -10,6 +10,7 @@ import numpy as np
 
 from .errors import ConfigError
 from .operators.interface import (
+    AlgebraicEquations,
     HandedObserveds,
     KeptObserveds,
     MapOperator,
@@ -84,6 +85,9 @@ class Problem:
     p: np.ndarray
     tspan: tuple[float, float]
     operators: Mapping[str, Operator]
+    """The term operators, and the residuals of the algebraic ones."""
+    algebraic: Mapping[str, AlgebraicEquations] = field(default_factory=dict)
+    """What a `solve` node needs besides, for each algebraic operator."""
     maps: Mapping[str, MapOperator] = field(default_factory=dict)
     limits: Mapping[str, StepLimitValue] = field(default_factory=dict)
     """The step limits that `limits` entries name, by observed or by the entry's own name."""

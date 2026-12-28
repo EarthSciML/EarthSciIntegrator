@@ -57,6 +57,7 @@ pub mod plan;
 pub mod runconfig;
 pub mod schedule;
 pub mod settings;
+pub mod sides;
 pub mod strategy;
 pub mod structure;
 pub mod sumcheck;
