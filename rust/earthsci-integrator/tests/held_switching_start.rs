@@ -4,6 +4,7 @@
 //! since that decision evaluates the right-hand side. The shared fixture
 //! `plans/fixtures/held_switching_start`.
 
+use earthsci_integrator::conformance::{check_replay, Outcome};
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::{ForwardRun, RunSpec};
 use earthsci_integrator::tape::TapeRecord;
@@ -61,6 +62,13 @@ fn run_config(
     let fwd = spec
         .forward_with_history(&u0, &p)
         .map_err(|e| e.to_string());
+    if let Ok(fwd) = &fwd {
+        let replayed = check_replay(&spec, fwd, &u0, &p);
+        assert!(
+            matches!(replayed, Outcome::Pass(_)),
+            "{tag}: replay: {replayed:?}"
+        );
+    }
     (fwd, at)
 }
 
@@ -209,4 +217,39 @@ fn a_firing_inside_the_first_step_decides_the_side() {
     for (v, want) in [("M.x", 3.0), ("Rad.y", 8.0), ("S.c", 3.0)] {
         assert!((end[at[v]] - want).abs() <= 1e-12, "{v} = {:?}", end[at[v]]);
     }
+}
+
+/// The first attempt of the second invocation holds the firing at t = 1.5 and
+/// is rejected; its retry ends before 1.5 and leaves the firing out. The retry
+/// decides the side again, from the sum it takes: `x` rests on the surface,
+/// where the comparison is false, until the step that holds the firing.
+#[test]
+fn a_retry_that_leaves_out_a_firing_decides_the_side_again() {
+    let mut model = json_of(&fixture().join("model.esm"));
+    model["solver"]["time_span"]["end"] = 2.into();
+    model["models"]["Rad"]["variables"]["y"]["default"] = 0.into();
+    model["models"]["Rad"]["equations"][1]["rhs"] = 4.into();
+    // y is 0 in the first invocation and 4 in the second, where z's rate makes
+    // the leaf reject its first attempt.
+    let s = &mut model["models"]["S"];
+    s["variables"]["z"] = json!({"type": "unknown", "units": "1", "default": 0.0});
+    let rate = json!({"op": "sin", "args": [{"op": "*", "args": [40, "t"]}]});
+    s["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": {"op": "D", "args": ["z"], "wrt": "t"},
+        "rhs": {"op": "*", "args": ["Rad.y", rate]}
+    }));
+    let mut rc = json_of(&fixture().join("rodas4.run.json"));
+    let leaf = &mut rc["schedule"]["sequence"][0];
+    leaf["leaf"] = "s".into();
+    leaf["control"]["dt0"] = 1.into();
+    leaf["frozen"] = json!([{"every": "m", "period": 2, "phase": 1.5, "hold": "tendency"}]);
+    let (fwd, at) = run_config("retry", rc, &model);
+    let fwd = fwd.unwrap_or_else(|e| panic!("{e}"));
+    let steps = steps(&fwd, 2);
+    assert!(steps[0].1 < 0.5, "a first attempt of 1 is rejected");
+    // c's rate is 1 up to the step that holds the firing at 1.5 and 2 after
+    // it: 1 + 0.5 + 1. Decided for the first attempt alone, it would be 2
+    // from t = 1 on, and c would end at 3.
+    let got = fwd.outputs.last().unwrap().1[at["S.c"]];
+    assert!((got - 2.5).abs() <= 0.01, "S.c = {got:?}");
 }
