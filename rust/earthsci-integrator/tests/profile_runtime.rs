@@ -625,6 +625,18 @@ fn profile_counts() {
         assert_eq!(json!(lanes_served("chem.jacobian")), l["steps"]);
     }
 
+    // Rodas4 has gamma = 1/4. At h = 1 only the first cell has W = 4 - 4.
+    // Both states stay zero, so the shortened step and the remainder pass.
+    let rc = fixtures().join("../../../profile/singular.run.json");
+    let (run, r) = profiled(&rc, &scratch("singular"), Some(2), 1);
+    agrees_with_tape(&run, &r, "singular", None);
+    let l = row(&r, "leaves", "chem_leaf");
+    assert_eq!(l["singular"], 1);
+    assert_eq!(l["rejected"], 1);
+    assert_eq!(l["steps"], 3);
+    assert_eq!(l["jacobians"], 3);
+    assert_eq!(l["factorizations"], 4);
+
     #[cfg(feature = "xla")]
     xla_profile();
 }

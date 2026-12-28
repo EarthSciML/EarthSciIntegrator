@@ -374,8 +374,7 @@ function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace, kept = nothing
     fresh(clear = true) = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) :
         workspace_jacobian(ctx.structure, workspace, ctx.ls.pattern, clear)
     held = kept !== nothing && kept.held
-    J = fresh(!held)
-    held && workspace === nothing && (J = kept.J::typeof(J))
+    J = held && workspace === nothing ? kept.J : fresh(!held)
     # D219: within a grouped trial, a Jacobian formed at the same point.
     reuse = _trial_reuse(u)
     # D273: every step of the trial uses the start's Jacobian and the

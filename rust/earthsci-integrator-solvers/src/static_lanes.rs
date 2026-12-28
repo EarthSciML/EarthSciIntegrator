@@ -28,10 +28,9 @@ pub struct StaticBlockLanes<T> {
     ok: Vec<bool>,
 }
 
-/// Blocks of `W` lanes each, from lane `first` on.
+/// Blocks of `W` lanes each.
 #[derive(Debug, Clone)]
 struct Blocks<T, const W: usize> {
-    first: usize,
     /// Slot `s` of lane `l` of block `b` at `[b·len + s][l]`.
     lu: Vec<[T; W]>,
     x: Vec<[T; W]>,
@@ -40,27 +39,26 @@ struct Blocks<T, const W: usize> {
 impl<T: Scalar, const W: usize> Blocks<T, W> {
     fn new(pattern: &StaticBlockPattern) -> Self {
         Blocks {
-            first: 0,
             lu: Vec::new(),
             x: vec![[T::zero(); W]; pattern.size()],
         }
     }
 
-    fn factor(
+    fn factor<'a>(
         &mut self,
         pattern: &StaticBlockPattern,
-        first: usize,
-        lanes: &[(&[T], T)],
+        count: usize,
+        lanes: &mut impl Iterator<Item = (&'a [T], T)>,
         ok: &mut Vec<bool>,
     ) {
-        self.first = first;
         let len = pattern.len();
-        self.lu.resize(lanes.len() / W * len, [T::zero(); W]);
+        self.lu.resize(count / W * len, [T::zero(); W]);
         if len == 0 {
-            ok.extend(lanes.iter().map(|_| true));
+            ok.extend(lanes.take(count).map(|_| true));
             return;
         }
-        for (lu, lanes) in (self.lu.chunks_exact_mut(len)).zip(lanes.chunks_exact(W)) {
+        for lu in self.lu.chunks_exact_mut(len) {
+            let lanes: [_; W] = std::array::from_fn(|_| lanes.next().unwrap());
             let jac: [&[T]; W] = std::array::from_fn(|l| &lanes[l].0[..len]);
             for (s, v) in lu.iter_mut().enumerate() {
                 (0..W).for_each(|l| v[l] = -jac[l][s]);
@@ -72,13 +70,17 @@ impl<T: Scalar, const W: usize> Blocks<T, W> {
         }
     }
 
-    fn solve(&mut self, pattern: &StaticBlockPattern, b: &mut [Option<&mut [T]>]) {
+    fn solve<'a>(
+        &mut self,
+        pattern: &StaticBlockPattern,
+        rhs: &mut impl Iterator<Item = Option<&'a mut [T]>>,
+    ) {
         let (len, n) = (pattern.len(), pattern.size());
         if len == 0 || self.lu.is_empty() {
             return;
         }
-        let b = b[self.first..].chunks_exact_mut(W);
-        for (lu, b) in self.lu.chunks_exact(len).zip(b) {
+        for lu in self.lu.chunks_exact(len) {
+            let mut b: [_; W] = std::array::from_fn(|_| rhs.next().unwrap());
             let x = &mut self.x[..n];
             for (l, b) in b.iter().enumerate() {
                 match b {
@@ -118,24 +120,21 @@ impl<T: Scalar> StaticBlockLanes<T> {
     /// `σ`, each entry rounded once. A lane fails when a pivot of it is zero
     /// or not finite, or a factor is not finite ([`Self::ok`]).
     pub fn factor(&mut self, lanes: &[(&[T], T)]) {
+        self.factor_iter(lanes.len(), lanes.iter().copied());
+    }
+
+    pub(crate) fn factor_iter<'a>(
+        &mut self,
+        n: usize,
+        mut lanes: impl Iterator<Item = (&'a [T], T)>,
+    ) {
         let (p, ok) = (&*self.pattern, &mut self.ok);
         ok.clear();
-        let mut at = 0;
-        let mut next = |n: usize| {
-            at += n;
-            (at - n, &lanes[at - n..at])
-        };
-        let n = lanes.len();
-        let (first, l) = next(n / 16 * 16);
-        self.sixteens.factor(p, first, l, ok);
-        let (first, l) = next(n & 8);
-        self.eight.factor(p, first, l, ok);
-        let (first, l) = next(n & 4);
-        self.four.factor(p, first, l, ok);
-        let (first, l) = next(n & 2);
-        self.two.factor(p, first, l, ok);
-        let (first, l) = next(n & 1);
-        self.one.factor(p, first, l, ok);
+        self.sixteens.factor(p, n / 16 * 16, &mut lanes, ok);
+        self.eight.factor(p, n & 8, &mut lanes, ok);
+        self.four.factor(p, n & 4, &mut lanes, ok);
+        self.two.factor(p, n & 2, &mut lanes, ok);
+        self.one.factor(p, n & 1, &mut lanes, ok);
     }
 
     /// Per lane, whether its factorization succeeded.
@@ -148,12 +147,16 @@ impl<T: Scalar> StaticBlockLanes<T> {
     /// for one that has left. A failed lane's result is unspecified.
     pub fn solve(&mut self, b: &mut [Option<&mut [T]>]) {
         assert_eq!(b.len(), self.ok.len());
+        self.solve_iter(b.iter_mut().map(Option::as_deref_mut));
+    }
+
+    pub(crate) fn solve_iter<'a>(&mut self, mut b: impl Iterator<Item = Option<&'a mut [T]>>) {
         let p = &*self.pattern;
-        self.sixteens.solve(p, b);
-        self.eight.solve(p, b);
-        self.four.solve(p, b);
-        self.two.solve(p, b);
-        self.one.solve(p, b);
+        self.sixteens.solve(p, &mut b);
+        self.eight.solve(p, &mut b);
+        self.four.solve(p, &mut b);
+        self.two.solve(p, &mut b);
+        self.one.solve(p, &mut b);
     }
 }
 

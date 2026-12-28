@@ -450,7 +450,7 @@ function profile_table(io::IO = stderr, r = profile_report())
             print(io, "  ", rpad(row["path"], w))
             show_layouts && print(io, " ", rpad(label(row), 12))
             for c in cols
-                print(io, " ", lpad(row[c], max(length(c), 10)))
+                print(io, " ", lpad(c == "singular" ? get(row, c, "N/A") : row[c], max(length(c), 10)))
             end
             println(io)
         end
