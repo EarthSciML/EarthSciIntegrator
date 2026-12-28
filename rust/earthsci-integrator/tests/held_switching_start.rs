@@ -250,6 +250,12 @@ fn a_retry_that_leaves_out_a_firing_decides_the_side_again() {
     // c's rate is 1 up to the step that holds the firing at 1.5 and 2 after
     // it: 1 + 0.5 + 1. Decided for the first attempt alone, it would be 2
     // from t = 1 on, and c would end at 3.
+    // The crossing is located with the frozen sum of each trial step, so the
+    // located step ends where the firing enters.
+    assert!(
+        steps.iter().any(|(t, h)| (t + h - 1.5).abs() <= 1e-12),
+        "no step ends at the firing: {steps:?}"
+    );
     let got = fwd.outputs.last().unwrap().1[at["S.c"]];
-    assert!((got - 2.5).abs() <= 0.01, "S.c = {got:?}");
+    assert!((got - 2.5).abs() <= 1e-9, "S.c = {got:?}");
 }
