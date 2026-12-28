@@ -98,6 +98,37 @@
         @test close([state["M.x"], state["Rad.y"], state["S.c"]], [1.5, 0.5, 2.0])
     end
 
+    @testset "firing inside the first step of the next invocation" begin
+        source = joinpath(PFIX, "held_switching_start")
+        model = JSON.parsefile(joinpath(source, "model.esm"))
+        model["solver"]["time_span"]["end"] = 2
+        rad = model["models"]["Rad"]
+        rad["variables"]["y"]["default"] = 0
+        rad["equations"][2]["rhs"] = 4
+        config = JSON.parsefile(joinpath(source, "rodas4.run.json"))
+        leaf = config["schedule"]["sequence"][1]
+        leaf["leaf"] = "s"
+        leaf["control"]["dt0"] = 1
+        leaf["control"]["maxiters"] = 2
+        leaf["frozen"] = [Dict("every" => "m", "period" => 2, "phase" => 1.5, "hold" => "tendency")]
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            input = joinpath(dir, "every.run.json")
+            write(input, JSON.json(config))
+            plan = joinpath(dir, "plan")
+            EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(input), plan)
+            run, _ = EarthSciIntegrator.build_plan_run(plan)
+            forward!(run; history = true)
+            @test run.retcode == "Success"
+            # x stays on the surface until t=1. The firing at 1.5 replaces
+            # its zero rate with +2 for the entire step, with no crossing.
+            records = [r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord]
+            @test records[3].steps == [(1.0, 1.0)]
+            @test close(run.outputs[end][2], [3.0, 8.0, 3.0])
+            @test EarthSciIntegrator.replay(run)[1] == run.outputs[end][2]
+        end
+    end
+
     # D187: the fixture `held_lifted_observed`, whose leaf `transfer` holds
     # Mtc.kg, an observed declared without a shape that its couplings lift
     # over x by y. Its held state is that array, not one scalar. Given the

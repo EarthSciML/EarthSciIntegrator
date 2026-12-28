@@ -998,9 +998,6 @@ function sw_start!(s::SwitchState, u, p, t)
     # outgoing mode. Validate sliding only once those decisions agree.
     seen = Set{Tuple{Vector{Int8}, Vector{Int}}}()
     free = _FreeRates()
-    # Prepare held inputs and frozen sums before probing the leaf's field.
-    # No step size is known yet, so count only firings at t (§4.6 of spec/run-config.md).
-    all(i -> _state_free_rates(s, i), at_zero) || freeze!(s.ops, u, p, t, nextfloat(t) - t)
     while true
         before = (copy(mode.side), copy(mode.sliding))
         for i in at_zero
