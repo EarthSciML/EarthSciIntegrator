@@ -7,7 +7,7 @@ right-hand side.
 """
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial, reduce
 from typing import Any, NamedTuple
 
@@ -49,7 +49,16 @@ from .carry import (
 from .context import BuildContext
 from .integrands import Integrand
 from .linearization import UNSUPPORTED_PRECISIONS
-from .method import Carried, Equations, StepMethod, StepResult, step_method
+from .method import (
+    Carried,
+    Equations,
+    ExplicitMethod,
+    RosenbrockMethod,
+    SdirkMethod,
+    StepMethod,
+    StepResult,
+    step_method,
+)
 from .records import STEPS, Records, StepRecords, append_clip, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
 from .step_counts import FixedStepCalls, counted_by_host
@@ -136,7 +145,7 @@ class LeafSystem:
 
     def frozen(
         self, equations: Equations, u: jax.Array, t: jax.Array, extent: jax.Array, held: Lasting
-    ) -> Callable[[], jax.Array] | None:
+    ) -> Callable[[], tuple[jax.Array, DocumentFault]] | None:
         """Return what evaluates the leaf's frozen tendencies at `t`, if it has any.
 
         One with a period is evaluated if it fires within `extent` from there.
@@ -144,10 +153,10 @@ class LeafSystem:
         if not self.start.frozen:
             return None
 
-        def added() -> jax.Array:
-            own, _, _ = self.start.equations(equations, u, t, extent, held)
+        def added() -> tuple[jax.Array, DocumentFault]:
+            own, _, fault = self.start.equations(equations, u, t, extent, held)
             assert own.added is not None
-            return own.added
+            return own.added, fault
 
         return added
 
@@ -244,6 +253,7 @@ def _step_if(
     h: jax.Array,
     carried: Carried,
     held: Lasting,
+    searching: jax.Array | None = None,
 ) -> tuple[StepResult, Lasting, jax.Array | None]:
     """Return a method's step if `taken` holds, and otherwise one that leaves `u` as it is.
 
@@ -257,14 +267,14 @@ def _step_if(
     other, and what is left would be rounded differently.
     """
 
-    def whole() -> tuple[StepResult, Lasting, jax.Array | None]:
+    def whole(using: StepMethod) -> tuple[StepResult, Lasting, jax.Array | None]:
         own, now, fault = start.equations(equations, u, t, h, held)
-        made = method.step(own, u, t, h, carried)
+        made = using.step(own, u, t, h, carried)
         added = None if own.mode is None else own.added
         return made._replace(fault=first_failed(fault, made.fault)), now, added
 
     # Traced once, because the other branch needs the shapes and an operator can be large.
-    traced, shapes = jax.make_jaxpr(whole, return_shape=True)()
+    traced, shapes = jax.make_jaxpr(lambda: whole(method), return_shape=True)()
 
     def step() -> tuple[StepResult, Lasting, jax.Array | None]:
         values = eval_jaxpr(traced.jaxpr, traced.consts)
@@ -275,7 +285,19 @@ def _step_if(
         stays = nothing._replace(u=u, fault=no_document_fault(), carried=method.start(u))
         return stays, held, added
 
-    return lax.cond(taken, step, stay)
+    if searching is None:
+        return lax.cond(taken, step, stay)
+
+    assert isinstance(method, ExplicitMethod | RosenbrockMethod | SdirkMethod)
+    locator = replace(method, settings=replace(method.settings, estimates=False, locating=True))
+
+    def locate() -> tuple[StepResult, Lasting, jax.Array | None]:
+        made, now, added = whole(locator)
+        # The controller result is discarded. Match the ordinary branch's shapes.
+        empty = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes[0])
+        return made._replace(error=empty.error, least_error=empty.least_error), now, added
+
+    return lax.cond(taken, lambda: lax.cond(searching, locate, step), stay)
 
 
 # Steps of a given size
@@ -767,6 +789,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
                 h,
                 lane.carried,
                 lane.held,
+                None if sizes is None else sizes.searching,
             )
             status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
             status = first_document_fault(status, made.fault, **where, node_t=lane.t)

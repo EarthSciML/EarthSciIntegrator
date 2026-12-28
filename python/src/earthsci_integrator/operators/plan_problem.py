@@ -57,6 +57,7 @@ from .sites import (
     Sites,
     discover,
     function_name,
+    independent_cells,
     read_by_sites,
     shift_name,
     switching_document,
@@ -323,6 +324,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 state_free=np.concatenate(
                     [np.full(sites.sites[number].cells, sites_of[name][number]) for number in own]
                 ),
+                independent_cells=len(own) == 1 and independent_cells(content, sites.sites[own[0]]),
                 buffers=frozenset(read_by_sites(content, sites, own, data_names)),
             ),
             functions=rewritten(path, switching_document(content, sites, own), (), COMPONENT),

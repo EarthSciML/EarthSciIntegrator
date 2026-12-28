@@ -225,3 +225,21 @@ def test_the_mode_is_not_kept_from_one_macro_step_to_the_next(modes):
     assert any(slides == [0, 1] for _, slides in modes)
     assert modes == taken[-len(modes) :]
     np.testing.assert_array_equal(part.final_state, whole.final_state)
+
+
+def test_ros3_locates_with_the_next_pair_at_a_refresh():
+    records = np.array([2.0, 0.0, 0.0])
+    buffer = DataBuffer.of_values(
+        "level", np.arange(2.0), [records[k : k + 2, None] for k in range(2)], records_per_sample=2
+    )
+    operator = Switching(
+        lambda xp, u, t, side, level: xp.where(side < 0, 0.0, 1.0),
+        lambda xp, u, t, level: u - between(xp, t, level),
+        1,
+        1,
+        buffers=[0],
+    )
+    result = run(spec_for(operator, [1.0], alg="KPP_Ros3", tf=1.5, dt0=1.0, forcing=[buffer]))
+    assert result.succeeded
+    # The level passes 1 at t=0.5, leaving a full unit of time above it.
+    np.testing.assert_allclose(result.final_state, [2.0], atol=1e-9, rtol=0)

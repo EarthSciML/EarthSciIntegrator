@@ -15,7 +15,7 @@ from ..tableau import tableau
 
 
 def _endpoint_buffers(spec: RunSpec) -> set[int]:
-    """Buffers that stages or stage maps can read at the end of a step.
+    """Buffers that stages, stage maps or switching monitors can read at the end of a step.
 
     Solves, frozen terms and limits read at the start. As in clock._changes_of, an
     operator without a buffer declaration can read every buffer.
@@ -24,6 +24,13 @@ def _endpoint_buffers(spec: RunSpec) -> set[int]:
     readers: list[object] = []
     for node in walk(spec.config.schedule):
         if isinstance(node, StepOptions):
+            if node.locates_surfaces:
+                for name in node.operators:
+                    surfaces = getattr(problem.operators[name], "surfaces", None)
+                    if surfaces is not None:
+                        if surfaces.buffers is None:
+                            return set(range(len(problem.forcing)))
+                        readers.append(surfaces)
             table = tableau(node.alg)
             if table.form == "rosenbrock23" and not node.is_adaptive:
                 continue

@@ -450,6 +450,9 @@ class Surfaces:
     """bool: whether its function depends on the time and the parameters alone."""
     buffers: frozenset[int] | None = None
     """The numbers of the forcing buffers that the functions read. `None` stands for all."""
+    independent_cells: bool = False
+    """One surface per independent cell. Each block of writes follows the surface order,
+    and a shift changes only its cell's tendencies, which affect only its own function."""
 
 
 class SwitchingOperator(Operator, Protocol):
