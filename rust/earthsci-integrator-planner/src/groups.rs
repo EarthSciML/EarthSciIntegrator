@@ -240,6 +240,7 @@ pub fn check(
                 }
             }
         }
+        crate::abstol::check_names(n, info)?;
     }
     Ok(())
 }

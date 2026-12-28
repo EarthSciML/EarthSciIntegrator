@@ -1,0 +1,293 @@
+//! Plans of a recorded lift beside components with states of their own
+//! (spec/plan.md §7.8): what the plan holds of the two sides, and what is
+//! refused.
+
+use earthsci_integrator_planner::astdiff::AstDiffBands;
+use earthsci_integrator_planner::error::codes;
+use earthsci_integrator_planner::{plan, Options, PlanError, Planned};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+const GRID: [&str; 2] = ["x", "lev"];
+
+fn eq(lhs: Value, rhs: Value) -> Value {
+    json!({"lhs": lhs, "rhs": rhs})
+}
+
+fn d(x: &str) -> Value {
+    json!({"op": "D", "args": [x], "wrt": "t"})
+}
+
+fn times(a: Value, b: Value) -> Value {
+    json!({"op": "*", "args": [a, b]})
+}
+
+fn column() -> Value {
+    let lev = |kind: &str| json!({"type": kind, "shape": ["lev"], "default": 1.0});
+    json!({
+        "esm": "2.6.0", "metadata": {"name": "Column"},
+        "index_sets": {"lev": {"kind": "interval", "size": 3}},
+        "models": {"Column": {
+            "variables": {
+                "a": lev("unknown"), "b": lev("unknown"), "T": lev("parameter"),
+                "a_in": lev("parameter"), "a_set": {"type": "unknown", "shape": ["lev"]},
+                "warm": {"type": "unknown", "shape": ["lev"]}
+            },
+            "equations": [
+                eq(json!("a_set"), times(json!(1.0), json!("a_in"))),
+                eq(json!("warm"), times(json!(2.0), json!("T"))),
+                eq(d("a"), times(json!(-1.0), times(json!("T"), json!("a")))),
+                eq(d("b"), times(json!("T"), json!("a")))
+            ]
+        }}
+    })
+}
+
+fn host(size: usize) -> Value {
+    let grid = |kind: &str| json!({"type": kind, "shape": GRID, "default": 1.0});
+    let observed = json!({"type": "unknown", "shape": GRID});
+    let map = |from: &str, to: &str| json!({"type": "variable_map", "from": from, "to": to, "transform": "param_to_var"});
+    json!({
+        "esm": "2.6.0", "metadata": {"name": "Host"},
+        "index_sets": {"lev": {"kind": "interval", "size": 3}, "x": {"kind": "interval", "size": size}},
+        "models": {
+            "Column": {"ref": "./column.esm", "model": "Column", "lift_over": ["x"]},
+            "Wind": {
+                "variables": {
+                    "Q": grid("unknown"), "T": grid("unknown"), "a_back": grid("parameter"),
+                    "Q_out": observed, "Q_set": observed
+                },
+                "equations": [
+                    eq(d("Q"), times(json!(-0.5), json!("Q"))),
+                    eq(d("T"), times(json!(-0.25), json!("T"))),
+                    eq(json!("Q_out"), times(json!(0.75), json!("Q"))),
+                    eq(json!("Q_set"), times(json!(1.0), json!("a_back")))
+                ]
+            }
+        },
+        "coupling": [
+            map("Wind.T", "Column.T"), map("Wind.Q", "Column.a_in"), map("Column.a", "Wind.a_back")
+        ]
+    })
+}
+
+fn leaf(op: &str) -> Value {
+    json!({"leaf": op, "alg": "SSPRK33", "dt": 0.125})
+}
+
+/// `in` crosses the lift; `back` stays on the host's side.
+fn run_config() -> Value {
+    json!({
+        "esm_integrator": "0.2.0", "model": "host.esm", "lifts": "recorded",
+        "time": {"start": 0, "duration": 1},
+        "axes": {"horizontal": ["x"], "vertical": "lev"},
+        "operators": {
+            "wind": {"select": {"components": ["Wind"]}},
+            "chem": {"select": {"components": ["Column"]}},
+            "in": {"map": {"Column.a": "Wind.Q_out"}},
+            "back": {"map": {"Wind.Q": "Wind.Q_set"}}
+        },
+        "schedule": {"sequence": [leaf("wind"), {"map": "in"}, leaf("chem"), {"map": "back"}]},
+        "step": {"dt": 0.25}
+    })
+}
+
+fn try_plan(case: &str, host: &Value, rc: &Value) -> Result<Planned, PlanError> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("recorded-lift-host")
+        .join(case);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, v) in [
+        ("column.esm", &column()),
+        ("host.esm", host),
+        ("run.json", rc),
+    ] {
+        std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
+    }
+    plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+}
+
+fn files(case: &str, host: &Value, rc: &Value) -> (Value, BTreeMap<String, Vec<u8>>) {
+    let planned = try_plan(case, host, rc).unwrap_or_else(|e| panic!("{case}: {e}"));
+    let files = planned.files().unwrap();
+    (serde_json::from_slice(&files["plan.json"]).unwrap(), files)
+}
+
+#[test]
+fn the_plan_gives_the_pieces_in_the_order_of_the_sequence() {
+    let (plan, files) = files("pieces", &host(4), &run_config());
+    let lift = &plan["lifts"][0];
+    let first = "FrozenEval.frozen_1";
+    assert_eq!(
+        lift["pieces"],
+        json!([
+            {"of": "host", "children": [0, 1]},
+            {"map": "in", "from": "host", "to": 0, "document": "derived/host.in.crossing.esm", "states": {"Column.a": first}},
+            {"of": 0, "children": [0, 1]},
+            {"of": "host", "children": [1, 2]}
+        ])
+    );
+    assert_eq!(
+        lift["outputs"],
+        json!({"document": "derived/lift.1.outputs.esm", "variables": {"Column.a": first}})
+    );
+    assert_eq!(lift["inputs"]["evaluated"], "piece");
+    // Each side has its own operators, and every document is a file.
+    let names = |plan: &Value| -> Vec<String> {
+        plan["operators"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    assert_eq!(names(&plan), ["chem"]);
+    assert_eq!(names(&lift["host"]), ["back", "wind"]);
+    for document in lift["host"]["derived"].as_object().unwrap().keys() {
+        let file = document.replacen("derived/", "derived/host.", 1);
+        assert!(files.contains_key(&file), "{file}");
+    }
+    for document in plan["derived"].as_object().unwrap().keys() {
+        assert!(files.contains_key(document), "{document}");
+    }
+}
+
+/// The cell's documents have no trace of the number of cells or of the host.
+#[test]
+fn the_cells_documents_do_not_depend_on_the_field() {
+    let of_cell = |files: &BTreeMap<String, Vec<u8>>| -> BTreeMap<String, Vec<u8>> {
+        let own = files
+            .iter()
+            .filter(|(n, _)| n.starts_with("derived/") && !n.starts_with("derived/host."));
+        own.map(|(n, b)| (n.clone(), b.clone())).collect()
+    };
+    let small = of_cell(&files("size-1", &host(1), &run_config()).1);
+    assert!(small.len() > 1);
+    assert_eq!(of_cell(&files("size-9", &host(9), &run_config()).1), small);
+}
+
+/// One change to the document and the run config, with the pointer and part
+/// of the message of its refusal.
+type Refusal = (
+    &'static str,
+    fn(&mut Value, &mut Value),
+    &'static str,
+    &'static str,
+);
+
+#[test]
+fn what_crosses_the_lift_otherwise_is_refused() {
+    let cases: [Refusal; 9] = [
+        (
+            "root",
+            |_, rc| {
+                let sequence = rc["schedule"].clone();
+                rc["schedule"] = json!({"subcycle": sequence, "n": 2});
+            },
+            "/schedule",
+            "`sequence`",
+        ),
+        (
+            "mixed-node",
+            |_, rc| {
+                rc["schedule"]["sequence"][0] = json!({"sequence": [leaf("wind"), leaf("chem")]});
+                rc["schedule"]["sequence"].as_array_mut().unwrap().remove(2);
+            },
+            "/schedule/sequence/0",
+            "the node",
+        ),
+        (
+            "nested-map",
+            |_, rc| {
+                rc["schedule"]["sequence"][1] = json!({"sequence": [{"map": "in"}]});
+            },
+            "/schedule/sequence/1",
+            "only as a node of the root sequence",
+        ),
+        (
+            "mixed-operator",
+            |_, rc| {
+                rc["operators"]["chem"]["select"]["components"] = json!(["Column", "Wind"]);
+            },
+            "/operators/chem",
+            "names both",
+        ),
+        (
+            "mixed-map",
+            |_, rc| {
+                rc["operators"]["in"]["map"] =
+                    json!({"Column.a": "Wind.Q_out", "Wind.Q": "Wind.Q_set"});
+            },
+            "/operators/in",
+            "on both sides",
+        ),
+        (
+            "map-bind-dt",
+            |_, rc| {
+                rc["operators"]["in"]["bind_dt"] = json!({"Column.a_in": "macro"});
+            },
+            "/operators/in/bind_dt",
+            "binds no step size",
+        ),
+        (
+            "moving-output",
+            |doc, _| {
+                doc["coupling"][2]["from"] = json!("Column.warm");
+            },
+            "/model",
+            "follows the state Wind.T",
+        ),
+        (
+            "start-reads-cell",
+            |doc, _| {
+                let ic = eq(
+                    json!({"op": "ic", "args": ["Q"]}),
+                    times(json!(1.0), json!("a_back")),
+                );
+                doc["models"]["Wind"]["equations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(ic);
+            },
+            "/model",
+            "an initial value of a component that is not lifted",
+        ),
+        (
+            "increment",
+            |_, rc| {
+                let sequence = &mut rc["schedule"]["sequence"];
+                sequence[0]["id"] = json!("w");
+                sequence[3] = leaf("wind");
+                sequence[3]["uses_increment"] =
+                    json!([{"from": "w", "states": {"Wind.a_back": "Wind.Q"}}]);
+            },
+            "/schedule/sequence/3/uses_increment",
+            "is not kept",
+        ),
+    ];
+    for (case, change, pointer, message) in cases {
+        let (mut doc, mut rc) = (host(2), run_config());
+        change(&mut doc, &mut rc);
+        let e = match try_plan(case, &doc, &rc) {
+            Ok(_) => panic!("{case}: planned"),
+            Err(e) => e.to_string(),
+        };
+        for part in [codes::UNSUPPORTED_LIFT, pointer, message] {
+            assert!(e.contains(part), "{case}: {e}: no {part:?}");
+        }
+    }
+}
+
+#[test]
+fn keywords_and_ids_are_not_operator_references() {
+    let mut rc = run_config();
+    rc["operators"]["leaf"] = rc["operators"]
+        .as_object_mut()
+        .unwrap()
+        .remove("wind")
+        .unwrap();
+    rc["schedule"]["sequence"][0] = leaf("leaf");
+    rc["schedule"]["sequence"][2]["id"] = json!("in");
+    files("keywords", &host(2), &rc);
+}

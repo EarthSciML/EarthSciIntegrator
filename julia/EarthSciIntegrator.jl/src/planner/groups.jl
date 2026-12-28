@@ -54,7 +54,7 @@ spec/run-config.md §8 rule 23 (D196), right after rule 21, for each subcycle
 with `group` or `tolerance` in tree order: its `group` entries; the nodes of
 its child in tree order (each node's kind, then a leaf's `dt_scope`); with
 `group`, the variables its child writes; `tolerance` with no leaf; the keys
-of `tolerance.abstol`.
+of `tolerance.abstol`, then the names it gives.
 """
 function check_groups(ctx, nodes)
     m = ctx.model
@@ -112,6 +112,7 @@ function check_groups(ctx, nodes)
                 )
             end
         end
+        check_abstol_names(m, n)
     end
     return nothing
 end
@@ -152,6 +153,8 @@ function resolve_subcycle_groups!(ctx, n::SNode, out::AbstractDict)
         out["tolerance"] = Dict{String, Any}(
             "reltol" => get(tol, "reltol", 1.0e-3), "abstol" => get(tol, "abstol", 1.0e-6)
         )
+        dims = abstol_dims(ctx, n)
+        dims === nothing || (out["tolerance"]["abstol_dims"] = dims)
         # D209: its trial-held observeds, as given.
         haskey(tol, "hold") && (out["tolerance"]["hold"] = tol["hold"])
         # D212: its located regimes, as given, and the located regime of
@@ -265,6 +268,17 @@ function check_coupling(b, ctx, schedule)
             name === nothing && continue
             bands, shapes = document_structure(b.observed_docs["derived/$name.limit.esm"], "the limit document of $name")
             refuse_if(bands, shapes, nptr(n, "limits", i - 1), "limit $name")
+        end
+        # The named absolute tolerances: the subcycle's own, then its child's
+        # leaves', a node's name once.
+        for c in vcat(SNode[n], SNode[c for c in allnodes(n.children[1]) if is_leaflike(c)])
+            seen = Set{String}()
+            for (at, _, v) in named_abstol(c)
+                v in seen && continue
+                push!(seen, v)
+                bands, shapes = document_structure(b.observed_docs["derived/$v.abstol.esm"], "the document of the absolute tolerance $v")
+                refuse_if(bands, shapes, at, "the absolute tolerance $v")
+            end
         end
     end
     return nothing

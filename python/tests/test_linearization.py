@@ -22,8 +22,9 @@ from earthsci_integrator.operators.interface import (
     no_document_fault,
 )
 from earthsci_integrator.problem import Problem, StateLayout
+from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.linearization import automatic_linsolve, build_linearization
-from earthsci_integrator.schedule import LinsolveSpec
+from earthsci_integrator.schedule import FrozenOperator, LinsolveSpec
 from exact_operators import cell_problem
 from hand_built import context_of, failing, leaf
 from plain_linear import rounding
@@ -31,6 +32,9 @@ from plain_linear import rounding
 ATOL = 1e-14
 DENSE, BLOCK = LinsolveSpec(kind="dense_lu"), LinsolveSpec(kind="block_lu")
 STATES = 12
+
+
+NO_DATA = ForcingEpochs(())
 
 
 @dataclass(eq=False)
@@ -117,7 +121,9 @@ def linearize(operators, linsolve, **options):
         operators={operator.name: operator for operator in operators},
     )
     options = {"alg": "Rodas4", **options}
-    node = leaf("only", *problem.operators, linsolve=linsolve, **options)
+    frozen = {entry.operator for entry in options.get("frozen", ())}
+    active = [name for name in problem.operators if name not in frozen]
+    node = leaf("only", *active, linsolve=linsolve, **options)
     positions = np.unique(np.concatenate([operator.writes for operator in operators]))
     return build_linearization(node, context_of(problem, node), positions), positions
 
@@ -243,7 +249,10 @@ def test_the_sums_and_the_solutions(make, linsolve, rng):
     )
 
     # The solution is wrong by the rounding of the solver, relative to its largest element.
-    linear, b = linearization.at_step(lambda u: u, jnp.zeros(0), ()), rng.normal(size=slope.size)
+    linear, b = (
+        linearization.at_step(lambda u: u, jnp.zeros(0), NO_DATA),
+        rng.normal(size=slope.size),
+    )
     factors, usable = linear.factor(jacobian.value, 20.0)
     assert np.all(usable)
     matrix = 20.0 * np.eye(positions.size) - expected
@@ -348,7 +357,7 @@ def test_independent_blocks_are_solved_apart(make, solver, cells, rng):
     assert isinstance(named.solver, DenseLU)
     b, found = rng.normal(size=positions.size), []
     for each in (linearization, named):
-        linear = each.at_step(lambda u: u, jnp.zeros(0), ())
+        linear = each.at_step(lambda u: u, jnp.zeros(0), NO_DATA)
         factors, usable = linear.factor(evaluate(each.jacobian).value, 20.0)
         assert np.all(usable)
         found.append(linear.solve(factors, b))
@@ -394,7 +403,7 @@ def test_only_operators_that_depend_on_time_are_asked_for_its_derivative(rng):
         evaluate(linearization.time_derivative).value, [*moving.slope, 0.0], rtol=0, atol=ATOL
     )
     alone, _ = linearize([still], DENSE)
-    assert alone.at_step(lambda u: u, jnp.zeros(0), ()).ft is None
+    assert alone.at_step(lambda u: u, jnp.zeros(0), NO_DATA).ft is None
 
 
 def test_some_of_the_operators(rng):
@@ -430,10 +439,19 @@ def test_program_size_does_not_depend_on_the_number_of_cells(rng):
         )
 
         def solved(u, p):
-            linear = linearization.at_step(lambda u: u, p, ())
+            linear = linearization.at_step(lambda u: u, p, NO_DATA)
             factors, _ = linear.factor(linear.jac(u, jnp.float64(0.0)).value, jnp.float64(3.0))
             return linear.solve(factors, u)
 
         return jax.jit(solved).lower(problem.u0, problem.p).as_text().count("\n")
 
     assert lines(3) == lines(300)
+
+
+def test_square_block_keeps_the_frozen_column_and_drops_its_zero_row(rng):
+    x = blocks("x", range(4), 2, rng, writes=[0, 1])
+    x.matrix[:] = [[[1.0, 1.0], [3.0, 3.0]], [[0.0, 0.0], [0.0, 0.0]]]
+    y = blocks("y", [2, 3], 2, rng)
+    linear, _ = linearize([x, y], BLOCK, frozen=(FrozenOperator("y"),))
+    matrix = evaluate(linear.jacobian).value
+    np.testing.assert_array_equal(matrix, [1, 1, 0, 0, 3, 3])

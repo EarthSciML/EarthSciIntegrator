@@ -4,7 +4,7 @@ Which one a leaf can have follows from its states' index sets and from what its 
 Jacobians join (spec/operator-interface.md §4 and §8.3). It is worked out once, on the host.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -17,11 +17,11 @@ from ..operators.interface import (
     CellBlockLayout,
     ColumnLayout,
     Couplings,
+    DecoupledLayout,
     DenseLayout,
     MatrixLayout,
     Operator,
     SparseBlockLayout,
-    places_among,
 )
 from ..problem import StateLayout, StateVariable
 
@@ -54,6 +54,21 @@ def stored_entries(layout: MatrixLayout) -> tuple[np.ndarray, np.ndarray, np.nda
     return rows, columns, np.arange(rows.size)
 
 
+def unique_indices(indices: np.ndarray) -> np.ndarray:
+    """Return distinct indices in order using NumPy's linear-time stable integer radix sort."""
+    keys = np.sort(indices, kind="stable")
+    return keys[np.r_[True, keys[1:] != keys[:-1]]] if keys.size else keys
+
+
+def state_places(states: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """Map model indices to leaf positions, with a sentinel for states outside the leaf."""
+    first, last = positions[0], positions[-1]
+    inverse = np.full(last - first + 2, positions.size, dtype=np.int64)
+    inverse[positions - first] = np.arange(positions.size)
+    inside = (states >= first) & (states <= last)
+    return inverse[np.where(inside, states - first, -1)]
+
+
 def entries_among(
     operator: Any, positions: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -67,7 +82,7 @@ def entries_among(
     else:
         rows, columns, _ = stored_entries(operator.layout)
         rows, columns = operator.layout.positions[rows], operator.layout.positions[columns]
-    rows, columns = places_among(rows, positions), places_among(columns, positions)
+    rows, columns = state_places(rows, positions), state_places(columns, positions)
     inside = np.flatnonzero((rows < positions.size) & (columns < positions.size))
     return rows[inside], columns[inside], inside
 
@@ -123,6 +138,8 @@ def _number_along(state: StateVariable, axes: Iterable[int]) -> np.ndarray:
     """Return for each element of a state its number along some of its dimensions, the first
     of which varies fastest."""
     number, stride = np.zeros(state.size, np.int64), 1
+    if not state.shape:  # a scalar, which has no subscripts
+        return number
     subscripts = np.unravel_index(np.arange(state.size), state.shape, order="F")
     for axis in axes:
         number = number + subscripts[axis] * stride
@@ -131,6 +148,39 @@ def _number_along(state: StateVariable, axes: Iterable[int]) -> np.ndarray:
 
 
 # Cells
+
+
+def cell_numbers(operator: Operator, states: Sequence[StateVariable]) -> np.ndarray | None:
+    """Return the cell of each element that an operator writes, the elements of `states`.
+
+    The cells are those whose blocks its Jacobian does not join. It is `None` if there are none.
+    """
+    couplings: Couplings | None = getattr(operator, "couplings", None)
+    if couplings is None:
+        layout = operator.layout
+        if not isinstance(layout, BlockDiagonalLayout | SparseBlockLayout):
+            return None
+        return np.arange(layout.positions.size) % layout.cells
+    if (axes := couplings.cell_axes) is None:
+        return None
+    return np.concatenate(
+        [
+            _number_along(state, [state.index_sets.index(axis) for axis in axes])
+            if axes
+            else np.arange(state.size)
+            for state in states
+        ]
+    )
+
+
+def group_numbers(
+    states: Sequence[StateVariable], dimensions: Mapping[str, tuple[int, ...]]
+) -> np.ndarray:
+    """Return the group of each element of `states`. For each state `dimensions` has the
+    positions in its shape, from 1, of the index sets whose combinations are the groups."""
+    return np.concatenate(
+        [_number_along(state, [d - 1 for d in dimensions[state.name]]) for state in states]
+    )
 
 
 def in_cells(
@@ -215,6 +265,15 @@ def sparse_blocks(
     return sparse
 
 
+def by_entries(positions: np.ndarray, operators: Sequence[Operator]) -> SparseBlockLayout:
+    """Return the storage of one matrix by the entries that may be nonzero and the diagonal, row
+    by row and in the order of the columns (spec/methods.md §15.3)."""
+    size = positions.size
+    rows, columns = _all_entries(operators, positions)
+    entries = np.union1d(rows * size + columns, np.arange(size) * (size + 1))
+    return SparseBlockLayout(positions, 1, *np.divmod(entries, size))
+
+
 def elimination_order(
     model: StateLayout,
     positions: np.ndarray,
@@ -240,6 +299,27 @@ def elimination_order(
     if len(order) != blocks.block_size:
         raise refuse(f"a cell has {blocks.block_size} elements of its {len(order)} states")
     return order
+
+
+# States that only frozen operators advance
+
+
+def with_decoupled(
+    inner: BlockDiagonalLayout | SparseBlockLayout | CellBlockLayout | ColumnLayout,
+    positions: np.ndarray,
+    operators: Sequence[Operator],
+) -> DecoupledLayout:
+    """Return the storage over all the states of a leaf at `positions`.
+
+    `inner` stores the matrix of those that the leaf's own operators advance.
+    """
+    coupled = state_places(inner.positions, positions)
+    rows, columns = _all_entries(operators, positions)
+    active = np.zeros(positions.size, dtype=bool)
+    active[coupled] = True
+    own = active[rows] & ~active[columns]
+    couplings = unique_indices(rows[own] * positions.size + columns[own])
+    return DecoupledLayout(positions, coupled, inner, *np.divmod(couplings, positions.size))
 
 
 # Columns

@@ -22,6 +22,7 @@ from ..program.carry import Interval, SegmentInputs, make_interval
 from ..program.composite import compiles_children_once, run_visits, strang_visits
 from ..program.context import BuildContext
 from ..program.records import Kept
+from ..program.step_start import held_observeds
 from ..schedule import (
     CoupledNode,
     EveryNode,
@@ -81,7 +82,7 @@ def build_reverse(node: ScheduleNode, context: BuildContext, wants_p: bool) -> R
     Raises `UnsupportedError`, naming the construct and the node, for what has no adjoint here.
     """
     if isinstance(node, StepOptions | MapNode):
-        _refuse_bindings(node)
+        _refuse_options(node, context)
     match node:
         case LeafNode():
             return _leaf(node, context, wants_p)
@@ -89,7 +90,7 @@ def build_reverse(node: ScheduleNode, context: BuildContext, wants_p: bool) -> R
             return _sequence(node, context, wants_p)
         case StrangNode():
             return _strang(node, context, wants_p)
-        case SubcycleNode() if node.id in context.subcycle_numbers:
+        case SubcycleNode() if node.n is not None:
             return _subcycle(node, context, wants_p)
         case SubcycleNode():
             raise UnsupportedError("the adjoint of a subcycle that chooses its substeps", node.id)
@@ -101,10 +102,26 @@ def build_reverse(node: ScheduleNode, context: BuildContext, wants_p: bool) -> R
             )
 
 
-def _refuse_bindings(node: StepOptions | MapNode) -> None:
+def _refuse_options(node: StepOptions | MapNode, context: BuildContext) -> None:
+    if isinstance(node, MapNode):
+        operator = context.problem.maps[node.operator]
+        if operator.param_writes.size > 0:
+            raise UnsupportedError("the adjoint of a map that sets parameters", node.id)
+        if not hasattr(operator, "map_vjp"):
+            raise UnsupportedError(
+                f"the adjoint of map {node.operator!r}, which has no map_vjp (a plan holds no "
+                "derivatives of a map's formulas)",
+                node.id,
+            )
     for option in ("bind_dt", "uses_increment", "frozen", "freeze"):
         if getattr(node, option, None):
             raise UnsupportedError(f"the adjoint of the option {option}", node.id)
+    if isinstance(node, MapNode):
+        return
+    if held_observeds(node, context):
+        raise UnsupportedError("the adjoint of observeds held during a step", node.id)
+    if node.domain.clips and not node.is_adaptive:
+        raise UnsupportedError("the adjoint of clipping to the domain at a fixed step", node.id)
 
 
 def _sequence(node: SequenceNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
@@ -166,12 +183,6 @@ def _subcycle(node: SubcycleNode, context: BuildContext, wants_p: bool) -> Rever
 
 def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
     operator = context.problem.maps[node.operator]
-    if operator.param_writes.size > 0:
-        raise UnsupportedError("the adjoint of a map that sets parameters", node.id)
-    if not hasattr(operator, "map_vjp"):
-        raise UnsupportedError(
-            f"the adjoint of map {node.operator!r}, which has no map_vjp", node.id
-        )
     products = cast("AdjointMapOperator", operator).map_vjp
     writes = as_index(operator.writes)
     number = context.map_numbers[node.id]
@@ -235,7 +246,7 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
             states=states,
             model=jnp.zeros(size, dtype),
             p=inputs.p,
-            forcing=inputs.segment.buffers,
+            forcing=inputs.segment.stage_forcing,
             wants_p=wants_p,
             integrand=None if of_leaf is None else jnp.asarray(of_leaf),
         )

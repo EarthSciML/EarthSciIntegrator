@@ -22,6 +22,7 @@ from .interface import (
     DenseLayout,
     Evaluation,
     Forcing,
+    FrozenSamples,
     LeafLayout,
     MapEvaluation,
     Samples,
@@ -39,6 +40,11 @@ class Sampler:
     outputs: Mapping[str, str]
     """For each observed, the state of the document whose derivative is its value."""
 
+    @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads."""
+        return frozenset(self.document.forcing)
+
     def __call__(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Samples:
         """Return the values of all of them. The document must read no observeds itself."""
         made = self.document(u, p, t, forcing)
@@ -49,12 +55,36 @@ class Sampler:
         return {name: self.document.take(computed, [self.outputs[name]]) for name in names}
 
 
+@dataclass(frozen=True, eq=False)
+class PlannedLimit:
+    """A step limit of a plan: an observed that a document of its own computes."""
+
+    observed: str
+    values: Sampler
+    handed: Mapping[str, jax.Array] = field(default_factory=dict)
+    """The observeds that are handed on to it, column-major."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "PlannedLimit":
+        return replace(self, handed={**self.handed, **values})
+
+    @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads."""
+        return self.values.buffers
+
+    def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the observed, an array of one element."""
+        made, fault = self.values.document(u, p, t, forcing, self.handed)
+        return Evaluation(self.values.values(made, [self.observed])[self.observed], fault)
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class PlannedOperator:
     """A term operator of a plan.
 
-    Its documents take the observeds that the plan holds for it as states. Supply them
-    with given() before evaluating a tendency or derivative.
+    Its documents take the observeds that the plan holds for it as states. The schedule node
+    that calls it must supply all that they read with `given`. Only `sample` evaluates
+    missing observeds at the state of the call.
 
     It has no Jacobian and no time derivative when the plan has no document for them, or
     when no leaf solves linear systems with it.
@@ -74,15 +104,30 @@ class PlannedOperator:
     samplers: tuple[Sampler, ...] = ()
     values: Mapping[str, jax.Array] = field(default_factory=dict)
     """The observeds it is given, column-major."""
+    own_names: Mapping[str, str] = field(default_factory=dict)
+    """What its documents call an observed that it is given, where they have another name."""
 
     @cached_property
     def observeds(self) -> tuple[str, ...]:
         return tuple(name for sampler in self.samplers for name in sampler.outputs)
 
+    @cached_property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads, those for its observeds included."""
+        own = self.right_hand_side, self.jacobian, self.time_derivative
+        documents = (*own, *(sampler.document for sampler in self.samplers))
+        return frozenset(i for document in documents if document for i in document.forcing)
+
+    @property
+    def held(self) -> tuple[str, ...]:
+        """The observeds that a leaf holds for it during each step."""
+        return tuple(self.entry.get("held", ()))
+
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedOperator":
         # A copy keeps the places of the Jacobian's entries, which are found only once.
         operator = copy(self)
-        object.__setattr__(operator, "values", {**self.values, **values})
+        named = {self.own_names.get(name, name): value for name, value in values.items()}
+        object.__setattr__(operator, "values", {**self.values, **named})
         return operator
 
     def sample(
@@ -104,10 +149,13 @@ class PlannedOperator:
         self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
     ) -> Evaluation:
         """Evaluate a document with the observeds that this operator is given."""
-        for name in document.observeds:
-            if name not in self.values:
-                raise ConfigError(f"operator {self.name!r} needs held observed {name!r}")
+        self._require_values(document, self.values)
         return document(u, p, t, forcing, self.values)
+
+    def _require_values(self, document: BoundDocument, values: Mapping[str, jax.Array]) -> None:
+        for name in document.observeds:
+            if name not in values:
+                raise ConfigError(f"operator {self.name!r} needs held observed {name!r}")
 
     @property
     def structure(self) -> Mapping[str, Any]:
@@ -220,7 +268,7 @@ class PlannedOperator:
     def _entries(self) -> tuple[tuple[int, tuple[np.ndarray, np.ndarray]], ...]:
         """For each band between coupled states: its number, and the row and the column of
         each of its elements."""
-        offsets = _offsets(self._coupled)
+        offsets = offsets_of(self._coupled)
         return tuple(
             (number, (offsets[band.row][0] + band.rows, offsets[band.column][0] + band.columns))
             for number, band in self._bands.items()
@@ -250,7 +298,9 @@ class PlannedOperator:
         found = []
         for number, (rows, columns) in self._entries:
             raw, band = self.structure["bands"][number], self._bands[number]
-            start = _field(self.jacobian, int(fields[number]), field_size(raw, coupled[band.row]))
+            start = derivative_field(
+                self.jacobian, int(fields[number]), field_size(raw, coupled[band.row])
+            )
             elements = band.elements
             if isinstance(layout, DenseLayout):
                 places = rows * size + columns
@@ -269,11 +319,11 @@ class PlannedOperator:
         """For each field of the time derivative: its place in the result and in what the
         document computes."""
         assert self.time_derivative is not None
-        offsets = _offsets(self.written)
+        offsets = offsets_of(self.written)
         parts = []
         for number, band in enumerate(self.structure["time_bands"], start=1):
             offset, size = offsets[band["row"]]
-            start = _field(self.time_derivative, number, size)
+            start = derivative_field(self.time_derivative, number, size)
             parts.append((slice(offset, offset + size), slice(start, start + size)))
         return tuple(parts)
 
@@ -301,6 +351,39 @@ class PlannedOperator:
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
+class PlannedObserveds:
+    """The observeds that a `solve` node reads of an algebraic operator of a plan."""
+
+    sampler: Sampler
+    frozen: PlannedOperator | None
+    unknowns: tuple[str, ...]
+    """The unknowns whose residuals the same document computes, or none if it does not."""
+    values: Mapping[str, jax.Array] = field(default_factory=dict)
+    """The observeds that a solve does not change, column-major."""
+
+    @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads, those for `frozen` included."""
+        return self.sampler.buffers | (self.frozen.buffers if self.frozen else frozenset())
+
+    @property
+    def sizes(self) -> Mapping[str, int]:
+        blocks = self.sampler.document.blocks
+        return {name: blocks[own][1] for name, own in self.sampler.outputs.items()}
+
+    def given(self, values: Mapping[str, jax.Array]) -> "PlannedObserveds":
+        return replace(self, values={**self.values, **values})
+
+    def sample(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> FrozenSamples:
+        document, outputs = self.sampler.document, self.sampler.outputs
+        # The document can declare the observeds that it computes as states. It reads none.
+        unread = {own: jnp.zeros(document.blocks[own][1], u.dtype) for own in outputs.values()}
+        made = document(u, p, t, forcing, {**unread, **self.values})
+        residual = document.take(made.value, self.unknowns) if self.unknowns else None
+        return FrozenSamples(self.sampler.values(made.value, outputs), residual, made.fault)
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
 class PlannedMap:
     """A map operator of a plan.
 
@@ -318,6 +401,11 @@ class PlannedMap:
     """Those for `param_writes`."""
     handed: Mapping[str, jax.Array] = field(default_factory=dict)
     """The observeds that are handed on to it, column-major."""
+
+    @property
+    def buffers(self) -> frozenset[int]:
+        """The numbers of the forcing buffers it reads."""
+        return frozenset(self.document.forcing)
 
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedMap":
         return replace(self, handed={**self.handed, **values})
@@ -407,7 +495,7 @@ def _positions(states: Sequence[StateVariable]) -> np.ndarray:
     return np.concatenate([np.empty(0, np.int64), *parts])
 
 
-def _offsets(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
+def offsets_of(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
     """Return where each state starts when only these are kept, and its size."""
     offsets, offset = {}, 0
     for state in states:
@@ -416,7 +504,7 @@ def _offsets(states: Sequence[StateVariable]) -> dict[str, tuple[int, int]]:
     return offsets
 
 
-def _field(document: BoundDocument, number: int, size: int) -> int:
+def derivative_field(document: BoundDocument, number: int, size: int) -> int:
     """Return where field `J_<number>` starts in what a derivative document computes."""
     name = f"JacobianEval.J_{number}"
     start, found = document.blocks.get(name, (0, None))

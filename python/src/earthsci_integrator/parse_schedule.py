@@ -21,13 +21,14 @@ from referencing import Registry, Resource
 
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
-from .kernels.linear import DIRECT_SOLVERS
+from .kernels.linear import UNSUPPORTED_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
-from .program.linearization import automatic_linsolve
+from .program.linearization import UNSUPPORTED_PRECISIONS, automatic_linsolve
+from .program.solve_attempts import UNSUPPORTED_OPTIONS
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
     Adjoint,
@@ -79,6 +80,7 @@ from .schedule import (
     Underrelax,
     UnderrelaxFrozen,
     children,
+    names_a_value,
     walk,
 )
 from .tableau import tableau
@@ -257,7 +259,9 @@ class _Reader:
 
     def tolerance(self, raw: Json, path: str) -> SubcycleTolerance:
         given: dict[str, Any] = {
-            key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
+            key: tuple(value) if isinstance(value, list) else value
+            for key, value in raw.items()
+            if key != "abstol_dims"  # Where a named abstol repeats; `abstol` still names it.
         }
         if "first_step" in raw:
             given["first_step"] = self.seconds(raw, "first_step", path)
@@ -671,7 +675,12 @@ def _macro_step(raw: Json, parameters: Mapping[str, float], root: ScheduleNode) 
     )
 
 
-def _adjoint(raw: Json) -> Adjoint:
+def parse_adjoint(raw: Json, planned: Json | None = None) -> Adjoint:
+    """Return the `adjoint` of a run configuration.
+
+    `planned` is the `checkpoint_schedule` of its plan, if it has one, which decides the kind of
+    the schedule. One of 0 macro steps leaves the rest to `raw` (spec/plan.md §7.6).
+    """
     if "output" in raw:
         if not any(entry.startswith("forcing:") for entry in raw["wrt"]):
             raise _refusal(
@@ -685,6 +694,10 @@ def _adjoint(raw: Json) -> Adjoint:
         checkpoint["every"] = 1
     if "store" in checkpoint:
         checkpoint["store"] = tuple(checkpoint["store"])
+    if planned is not None and (planned["kind"] != "all" or planned["macro_steps"] > 0):
+        checkpoint["schedule"] = planned["kind"]
+        checkpoint["snapshots"] = planned.get("snapshots")
+        checkpoint["every"] = max(1, planned["macro_steps"])
     return Adjoint(
         functional=Functional(
             reduction=reduction,
@@ -701,6 +714,9 @@ def _adjoint(raw: Json) -> Adjoint:
     )
 
 
+_BITS = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64}
+
+
 def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str, PrecisionRoles]:
     """Return every role of every node that takes steps, by id (spec/plan.md §7.5)."""
     unknown = raw.keys() - {"default", *known, *(node.id for node in walk(root))}
@@ -712,15 +728,18 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
     for node in walk(root):
         if not isinstance(node, StepOptions | SplitExplicitNode):
             continue
+        sources = dict.fromkeys(raw.get("default", {}), "default")
         by_operator: dict[str, str] = {}
         for name in node.operators:
             for role, kind in raw.get(name, {}).items():
+                sources[role] = name
                 if by_operator.setdefault(role, kind) != kind:
                     raise _refusal(
                         "precision_conflict",
                         f"/precision/{name}",
                         f"the operators of node {node.id!r} disagree on {role}",
                     )
+        sources.update(dict.fromkeys(raw.get(node.id, {}), node.id))
         roles = {**raw.get("default", {}), **by_operator, **raw.get(node.id, {})}
         state = roles.get("state", "f64")
         rhs = roles.get("rhs", state)
@@ -728,13 +747,26 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
             raise _refusal(
                 "precision_rhs_below_state", "/precision", f"rhs is below state at {node.id!r}"
             )
-        resolved[node.id] = PrecisionRoles(
+        resolved[node.id] = own = PrecisionRoles(
             state=state,
             rhs=rhs,
             jacobian=roles.get("jacobian", rhs),
             factors=roles.get("factors", rhs),
             tables=roles.get("tables", "f64"),
         )
+        # These methods lose their order with a matrix that is not exact.
+        if (
+            isinstance(node, StepOptions)
+            and tableau(node.alg).family == "rosenbrock"
+            and node.alg != "Rosenbrock23"
+        ):
+            for role in ("jacobian", "factors"):
+                if _BITS[getattr(own, role)] < _BITS[rhs]:
+                    raise _refusal(
+                        "precision_low_with_classical_rosenbrock",
+                        f"/precision/{sources[role]}",
+                        f"node {node.id!r} takes {node.alg} with {role} below {rhs}",
+                    )
     return resolved
 
 
@@ -820,7 +852,7 @@ def parse_run_config(raw: Mapping[str, Any], problem: Problem) -> RunConfig:
         precision=(
             _precision(precision, root, (*problem.operators, *problem.maps)) if precision else {}
         ),
-        adjoint=_adjoint(raw["adjoint"]) if "adjoint" in raw else None,
+        adjoint=parse_adjoint(raw["adjoint"]) if "adjoint" in raw else None,
         backend=raw.get("backend", "host"),
     )
 
@@ -831,13 +863,16 @@ def _check_names(root: ScheduleNode, problem: Problem) -> None:
     for node in walk(root):
         if isinstance(node, SplitExplicitNode):
             check_operators(node, problem)
-        if not isinstance(node, StepOptions | MapNode):
+        if not isinstance(node, StepOptions | MapNode | SolveNode):
             continue
         where = f"schedule node {node.id!r}"
         parameters = {*node.bind_dt, *(name for use in node.uses_increment for name in use.states)}
         named_states = {name for use in node.uses_increment for name in use.states.values()}
         if isinstance(node, MapNode):
             operators, known = {node.operator}, problem.maps.keys()
+        elif isinstance(node, SolveNode):
+            operators, known = {node.operator}, problem.algebraic.keys()
+            named_states.update(node.unknowns, (state for state, _ in node.last_pass))
         else:
             operators, known = {*node.operators}, problem.operators.keys()
             operators.update(entry.operator for entry in node.frozen)
@@ -888,7 +923,11 @@ def parse_plan(raw: Mapping[str, Any]) -> RunConfig:
         precision={
             node_id: PrecisionRoles(**roles) for node_id, roles in raw.get("precision", {}).items()
         },
-        adjoint=_adjoint(output["adjoint"]) if output and "adjoint" in output else None,
+        adjoint=(
+            parse_adjoint(output["adjoint"], raw.get("checkpoint_schedule"))
+            if output and "adjoint" in output
+            else None
+        ),
         output=_output(output) if output else None,
         restart=(
             Restart(
@@ -937,7 +976,7 @@ def _output(raw: Json) -> Output:
 # What this runtime can run
 
 
-def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> bool:
+def _low_precision(node: SplitExplicitNode, config: RunConfig) -> bool:
     return any(
         config.precision.get(name, PrecisionRoles()) != PrecisionRoles()
         for name in ("default", node.id, *node.operators)
@@ -947,33 +986,57 @@ def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> boo
 type _Item = Any
 """A node of the schedule, or the whole `RunConfig`."""
 
+
+def _applies(test: Callable[[SolveNode], bool]) -> Callable[[_Item, RunConfig], bool]:
+    return lambda node, _: test(node)
+
+
 _NOT_SUPPORTED: tuple[
     tuple[type | tuple[type, ...], str, Callable[[_Item, RunConfig], bool]], ...
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
     (CoupledNode, "the coupled node", lambda node, _: True),
-    (SubcycleNode, "a subcycle with limits", lambda node, _: bool(node.limits)),
-    (SubcycleNode, "a subcycle with tolerance", lambda node, _: node.tolerance is not None),
+    (
+        SubcycleNode,
+        "a subcycle with tolerance.locate",
+        lambda node, _: node.tolerance is not None and bool(node.tolerance.locate),
+    ),
+    (
+        SubcycleNode,
+        "a subcycle with tolerance.reuse_jacobian 'trial'",
+        lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
+    ),
+    (
+        SubcycleNode,
+        "an abstol that names a model value",
+        lambda node, _: node.tolerance is not None and names_a_value(node.tolerance.abstol),
+    ),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
-    (EveryNode, "the every node", lambda node, _: True),
-    (SolveNode, "the solve node", lambda node, _: True),
+    (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
+    *((SolveNode, construct, _applies(test)) for construct, test in UNSUPPORTED_OPTIONS),
     (
         LeafNode,
         "jacobian {0.jacobian!r}",
         lambda leaf, _: leaf.linsolve is not None and leaf.jacobian != "symbolic",
     ),
-    (
-        LeafNode,
-        "linsolve {0.linsolve.kind!r}",
-        lambda leaf, _: leaf.linsolve is not None and leaf.linsolve.kind not in DIRECT_SOLVERS,
+    *(
+        (
+            LeafNode,
+            construct.replace("{0.", "{0.linsolve."),
+            lambda leaf, _, applies=applies: leaf.linsolve is not None and applies(leaf.linsolve),
+        )
+        for construct, applies in UNSUPPORTED_SOLVERS
     ),
     (
         LeafNode,
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
         lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
     ),
-    (LeafNode, "the leaf option frozen", lambda leaf, _: bool(leaf.frozen)),
-    (LeafNode, "the leaf option freeze", lambda leaf, _: bool(leaf.freeze)),
+    (
+        LeafNode,
+        "an abstol that names a model value",
+        lambda leaf, _: names_a_value(leaf.control.abstol),
+    ),
     (
         LeafNode,
         "domain.check_stages of a method that is not a Rosenbrock method",
@@ -983,16 +1046,15 @@ _NOT_SUPPORTED: tuple[
             and tableau(leaf.alg).family != "rosenbrock"
         ),
     ),
-    (
-        LeafNode,
-        "clipping to the domain at a fixed step",
-        lambda leaf, _: (
-            bool(leaf.domain.nonnegative)
-            and leaf.domain.on_violation == "clip"
-            and not leaf.is_adaptive
-        ),
+    (SplitExplicitNode, "a precision other than f64", _low_precision),
+    *(
+        (
+            LeafNode,
+            construct,
+            lambda leaf, config, applies=applies: applies(leaf, config.precision),
+        )
+        for construct, applies in UNSUPPORTED_PRECISIONS
     ),
-    ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
     *(
         (
             RunConfig,
@@ -1001,7 +1063,6 @@ _NOT_SUPPORTED: tuple[
         )
         for construct, present in UNSUPPORTED_INTEGRALS
     ),
-    (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),
     (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
 )

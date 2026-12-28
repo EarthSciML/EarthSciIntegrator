@@ -45,6 +45,8 @@ struct State {
     /// A lifted plan (spec/plan.md §7.8), whose requests are `{"cells":
     /// [{...}, ...]}`, as `run_plan --serve` takes them.
     lifted: Option<LiftedSpec<f64>>,
+    /// The parameters of the prepared request's cells at each macro step.
+    steps: serde_json::Value,
     prepared: Option<Prepared>,
     answer: Vec<u8>,
 }
@@ -224,6 +226,7 @@ pub unsafe extern "C" fn esi_prepare(request: *mut u8, request_len: usize) -> i3
             let req: serde_json::Value =
                 serde_json::from_slice(&request).map_err(|e| format!("request: {e}"))?;
             spec.set_all(&req["cells"]).map_err(|e| e.to_string())?;
+            s.steps = req["steps"].clone();
             s.prepared = Some(Prepared::Lifted);
             return Ok(Vec::new());
         }
@@ -254,9 +257,10 @@ pub extern "C" fn esi_run() -> i32 {
     } = prepared
     else {
         let spec = STATE.with(|s| s.borrow_mut().lifted.take().unwrap());
+        let steps = STATE.with(|s| s.borrow_mut().steps.take());
         let result = spec
-            .forward()
-            .map(|out| spec.states_json(&out.outputs).to_string().into_bytes())
+            .forward_steps(&steps)
+            .map(|out| spec.run_json(&out).to_string().into_bytes())
             .map_err(|e| e.to_string());
         STATE.with(|s| s.borrow_mut().lifted = Some(spec));
         return answer(result);

@@ -4,6 +4,7 @@ version = "0.11.0"
 authors = ["EarthSciML"]
 
 [deps]
+DataStructures = "864edb3b-99cc-5e75-8d2d-829cb0a9cfe8"
 Blosc = "a74b3585-a348-5f62-a45c-50e91977d574"
 Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 DiffEqCallbacks = "459566f4-90b8-5000-8ac3-15dfb0a30def"
@@ -19,11 +20,11 @@ SciMLBase = "0bca4576-84f4-4d90-8ffe-ffa030f20462"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [compat]
+DataStructures = "0.18, 0.19"
 Blosc = "0.7"
 Serialization = "1"
 DiffEqCallbacks = "4"
-# EarthSciAST 0.23.1 changes derived/du.rhs.esm in the plan for the kept_observeds/build_time fixture.
-EarthSciAST = "=0.23.0"
+EarthSciAST = "=0.23.1"
 # Pinned: a patch release of EarthSciASTDiff may change the product documents (0.9.3 did), which the planners must build alike.
 EarthSciASTDiff = "=0.9.6"
 EarthSciIO = "0.5"
@@ -35,3 +36,6 @@ SHA = "0.7, 1"
 SciMLBase = "2, 3"
 TOML = "1"
 julia = "1.10"
+
+[sources]
+EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "f4ed207b5c3e3546066b7edd60828706d472bef7", subdir = "pkg/EarthSciAST.jl"}

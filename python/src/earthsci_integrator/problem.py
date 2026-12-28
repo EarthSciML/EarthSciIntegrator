@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
@@ -9,7 +10,15 @@ import jax
 import numpy as np
 
 from .errors import ConfigError
-from .operators.interface import HandedObserveds, KeptObserveds, MapOperator, Operator
+from .forcing import DataBuffer, Epochs
+from .operators.interface import (
+    AlgebraicEquations,
+    HandedObserveds,
+    KeptObserveds,
+    MapOperator,
+    Operator,
+    StepLimitValue,
+)
 from .schedule import RunConfig
 
 
@@ -78,7 +87,12 @@ class Problem:
     p: np.ndarray
     tspan: tuple[float, float]
     operators: Mapping[str, Operator]
+    """The term operators, and the residuals of the algebraic ones."""
+    algebraic: Mapping[str, AlgebraicEquations] = field(default_factory=dict)
+    """What a `solve` node needs besides, for each algebraic operator."""
     maps: Mapping[str, MapOperator] = field(default_factory=dict)
+    limits: Mapping[str, StepLimitValue] = field(default_factory=dict)
+    """The step limits that `limits` entries name, by observed or by the entry's own name."""
     invariants: tuple[np.ndarray, ...] | Callable[[np.ndarray], np.ndarray] = ()
     """Weight vectors or a function evaluating conserved quantities along the last axis."""
     documents: tuple[str, ...] = ()
@@ -87,8 +101,10 @@ class Problem:
     """From the document, check and details of a `DocumentFault` to its message."""
     fixed_parameters: Mapping[str, float] = field(default_factory=dict)
     """The parameters whose values the operators hold as constants. A run cannot change them."""
-    forcing: tuple[np.ndarray, ...] = ()
-    """The buffer of each data-fed parameter, for data that is the same during the whole run."""
+    initial_parameters: frozenset[str] = frozenset()
+    """The parameters that the equations of the initial state `u0` read."""
+    forcing: tuple[DataBuffer, ...] = ()
+    """What the operators read of each data-fed parameter, in the order of their buffers."""
     kept: KeptObserveds | None = None
     """What the operators read of the observeds that depend on the parameters alone."""
     handed: tuple[HandedObserveds, ...] = ()
@@ -127,6 +143,9 @@ class Capacities:
     """Macro steps one program call can take."""
     accepted_steps: int | None = None
     """Step records one program call can keep."""
+    intervals: int | None = None
+    """Records of macro steps and substeps, those that limits or a tolerance choose, that one
+    program call can keep."""
     recoveries: int | None = None
     """Records of recovered solves one program call can keep."""
     checkpoints: int | None = None
@@ -182,15 +201,22 @@ class RunSpec:
     tspan: tuple[float, float]
     output_times: np.ndarray
     """The times at which the state is reported, ascending, in (t0, t_f]."""
-    forcing_times: np.ndarray = field(default_factory=lambda: np.empty(0))
-    """The times at which a forcing buffer changes, ascending, in (t0, t_f]."""
     options: RunOptions = RunOptions()
 
     def __post_init__(self) -> None:
         t0, tf = self.tspan
         if not t0 < tf:
             raise ConfigError(f"the run interval [{t0}, {tf}] is empty")
-        for name in ("output_times", "forcing_times"):
-            times = getattr(self, name)
-            if np.any(np.diff(times) <= 0) or np.any(times <= t0) or np.any(times > tf):
-                raise ConfigError(f"{name} must increase and lie in ({t0}, {tf}]")
+        times = self.output_times
+        if np.any(np.diff(times) <= 0) or np.any(times <= t0) or np.any(times > tf):
+            raise ConfigError(f"output_times must increase and lie in ({t0}, {tf}]")
+
+    @cached_property
+    def epochs(self) -> Epochs:
+        """The epochs of the run's data."""
+        return Epochs.of(self.problem.forcing, self.tspan)
+
+    @property
+    def forcing_times(self) -> np.ndarray:
+        """The times at which data changes, ascending, in (t0, t_f]."""
+        return self.epochs.starts[1:]
