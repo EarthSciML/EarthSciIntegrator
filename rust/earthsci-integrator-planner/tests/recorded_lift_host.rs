@@ -319,6 +319,15 @@ fn data_that_only_a_map_between_the_sides_reads_needs_the_refresh_times() {
         };
         let e = e.to_string();
         assert!(e.contains(codes::FORCING_REFRESH_NOT_HIT), "{lifts}: {e}");
+        // Rule 9 precedes the refresh check (§7.3).
+        let mut off_step = rc.clone();
+        off_step["step"]["hit_multiples"] = json!(0.3);
+        let Err(e) = try_plan("refresh-off-step", &doc, &off_step) else {
+            panic!("{lifts}: planned")
+        };
+        let e = e.to_string();
+        assert!(e.contains(codes::TSTOP_OFF_FIXED_STEP), "{lifts}: {e}");
+
         rc["step"]["hit"] = json!(["forcing_refresh"]);
         if lifts == "recorded" {
             let (plan, _) = files("refresh-hit", &doc, &rc);

@@ -821,7 +821,6 @@ fn plan_side(
     }
     // The scale of the used data-fed parameters, after pass 3 (§4.1).
     check_forcing_scale(&info)?;
-    schedule::crossing_refresh_hit(&rc, &info, &crossing_sources)?;
     let scales = check_sampling_scale(&rc, &info)?;
 
     // D151: an operator the schedule runs only frozen gets no Jacobian
@@ -1097,6 +1096,7 @@ fn plan_side(
     schedule::check(
         &root,
         &CheckContext {
+            crossing_sources: &crossing_sources,
             rc: &rc,
             info: &info,
             ops: &ops,
