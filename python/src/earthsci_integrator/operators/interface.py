@@ -12,7 +12,8 @@ the time `t` in seconds and the forcing buffers.
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Literal, NamedTuple, Protocol
+from math import prod
+from typing import Any, Literal, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -81,7 +82,7 @@ class MatrixLayout(Protocol):
     @property
     def structure(
         self,
-    ) -> Literal["dense", "block_diagonal", "sparse_block", "cell_block", "column"]:
+    ) -> Literal["dense", "block_diagonal", "sparse_block", "cell_block", "column", "decoupled"]:
         """The structure's name in the specification. `sparse_block` is this runtime's own
         name for block-diagonal storage without the entries that are always zero."""
 
@@ -296,7 +297,72 @@ def places_among(states: np.ndarray, positions: np.ndarray) -> np.ndarray:
     return np.where(positions[found] == states, found, positions.size)
 
 
-type LeafLayout = SparseBlockLayout | CellBlockLayout | ColumnLayout
+@dataclass(frozen=True, eq=False)
+class DecoupledLayout:
+    """The storage of a leaf that advances some states by its frozen operators alone.
+
+    The rows of these states have no entries, but other rows can have some in their columns
+    (spec/operator-interface.md §4, decoupled DOFs). The array is flat. It holds the matrix of
+    the other states as `inner` stores it, then the diagonal of the decoupled states, and then
+    the couplings.
+    """
+
+    positions: np.ndarray
+    coupled: np.ndarray
+    """int64: the place in `positions` of each state of `inner`, ascending."""
+    inner: BlockDiagonalLayout | SparseBlockLayout | CellBlockLayout | ColumnLayout
+    rows: np.ndarray
+    columns: np.ndarray
+    """int64: the places in `positions` of the row and the column of each coupling, each only
+    once, in the order of the row and then of the column."""
+    structure: Literal["decoupled"] = field(default="decoupled", init=False)
+
+    @cached_property
+    def decoupled(self) -> np.ndarray:
+        return np.flatnonzero(self.inner_index < 0)
+
+    @cached_property
+    def inner_index(self) -> np.ndarray:
+        """The position in the inner matrix, or -1 for a frozen-only state."""
+        index = np.full(self.positions.size, -1, dtype=np.int64)
+        index[self.coupled] = np.arange(self.coupled.size)
+        return index
+
+    @cached_property
+    def _coupling_index(self) -> dict[int, int]:
+        start = self.shape[0] - self.rows.size
+        keys = self.rows * self.positions.size + self.columns
+        return {int(key): place for place, key in enumerate(keys, start)}
+
+    @property
+    def shape(self) -> tuple[int]:
+        return (prod(self.inner.shape) + self.decoupled.size + self.rows.size,)
+
+    def parts(self, matrix: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Return the matrix of `inner`, the diagonal and the couplings."""
+        start = prod(self.inner.shape)
+        end = start + self.decoupled.size
+        return matrix[:start].reshape(self.inner.shape), matrix[start:end], matrix[end:]
+
+    def places(self, rows: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Return where the array holds the entries between these states.
+
+        A state is given by its place in `positions`. Raises `ConfigError` for an entry in the
+        row of a decoupled state, and for one that `inner` has no place for.
+        """
+        row, column = self.inner_index[rows], self.inner_index[columns]
+        if np.any(row < 0):
+            raise ConfigError("an entry of the Jacobian is in the row of a decoupled state")
+        between = column < 0
+        result = np.empty_like(row)
+        result[~between] = self.inner.places(row[~between], column[~between])
+        if np.any(between):
+            keys = rows[between] * self.positions.size + columns[between]
+            result[between] = np.fromiter(map(self._coupling_index.__getitem__, keys), np.int64)
+        return result
+
+
+type LeafLayout = SparseBlockLayout | CellBlockLayout | ColumnLayout | DecoupledLayout
 """A storage of a leaf's matrix that has no place for some entries."""
 
 
@@ -375,13 +441,86 @@ class Samples(NamedTuple):
     fault: DocumentFault
 
 
-class SamplingOperator(Operator, Protocol):
+class FrozenSamples(NamedTuple):
+    """The observeds that the method, a bound or a scale of a `solve` node reads."""
+
+    values: Mapping[str, jax.Array]
+    """Each a vector of its elements, the first subscript changing fastest."""
+    residual: jax.Array | None
+    """The operator's residual, where the document that computes the observeds gives it too."""
+    fault: DocumentFault
+
+
+class SolveObserveds(Protocol):
+    """The observeds that a `solve` node reads of an algebraic operator."""
+
+    @property
+    def sizes(self) -> Mapping[str, int]:
+        """The number of elements of each."""
+
+    @property
+    def frozen(self) -> "HoldingOperator | None":
+        """The residual with the observeds that a `picard` method freezes held at values that
+        it is given, or `None` where no method freezes any. Only its Jacobian is used."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "SolveObserveds":
+        """Return the same with these values of `AlgebraicEquations.invariant`."""
+
+    def sample(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
+    ) -> FrozenSamples: ...
+
+
+type Bound = float | str | None
+"""A bound of an unknown: a number, the name of a parameter or an observed, or `None` for no
+bound. An array has one value for each element."""
+
+
+@dataclass(frozen=True, eq=False)
+class AlgebraicEquations:
+    """What a `solve` node needs of an algebraic operator besides its residual.
+
+    The operator itself is one of `Problem.operators`. Its `writes` are its unknowns, its
+    `rhs` is the residual paired with each of them (spec/methods.md §15.1), and its `jac` is
+    the derivative of these by the unknowns.
+    """
+
+    bounds: Mapping[str, tuple[Bound, Bound]] = field(default_factory=dict)
+    """The lower and the upper bound of each unknown that has one."""
+    arrays: Mapping[str, np.ndarray] = field(default_factory=dict)
+    """The elements of the array parameters that a bound or a scale names, column-major."""
+    observeds: SolveObserveds | None = None
+    is_local_to: Callable[[tuple[str, ...]], bool] | None = None
+    """Whether the residual in each cell of these index sets reads no other cell's unknowns.
+    `None` for an operator whose own storage says so."""
+    invariant: Callable[[jax.Array, jax.Array, jax.Array, Forcing], Samples] | None = None
+    """The observeds that read no unknown. A solve evaluates them once, at its start, and gives
+    them to the operator, which is then a `HoldingOperator`, and to `observeds`."""
+
+    @property
+    def evaluated(self) -> tuple[Any, ...]:
+        """What a solve evaluates besides the residual and its Jacobian."""
+        return tuple(each for each in (self.observeds, self.invariant) if each is not None)
+
+
+class HoldingOperator(Operator, Protocol):
     """An operator that can be given the values of observeds it reads.
 
-    A `split_explicit` node evaluates these at other states or times than the rest of the
-    operator (spec/operator-interface.md §8.6). To the operator they are then constants, so
-    its Jacobian has no part from them. Its `reads` and `layout` leave out what it reads
-    only through the observeds it is given.
+    To the operator they are then constants, so its Jacobian has no part from them. Its `reads`
+    and `layout` leave out what it reads only through the observeds it is given.
+    """
+
+    def given(self, values: Mapping[str, jax.Array]) -> Operator:
+        """Return the operator that reads these values in place of the observeds."""
+
+
+class SamplingOperator(HoldingOperator, Protocol):
+    """An operator that evaluates the observeds it can be given.
+
+    A leaf evaluates those it holds once at the start of each step: the ones of the leaf's
+    `freeze`, and the ones that the operator lists in an optional attribute `held`. A
+    `split_explicit` node evaluates them at other states or times than the rest of the
+    operator (spec/operator-interface.md §8.6).
     """
 
     @property
@@ -394,8 +533,7 @@ class SamplingOperator(Operator, Protocol):
         """Return the values of the named observeds at a state."""
 
     def given(self, values: Mapping[str, jax.Array]) -> "SamplingOperator":
-        """Return the operator that reads these values in place of the observeds. Its
-        `sample` reads them too."""
+        """Return the operator that reads these values, as does its `sample`."""
 
 
 class AdjointOperator(Operator, Protocol):
@@ -450,6 +588,20 @@ class AdjointOperator(Operator, Protocol):
         """Return the gradient of the same product with respect to the parameters."""
 
 
+class StepLimitValue(Protocol):
+    """A step limit whose value depends on the state (spec/run-config.md §3.4)."""
+
+    def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the largest admissible step in seconds, an array of one element."""
+
+
+class ReadingLimit(StepLimitValue, Protocol):
+    """A step limit that reads observeds which a `sequence` node hands on to it."""
+
+    def given(self, values: Mapping[str, jax.Array]) -> "ReadingLimit":
+        """Return the limit that reads these values of the observeds, column-major."""
+
+
 class MapOperator(Protocol):
     """A map operator: new values for states and parameters."""
 
@@ -485,7 +637,8 @@ class HandedObserveds:
     """Observeds that a `sequence` node evaluates once for several children (spec/plan.md §6.14).
 
     They are evaluated at the entry of child `first`, and the maps that children `first` to
-    `last` apply read them.
+    `last` apply read them. If step limits read them too, that is the child before which a
+    `subcycle` node around the sequence evaluates its limits.
     """
 
     node: str
@@ -498,6 +651,8 @@ class HandedObserveds:
     """Evaluates all of them from the state, the parameters, the time and the forcing."""
     readers: Mapping[str, Mapping[str, str]]
     """For each map that reads some, from the names it has for them to the names here."""
+    limit_readers: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    """The same for each step limit."""
 
 
 @dataclass(frozen=True, eq=False)

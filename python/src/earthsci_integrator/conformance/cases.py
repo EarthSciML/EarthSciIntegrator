@@ -1,5 +1,6 @@
 """The conformance cases, read from a suite's cases.json."""
 
+import copy
 import json
 import subprocess
 from collections.abc import Mapping
@@ -30,6 +31,9 @@ class Case:
     layout: tuple[str, ...] | None = None
     """The order of the states in the result file of a case that runs from a plan. `None`
     for a case on a hand-written problem, which has the problem's order."""
+    parameters: tuple[str, ...] | None = None
+    """The order of the parameters in the gradient of such a result file, named without their
+    component. `None` for all of the problem's, in its order."""
 
     @property
     def toy_case(self) -> str | None:
@@ -135,6 +139,48 @@ def load_cases(path: str | PathLike[str]) -> tuple[Case, ...]:
     )
 
 
+def load_suite(suite: Suite) -> tuple[Case, ...]:
+    """Return the cases of a suite, those that run from plans with their gradients.
+
+    A case that is compared with a hand-written one says nothing of the adjoint of that one. Here
+    it gets it, with the checks of its gradient, so that the operators of plans are
+    differentiated too.
+    """
+    cases = load_cases(suite.cases)
+    if not any(case.toy_case for case in cases):
+        return cases
+    toys = {case.id: case for case in load_cases(Suite("m1", suite.repository).cases)}
+    return tuple(
+        case if case.toy_case is None else _with_gradient(case, toys[case.toy_case])
+        for case in cases
+    )
+
+
+def _with_gradient(case: Case, toy: Case) -> Case:
+    """Return a planned case with the `adjoint` of the hand-written one it is compared with."""
+    if "adjoint" not in toy.run_config:
+        return case
+    assert case.layout is not None  # it runs from a plan
+    adjoint = copy.deepcopy(toy.run_config["adjoint"])
+    functional = adjoint["functional"]
+    for reduction in {"sum", "mean"} & functional.keys():
+        (functional[reduction],) = (
+            name for name in case.layout if name.rpartition(".")[2] == functional[reduction]
+        )
+    checks = {check["check"]: check for check in toy.checks}
+    tolerances = {key: value for key, value in checks["cross_language"].items() if key != "check"}
+    return replace(
+        case,
+        run_config={**case.run_config, "adjoint": adjoint},
+        checks=(
+            *case.checks,
+            {"check": "toy_gradient", "against": toy.id, **tolerances},
+            *(checks[name] for name in ("dot_product", "fd_gradient") if name in checks),
+        ),
+        parameters=toy_problem(toy.run_config["model"]).param_names,
+    )
+
+
 def build_case(
     case: Case, *, options: RunOptions | None = None, plans: Plans | None = None
 ) -> RunSpec:
@@ -145,7 +191,12 @@ def build_case(
     if case.layout is not None:
         if plans is None:
             raise ConfigError(f"case {case.id!r} runs from a plan, and no plans are given")
-        spec = load_plan(plans.of(case), data=plans.data(case), options=options).spec
+        spec = load_plan(
+            plans.of(case),
+            data=plans.data(case),
+            options=options,
+            adjoint=case.run_config.get("adjoint"),
+        ).spec
         return spec if case.saveat is None else replace(spec, output_times=np.array(case.saveat))
     problem = toy_problem(case.run_config["model"])
     return build_run(problem, case.run_config, case.tspan, saveat=case.saveat, options=options)

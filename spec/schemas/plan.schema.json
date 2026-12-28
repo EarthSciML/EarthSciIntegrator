@@ -210,7 +210,7 @@
             "additionalProperties": false,
             "properties": {
               "document": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
-              "evaluated": {"enum": ["start"]},
+              "evaluated": {"enum": ["start", "piece"]},
               "parameters": {
                 "type": "object",
                 "minProperties": 1,
@@ -222,8 +222,52 @@
                 }
               }
             }
+          },
+          "outputs": {
+            "description": "The cell's variables that components which are not lifted read, and the document that evaluates them in a cell.",
+            "type": "object",
+            "required": ["document", "variables"],
+            "additionalProperties": false,
+            "properties": {
+              "document": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
+              "variables": {"$ref": "#/$defs/liftValues"}
+            }
+          },
+          "pieces": {
+            "description": "The children of the run config's root sequence, in order, as they fall on the two sides of the lift.",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "if": {"required": ["map"]},
+              "then": {
+                "type": "object",
+                "required": ["map", "from", "to", "document", "states"],
+                "additionalProperties": false,
+                "properties": {
+                  "map": {"$ref": "run-config.schema.json#/$defs/operatorName"},
+                  "from": {"$ref": "#/$defs/liftSide"},
+                  "to": {"$ref": "#/$defs/liftSide"},
+                  "document": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
+                  "states": {"$ref": "#/$defs/liftValues"}
+                }
+              },
+              "else": {
+                "type": "object",
+                "required": ["of", "children"],
+                "additionalProperties": false,
+                "properties": {
+                  "of": {"$ref": "#/$defs/liftSide"},
+                  "children": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}}
+                }
+              }
+            }
+          },
+          "host": {
+            "description": "The plan of the components that are not lifted: a 0.1.0 plan, whose documents `derived/X.esm` are the files `derived/host.X.esm` of this one.",
+            "$ref": "#"
           }
-        }
+        },
+        "dependentRequired": {"host": ["pieces"], "pieces": ["host"], "outputs": ["host"]}
       }
     },
     "derived": {
@@ -234,8 +278,8 @@
         "type": "object",
         "required": ["kind", "sha256"],
         "additionalProperties": false,
-        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14), the initial-condition documents (§6.15, D287), the initial-state document (§6.16) and a lift’s inputs document (§7.8), which belong to no operator, names its operator.",
-        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs"]}}},
+        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14), the initial-condition documents (§6.15, D287), the initial-state document (§6.16) and a lift’s inputs, outputs and crossing documents (§7.8), which belong to no operator, names its operator.",
+        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "crossing"]}}},
         "then": {"not": {"required": ["operator"]}},
         "else": {"required": ["operator"]},
         "properties": {
@@ -265,6 +309,13 @@
   },
 
   "$defs": {
+    "liftSide": {"description": "A side of a recorded lift (spec/plan.md §7.8): the host, or the place in `lifts` of the lift whose cells it is.", "anyOf": [{"const": "host"}, {"type": "integer", "minimum": 0}]},
+    "liftValues": {
+      "description": "Variables, each with the state of a document that holds its value.",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {"type": "string", "pattern": "^FrozenEval\\.frozen_[1-9][0-9]*$"}
+    },
     "outputTimes": {
       "type": "array",
       "items": {"type": "number"},
@@ -374,7 +425,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "abstol", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "crossing"
       ]
     },
     "mapOperatorPlan": {

@@ -1,0 +1,62 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/scaled_decay.esm",
+  "description": "Step doubling for each level, its tolerance named.",
+  "operators": {
+    "plain": {
+      "select": {
+        "variables": "Box.y"
+      }
+    },
+    "scaled": {
+      "select": {
+        "variables": "Box.x"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.5
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "plain_groups",
+        "subcycle": {
+          "leaf": "plain",
+          "alg": "ForwardEuler",
+          "dt": "step",
+          "control": {
+            "dt_scope": "global"
+          }
+        },
+        "group": [
+          "lev"
+        ],
+        "tolerance": {
+          "reltol": 0.001,
+          "abstol": 0.001
+        }
+      },
+      {
+        "id": "scaled_groups",
+        "subcycle": {
+          "leaf": "scaled",
+          "alg": "ForwardEuler",
+          "dt": "step",
+          "control": {
+            "dt_scope": "global"
+          }
+        },
+        "group": [
+          "lev"
+        ],
+        "tolerance": {
+          "reltol": 0.001,
+          "abstol": {
+            "Box.x": "Box.tol"
+          }
+        }
+      }
+    ]
+  }
+}

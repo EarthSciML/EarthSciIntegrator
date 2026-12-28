@@ -24,8 +24,15 @@ type StepSize = Literal["leaf", "node", "macro"]
 type Bindings = Mapping[str, StepSize]
 """The parameters of a `bind_dt`, each with the step size it takes."""
 
-type Tolerances = float | Mapping[str, float]
-"""One absolute tolerance, or one per state."""
+type Tolerances = float | str | Mapping[str, float | str]
+"""One absolute tolerance, or one per state. A string names a model value
+(spec/run-config.md §4.2)."""
+
+
+def names_a_value(abstol: Tolerances) -> bool:
+    """Return whether an absolute tolerance names a model value."""
+    values = abstol.values() if isinstance(abstol, Mapping) else (abstol,)
+    return any(isinstance(value, str) for value in values)
 
 
 # Step limits (spec/run-config.md §3.4)
@@ -37,12 +44,21 @@ class ObservedLimit:
 
     observed: str
 
+    @property
+    def source(self) -> str:
+        """The name that a tape has for it, as for the other kinds of limits."""
+        return self.observed
+
 
 @dataclass(frozen=True)
 class MaximumLimit:
     """A constant largest step, written `{"max": ...}`."""
 
     seconds: float
+
+    @property
+    def source(self) -> str:
+        return "max"
 
 
 @dataclass(frozen=True)
@@ -52,6 +68,10 @@ class ExpressionLimit:
     name: str
     expression: Any
     """The esm expression, as parsed from JSON."""
+
+    @property
+    def source(self) -> str:
+        return self.name
 
 
 type StepLimit = ObservedLimit | MaximumLimit | ExpressionLimit
@@ -92,7 +112,9 @@ class Newton:
     """Newton's method (spec/methods.md §15.3)."""
 
     inexact: bool = False
-    chord: bool = False
+    chord: bool | Literal["subcycle"] = False
+    """Whether a solve keeps its Jacobian from one iteration to the next, or `"subcycle"` for
+    one that the solves of an invocation of the subcycle around the node keep."""
     shift: float | None = None
 
 
@@ -176,6 +198,14 @@ class AlternateMethod:
     linesearch: Literal["none", "backtracking"] = "none"
     maxiter: int = 100
 
+
+_ACTION_NAMES = {
+    Underrelax: "underrelax",
+    UnderrelaxFrozen: "underrelax_frozen",
+    ScaleParameter: "scale_param",
+    RevertWarmStart: "revert_warm_start",
+    AlternateMethod: "method",
+}
 
 type RecoverAction = (
     Underrelax | UnderrelaxFrozen | ScaleParameter | RevertWarmStart | AlternateMethod
@@ -307,6 +337,16 @@ class StepOptions:
         """Whether the node chooses its step sizes from an error estimate."""
         return self.dt is None
 
+    @property
+    def takes_one_step(self) -> bool:
+        """Whether every invocation of the node is one step (§4.2)."""
+        return self.dt in ("step", "accumulated")
+
+    @property
+    def evaluated(self) -> tuple[str, ...]:
+        """Every operator it evaluates: those it advances and then its frozen ones."""
+        return (*self.operators, *(entry.operator for entry in self.frozen))
+
 
 @dataclass(frozen=True, kw_only=True)
 class LeafNode(StepOptions):
@@ -349,7 +389,9 @@ class SubcycleTolerance:
     locate: tuple[str, ...] = ()
     switching: tuple[str, ...] = ()
     """The located regime of each switching function, in the switching document's order."""
-    reuse_jacobian: bool = False
+    reuse_jacobian: bool | Literal["trial"] = False
+    """`True` allows a step to use the Jacobian of another from the same state and time, which
+    this runtime forms again. `"trial"` asks for that of the trial's start in all its steps."""
     first_step: float | None = None
     """The first pair's size in seconds; `None` estimates it."""
     error_outputs: bool = False
@@ -409,6 +451,30 @@ class SolveNode:
     method: NonlinearMethod
     warm_start: Literal["previous", "initial"] = "previous"
     uses_increment: tuple[IncrementBinding, ...] = ()
+
+    @property
+    def operators(self) -> tuple[str, ...]:
+        return (self.operator,)
+
+    @property
+    def bind_dt(self) -> Bindings:
+        """Such a node has no steps whose size a parameter could hold."""
+        return {}
+
+    @property
+    def last_pass(self) -> tuple[tuple[str, str], ...]:
+        """The states that a `relax` method sets, and the observed each takes, by name."""
+        iteration = self.method.iteration
+        return tuple(sorted(iteration.last_pass.items())) if isinstance(iteration, Relax) else ()
+
+    @property
+    def recovery_actions(self) -> tuple[str, ...]:
+        """The name of the action before each further attempt, in order (spec/tape.md §5)."""
+        names: list[str] = []
+        for action in self.method.recover:
+            repeats = action.max if isinstance(action, ScaleParameter) else 1
+            names += [_ACTION_NAMES[type(action)]] * repeats
+        return tuple(names)
 
 
 @dataclass(frozen=True, kw_only=True)
