@@ -565,6 +565,14 @@ end
         for alg in ("TRBDF2", "Rodas4")
             run = adjoint_run("cross", alg, model; threads = 2)
             J, ū0, p̄ = SW.gradient(run)
+            limit = SW.KEPT_STEPS_LIMIT
+            whole = limit[]
+            try
+                limit[] = 0
+                @test isequal(SW.gradient(run), (J, ū0, p̄))
+            finally
+                limit[] = whole
+            end
             if alg == "Rodas4"
                 op = only(values(run.prob.operators))
                 sw = SW.built_switching(op)

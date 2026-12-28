@@ -80,6 +80,31 @@ _handed_may_switch(x) =
     x isa AbstractDict ? (get(x, "op", nothing) == "ifelse" || any(_handed_may_switch, values(x))) :
     x isa AbstractVector ? any(_handed_may_switch, x) : false
 
+"""
+    adaptive_operators(schedule) -> Set{String}
+
+The operators that an adaptive `leaf` or `coupled` node (one with no `dt`) of the
+resolved schedule names, its `frozen` and `imex` entries included: only such a leaf
+locates switching surfaces, from their right-hand sides as written (§6.14,
+spec/methods.md §16.1).
+"""
+function adaptive_operators(schedule)
+    out = Set{String}()
+    function walk(x)
+        if x isa AbstractDict
+            if (haskey(x, "leaf") || haskey(x, "coupled")) && !haskey(x, "dt")
+                foreach(k -> _handed_strings!(out, get(x, k, nothing)), ("leaf", "coupled", "frozen", "imex"))
+            end
+            foreach(walk, values(x))
+        elseif x isa AbstractVector
+            foreach(walk, x)
+        end
+        return nothing
+    end
+    walk(schedule)
+    return out
+end
+
 """An observed's identity in a document, the states it reads, and whether it may be handed on (§6.14)."""
 struct _HandedObserved
     id::String
@@ -205,12 +230,14 @@ function _handed_frontier(p::_HandedParsed, ids::Set{String})
     return out
 end
 
-function _handed_strings!(out::Set{String}, x)
+function _handed_strings!(out, x)
     if x isa AbstractString
         push!(out, String(x))
     elseif x isa AbstractVector
         foreach(v -> _handed_strings!(out, v), x)
     elseif x isa AbstractDict
+        # A frozen every entry names only its operator.
+        get(x, "every", nothing) isa AbstractString && return _handed_strings!(out, x["every"])
         foreach(v -> _handed_strings!(out, v), values(x))
     end
     return out
@@ -279,9 +306,6 @@ after `after`).
 """
 function _handed_occurrences(schedule, step)
     out = Dict{String, Vector{Any}}()
-    strs!(acc, v) = v isa AbstractString ? push!(acc, String(v)) :
-        v isa AbstractVector ? foreach(x -> strs!(acc, x), v) :
-        v isa AbstractDict ? foreach(x -> strs!(acc, x), values(v)) : nothing
     function walk(node, at)
         node isa AbstractDict || return
         docs = String[]
@@ -294,7 +318,7 @@ function _handed_occurrences(schedule, step)
         names = String[]
         for (k, v) in node
             k in ("sequence", "strang", "subcycle", "every", "limits", "id", "map") && continue
-            strs!(names, v)
+            _handed_strings!(names, v)
         end
         append!(docs, ["derived/$n.rhs.esm" for n in names])
         for d in docs
@@ -484,15 +508,16 @@ function hand_on_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule
         writes[n] = String[String(x) for x in get(e, "writes", Any[])]
     end
     writes_of(n) = get(writes, n, nothing)
+    adaptive = adaptive_operators(schedule)
     access = Dict{String, Any}()
     for (path, entry) in derived
         kind = entry["kind"]
         kind in HANDED_CONSUMERS || continue
         o = get(entry, "operator", "")
         if kind == "rhs"
-            # An operator with switching surfaces and no held inputs has
-            # switching documents built from its right-hand side.
-            b.ops[o].held === nothing && _handed_may_switch(JSON.parse(b.ops[o].rhs.bytes)) && continue
+            # An operator of an adaptive leaf with switching surfaces and no held
+            # inputs has switching documents built from its right-hand side.
+            o in adaptive && b.ops[o].held === nothing && _handed_may_switch(JSON.parse(b.ops[o].rhs.bytes)) && continue
             access[path] = (() -> b.ops[o].rhs, d -> (b.ops[o].rhs = d))
         elseif haskey(b.observed_docs, path)
             access[path] = (() -> b.observed_docs[path], d -> (b.observed_docs[path] = d))

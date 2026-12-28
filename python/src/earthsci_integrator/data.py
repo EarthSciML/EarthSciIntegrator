@@ -28,9 +28,8 @@ def plan_data(files: "PlanFiles", options: DataOptions) -> dict[str, DataBuffer]
     """Return the data of each data-fed parameter of a plan, as its source delivers it.
 
     The first value is in effect at the start of the run, and there is another from each time in
-    the run at which the source has a new record. The first and the last are read here, so that
-    a run does not start whose data does not reach its end. Raises `ConfigError` for those that
-    cannot be read.
+    the run at which the source has a new record. Read the first value here. Binding the documents
+    checks end coverage for parameters used during the run.
     """
     declared: Mapping[str, Any] = files.raw.get("forcing", {})
     if not declared:
@@ -92,7 +91,7 @@ def _buffer(
     lock: Lock,
     cache: object,
 ) -> DataBuffer:
-    """Return the data that a provider delivers during a run, after reading its two ends."""
+    """Return the data that a provider delivers during a run, after reading its first value."""
     zero = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=origin)
     t0, tf = tspan
     # The instants are the source's own, so that rounding a time cannot select another record.
@@ -102,18 +101,14 @@ def _buffer(
         for when in sorted(refreshes)
         if t0 < (time := (when - zero).total_seconds()) <= tf
     }
-    times = [t0, *inside]
     read = _Records(provider, (zero + timedelta(seconds=t0), *inside.values()), lock, cache)
-    ends = {}
-    for number in {0, len(inside)}:
-        try:
-            ends[number] = read(number)
-        except Exception as error:
-            raise ConfigError(
-                f"cannot read the data-fed parameter {name!r} from source {source!r} at "
-                f"t = {times[number]}: {error}"
-            ) from error
-    first = ends[0]
+    try:
+        first = read(0)
+    except Exception as error:
+        raise ConfigError(
+            f"cannot read the data-fed parameter {name!r} from source {source!r} at "
+            f"t = {t0}: {error}"
+        ) from error
     return DataBuffer(
         name=name,
         times=np.array([-np.inf if provider.is_const else t0, *inside]),

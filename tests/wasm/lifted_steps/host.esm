@@ -1,0 +1,63 @@
+{
+  "esm": "2.6.0",
+  "metadata": {"name": "Host"},
+  "index_sets": {
+    "lev": {"kind": "interval", "size": 3},
+    "x": {"kind": "interval", "size": 3},
+    "y": {"kind": "interval", "size": 2}
+  },
+  "models": {
+    "Column": {"ref": "./column.esm", "model": "Column", "lift_over": ["x", "y"]},
+    "Surface": {
+      "variables": {
+        "flux": {
+          "type": "parameter",
+          "shape": ["x", "y"],
+          "default": [[0.01, 3.43], [0.07, 24.01], [0.49, 168.07]]
+        },
+        "half": {
+          "type": "parameter",
+          "shape": ["x", "y", "lev"],
+          "default": [
+            [[0.1, 0.11, 0.14], [0.4, 0.41000000000000003, 0.44]],
+            [[0.17, 0.18000000000000002, 0.21000000000000002], [0.47, 0.48, 0.51]],
+            [[0.24000000000000002, 0.25, 0.28], [0.54, 0.55, 0.5800000000000001]]
+          ]
+        },
+        "start": {
+          "type": "parameter",
+          "shape": ["x", "y"],
+          "default": [[0.4, 0.4], [0.5, 0.5], [0.6000000000000001, 0.6000000000000001]]
+        },
+        "rate": {"type": "parameter", "default": 1.75}
+      },
+      "equations": []
+    }
+  },
+  "coupling": [
+    {
+      "type": "variable_map",
+      "from": "Surface.flux",
+      "to": "Column.flux",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Surface.half",
+      "to": "Column.profile",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Surface.start",
+      "to": "Column.start",
+      "transform": "param_to_var"
+    },
+    {
+      "type": "variable_map",
+      "from": "Surface.rate",
+      "to": "Column.rate",
+      "transform": "param_to_var"
+    }
+  ]
+}

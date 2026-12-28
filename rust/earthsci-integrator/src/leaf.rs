@@ -672,6 +672,10 @@ pub struct LeafSpec<T: Scalar> {
     pub dt_mode: DtMode,
     /// Tolerances over the leaf's state vector.
     pub tol: Tolerances,
+    /// What a named `control.abstol` gives of `tol`, evaluated once at each
+    /// invocation's start (spec/run-config.md §4.2,
+    /// [`LeafSpec::tolerances`]).
+    pub named_abstol: Option<Arc<crate::abstol::NamedAbstol>>,
     pub controller: Option<Controller>,
     pub dt0: Option<f64>,
     pub dtmin: f64,
@@ -909,6 +913,8 @@ mod step_record {
         /// A stop step shorter than eps(|t|), accepted without computing it
         /// (spec/methods.md §10): the identity.
         pub skipped: bool,
+        /// What the replay kept of a Rosenbrock step for its adjoint.
+        pub kept: Option<Box<crate::kept_steps::KeptStep<T>>>,
     }
 }
 
@@ -930,6 +936,7 @@ impl<T> CompactStepData<T> {
             clip,
             tk1,
             skipped,
+            kept,
         } = self;
         StepData {
             t,
@@ -940,6 +947,7 @@ impl<T> CompactStepData<T> {
             clip,
             tk1,
             skipped,
+            kept,
         }
     }
 }
@@ -1138,13 +1146,13 @@ impl<T: Scalar> LeafSpec<T> {
         LeafPersist::new(self.controller.as_ref().map(|c| c.initial_state()))
     }
 
-    /// Parameters with the bound ones set for a step of size `h`: `p` itself
+    /// Bind invocation parameters and, when given, the step size `h`: `p` itself
     /// when the leaf binds nothing, else `buf` (a copy of `p`) with them set.
     fn params<'b>(
         &self,
         p: &'b [f64],
         buf: &'b mut [f64],
-        h: f64,
+        h: Option<f64>,
         call: &LeafCall<'_>,
     ) -> &'b [f64] {
         if self.binds.is_empty() {
@@ -1152,7 +1160,7 @@ impl<T: Scalar> LeafSpec<T> {
         }
         for &(i, k) in &self.binds {
             buf[i] = match k {
-                BindKind::Leaf => h,
+                BindKind::Leaf => h.unwrap_or_else(|| p[i]),
                 BindKind::Node => call.delta,
                 BindKind::Macro => call.macro_dt,
             };
@@ -1194,7 +1202,7 @@ impl<T: Scalar> LeafSpec<T> {
             reuse_factor: None,
         };
         let mut buf = self.bound_params(p);
-        let params = self.params(p, buf.as_mut_slice(), h, &call);
+        let params = self.params(p, buf.as_mut_slice(), Some(h), &call);
         let b = self.bound_over(model);
         b.set_step(t, h);
         let held = RefCell::new(HeldFrozen {
@@ -1341,13 +1349,30 @@ impl<T: Scalar> LeafSpec<T> {
         }
     }
 
+    /// Evaluate once at invocation start. Step bindings have no value yet.
+    pub(crate) fn tolerances(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        call: &LeafCall<'_>,
+    ) -> Result<std::borrow::Cow<'_, Tolerances>, Error> {
+        let Some(named) = self.named_abstol.as_deref() else {
+            return Ok(std::borrow::Cow::Borrowed(&self.tol));
+        };
+        let mut buf = self.bound_params(call.p);
+        let p = self.params(call.p, buf.as_mut_slice(), None, call);
+        crate::abstol::NamedAbstol::at(Some(named), &self.tol, x, n, p, call.t0, &|j| {
+            self.dof_names.describe(j)
+        })
+    }
+
     /// §7's error norm of an attempt's error estimate. A `shard` unit leaf
     /// also keeps each cell's squared ratios of the norm, as the attempt's
     /// candidate for the re-sharding signal (spec/partitioning.md §6.2) when
     /// it is the attempt's first error norm or larger than the candidate (a
     /// method whose estimate is the larger of two norms, the first on a tie).
-    fn error_norm_noting(&self, e: &[f64], un: &[T], unew: &[T]) -> f64 {
-        let v = error_norm(e, un, unew, &self.tol);
+    fn error_norm_noting(&self, tol: &Tolerances, e: &[f64], un: &[T], unew: &[T]) -> f64 {
+        let v = error_norm(e, un, unew, tol);
         let Some(st) = &self.unit else { return v };
         let Ok(mut sg) = st.signal.lock() else {
             return v;
@@ -1360,11 +1385,11 @@ impl<T: Scalar> LeafSpec<T> {
         sg.scratch.iter_mut().for_each(|x| *x = 0.0);
         // Unit index j = species·m + cell: per cell, the species in order.
         for (j, ((&ej, u0), u1)) in e.iter().zip(un).zip(unew).enumerate() {
-            if !self.tol.counts(j) {
+            if !tol.counts(j) {
                 continue;
             }
             let mx = u0.to_f64().abs().max(u1.to_f64().abs());
-            let r = ej / (self.tol.abstol[j] + self.tol.reltol * mx);
+            let r = ej / (tol.abstol[j] + tol.reltol * mx);
             sg.scratch[j % m] += r * r;
         }
         std::mem::swap(&mut sg.cand, &mut sg.scratch);
@@ -1665,7 +1690,7 @@ impl<T: Scalar> LeafSpec<T> {
         } = s;
         let skipped = tk1.is_none();
         if call.record_stages {
-            let bp = self.params(call.p, pbuf, h, call);
+            let bp = self.params(call.p, pbuf, Some(h), call);
             // A leaf with switching surfaces: the step's parameters with the
             // shifts of the mode it was taken in, which the adjoint's
             // products hold (spec/methods.md §16.7, D254).
@@ -1681,6 +1706,21 @@ impl<T: Scalar> LeafSpec<T> {
             if let Some(steps) = compact_steps {
                 let bound = self.binds.iter().map(|&(i, _)| (i, bp[i])).collect();
                 let p = crate::planned::StepParams::new(call.p, bound, shifts);
+                let kept = match (&self.method, &mut *w) {
+                    (LeafMethod::Ros(m, _), MethodWork::Ros(w))
+                        if !skipped && call.replay.is_some() && crate::kept_steps::open() =>
+                    {
+                        let bands = crate::kept_steps::collected();
+                        crate::kept_steps::fit(&w.lu, &bands).then(|| {
+                            Box::new(crate::kept_steps::KeptStep {
+                                lu: w.take_trial_factors(),
+                                sigma: m.shift(h),
+                                bands,
+                            })
+                        })
+                    }
+                    _ => None,
+                };
                 steps.push(StepRecord {
                     t,
                     h,
@@ -1690,6 +1730,7 @@ impl<T: Scalar> LeafSpec<T> {
                     clip: clip.clone(),
                     tk1,
                     skipped,
+                    kept,
                 });
             } else {
                 let mut p = Vec::with_capacity(bp.len() + shifts.len());
@@ -1704,6 +1745,7 @@ impl<T: Scalar> LeafSpec<T> {
                     clip: clip.clone(),
                     tk1,
                     skipped,
+                    kept: None,
                 });
             }
         }
@@ -2128,6 +2170,16 @@ impl<T: Scalar> LeafSpec<T> {
         mut compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         let LeafWork { m: w, fsal, .. } = lw;
+        let model: &[T] = if self.is_partial() {
+            match &background {
+                Background::Copy(bg) => bg,
+                Background::Shared(model) => model,
+            }
+        } else {
+            u
+        };
+        let tol = self.tolerances(&|j| model[j].to_f64(), model.len(), call)?;
+        let tol: &Tolerances = &tol;
         let mut b = match background {
             Background::Copy(bg) => self.bound(bg),
             Background::Shared(model) => self.bound_shared(model),
@@ -2212,7 +2264,7 @@ impl<T: Scalar> LeafSpec<T> {
                     h: f64,
                     want_err: bool|
          -> Attempt {
-            let pb = self.params(call.p, pbuf, h, call);
+            let pb = self.params(call.p, pbuf, Some(h), call);
             // The forcing of each call is the one this step takes
             // (operator-interface.md §8.4.1).
             b.set_step(t, h);
@@ -2231,7 +2283,7 @@ impl<T: Scalar> LeafSpec<T> {
             match (&self.method, w) {
                 (LeafMethod::Erk(m), MethodWork::Erk(w)) => {
                     let mut norm =
-                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
+                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(tol, e, un, unew);
                     let norm: Option<&mut NormFn<'_, T>> =
                         if want_err { Some(&mut norm) } else { None };
                     let e = m.step(w, &mut f, u, t, h, reuse.map(|_| fsal), norm);
@@ -2271,9 +2323,14 @@ impl<T: Scalar> LeafSpec<T> {
                                     return;
                                 }
                             }
-                            match sw {
+                            let form = |o: &mut MatrixStorage<T>| match sw {
                                 Some(s) => s.jac_part(Part::All, o, uu, pb, tt),
                                 None => b.jac(o, uu, pb, tt),
+                            };
+                            if call.replay.is_some() && crate::kept_steps::open() {
+                                crate::kept_steps::collect(|| form(o));
+                            } else {
+                                form(o);
                             }
                             crate::profile::count(&self.id, crate::profile::Counter::Jacobians, 1);
                             if trial_reuse {
@@ -2293,8 +2350,9 @@ impl<T: Scalar> LeafSpec<T> {
                         };
                         let ft: Option<&mut RhsFn<'_, T>> =
                             if forms_ft { Some(&mut ftf) } else { None };
-                        let mut norm =
-                            |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
+                        let mut norm = |e: &[f64], un: &[T], unew: &[T]| {
+                            self.error_norm_noting(tol, e, un, unew)
+                        };
                         let norm: Option<&mut NormFn<'_, T>> =
                             if want_err { Some(&mut norm) } else { None };
                         let f0 = reuse.map(|_| fsal);
@@ -2415,10 +2473,9 @@ impl<T: Scalar> LeafSpec<T> {
                         }
                     };
                     let mut nrm =
-                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(e, un, unew);
+                        |e: &[f64], un: &[T], unew: &[T]| self.error_norm_noting(tol, e, un, unew);
                     // Newton increments are never the signal's (§6.2).
-                    let mut inc =
-                        |e: &[f64], un: &[T], unew: &[T]| error_norm(e, un, unew, &self.tol);
+                    let mut inc = |e: &[f64], un: &[T], unew: &[T]| error_norm(e, un, unew, tol);
                     w.reuse = call.reuse_factor;
                     w.keep_stages = call.record_stages || self.integrand.is_some();
                     let o = m.step(
@@ -2490,6 +2547,7 @@ impl<T: Scalar> LeafSpec<T> {
                     self.id, steps[0][0]
                 )));
             }
+            crate::kept_steps::begin_invocation();
             // Clips are recorded in step order, one per step at most.
             let mut clips = clips.iter().peekable();
             for (i, s) in steps.iter().enumerate() {
@@ -2591,7 +2649,7 @@ impl<T: Scalar> LeafSpec<T> {
                 None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
-                    let pb = self.params(call.p, pbuf, 0.0, call);
+                    let pb = self.params(call.p, pbuf, Some(0.0), call);
                     let inp = InitDtInput {
                         u0: u,
                         t0,
@@ -2599,7 +2657,7 @@ impl<T: Scalar> LeafSpec<T> {
                         // Capped at the first stop, as OrdinaryDiffEqCore's
                         // _determine_initdt does (spec/methods.md §9).
                         dtmax: dtmax.min(stops.next_after(t0).0 - t0),
-                        tol: &self.tol,
+                        tol,
                         order: self.method.order(),
                         small: 1e-6,
                     };

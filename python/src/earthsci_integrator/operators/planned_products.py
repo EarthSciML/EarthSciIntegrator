@@ -397,10 +397,16 @@ def _runs(points: np.ndarray) -> list[tuple[int, np.ndarray]]:
     ends = np.flatnonzero(np.any(np.diff(points, axis=0) != 1, axis=1)) + 1
     first = np.concatenate([[0], ends])
     lengths = np.diff(np.concatenate([first, [len(points)]]))
-    different = np.unique(lengths)
-    if different.size > _MOST_LENGTHS:
-        return [(1, points)]
-    return [(int(length), points[first[lengths == length]]) for length in different]
+    # Find the few lengths in order without sorting all runs of an irregular band.
+    different = []
+    remaining = lengths
+    while remaining.size:
+        if len(different) == _MOST_LENGTHS:
+            return [(1, points)]
+        length = int(remaining.min())
+        different.append(length)
+        remaining = remaining[remaining != length]
+    return [(length, points[first[lengths == length]]) for length in different]
 
 
 def _first_dimension(points: np.ndarray) -> tuple[int, tuple[int, ...]] | None:
