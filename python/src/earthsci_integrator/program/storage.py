@@ -17,11 +17,11 @@ from ..operators.interface import (
     CellBlockLayout,
     ColumnLayout,
     Couplings,
+    DecoupledLayout,
     DenseLayout,
     MatrixLayout,
     Operator,
     SparseBlockLayout,
-    places_among,
 )
 from ..problem import StateLayout, StateVariable
 
@@ -54,6 +54,21 @@ def stored_entries(layout: MatrixLayout) -> tuple[np.ndarray, np.ndarray, np.nda
     return rows, columns, np.arange(rows.size)
 
 
+def unique_indices(indices: np.ndarray) -> np.ndarray:
+    """Return distinct indices in order using NumPy's linear-time stable integer radix sort."""
+    keys = np.sort(indices, kind="stable")
+    return keys[np.r_[True, keys[1:] != keys[:-1]]] if keys.size else keys
+
+
+def state_places(states: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """Map model indices to leaf positions, with a sentinel for states outside the leaf."""
+    first, last = positions[0], positions[-1]
+    inverse = np.full(last - first + 2, positions.size, dtype=np.int64)
+    inverse[positions - first] = np.arange(positions.size)
+    inside = (states >= first) & (states <= last)
+    return inverse[np.where(inside, states - first, -1)]
+
+
 def entries_among(
     operator: Any, positions: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -67,7 +82,7 @@ def entries_among(
     else:
         rows, columns, _ = stored_entries(operator.layout)
         rows, columns = operator.layout.positions[rows], operator.layout.positions[columns]
-    rows, columns = places_among(rows, positions), places_among(columns, positions)
+    rows, columns = state_places(rows, positions), state_places(columns, positions)
     inside = np.flatnonzero((rows < positions.size) & (columns < positions.size))
     return rows[inside], columns[inside], inside
 
@@ -240,6 +255,27 @@ def elimination_order(
     if len(order) != blocks.block_size:
         raise refuse(f"a cell has {blocks.block_size} elements of its {len(order)} states")
     return order
+
+
+# States that only frozen operators advance
+
+
+def with_decoupled(
+    inner: BlockDiagonalLayout | SparseBlockLayout | CellBlockLayout | ColumnLayout,
+    positions: np.ndarray,
+    operators: Sequence[Operator],
+) -> DecoupledLayout:
+    """Return the storage over all the states of a leaf at `positions`.
+
+    `inner` stores the matrix of those that the leaf's own operators advance.
+    """
+    coupled = state_places(inner.positions, positions)
+    rows, columns = _all_entries(operators, positions)
+    active = np.zeros(positions.size, dtype=bool)
+    active[coupled] = True
+    own = active[rows] & ~active[columns]
+    couplings = unique_indices(rows[own] * positions.size + columns[own])
+    return DecoupledLayout(positions, coupled, inner, *np.divmod(couplings, positions.size))
 
 
 # Columns
