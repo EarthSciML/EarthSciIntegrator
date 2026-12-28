@@ -198,11 +198,23 @@ def _build_spec(files: PlanFiles, data: DataOptions, options: RunOptions | None)
     scheduled_operators(files)
     problem = plan_problem(files, plan_data(files, data))
     require_supported(files.config, problem.layout)
-    output = files.config.output
     return RunSpec(
         problem=problem,
         config=files.config,
         tspan=(t0, tf),
-        output_times=np.array(output.times if output is not None else (tf,), dtype=np.float64),
+        output_times=np.array(_reported_times(files.config, tf), dtype=np.float64),
         options=options or RunOptions(),
     )
+
+
+def _reported_times(config: RunConfig, tf: float) -> tuple[float, ...]:
+    """Return the times at which a plan's run reports its state in memory.
+
+    `stream_only` leaves the end of the run, unless the functional of an adjoint is a sum over
+    the others.
+    """
+    output, adjoint = config.output, config.adjoint
+    if output is None:
+        return (tf,)
+    observed = adjoint is not None and adjoint.functional.over == "saveat"
+    return (tf,) if output.stream_only and not observed else output.times
