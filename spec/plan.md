@@ -996,7 +996,7 @@ The host is planned and run once, over the whole field: a run holds its state an
 | Beside a host: `uses_increment` of a node on the other side of a piece of the other side | `/schedule/sequence/<i>/uses_increment` | L7 (#378) |
 | Beside a host: `bind_dt` of a map from one side to the other | `/operators/<name>/bind_dt` | L7 (#378) |
 | Beside a host: an operator with components of both sides, or a map whose targets, or whose sources, are on both sides | `/operators/<name>` | L7 (#378) |
-| A variable of the cell that the host reads and whose value follows a state of the host, the time or data; an initial value of the host that reads a variable of the cell | `/model` | L7 (#378) |
+| A variable of the cell that the host reads and whose value follows a state of the host, a parameter of the host that a node sets (`bind_dt`, `uses_increment`, `scale_param`, a map), the time or data; an initial value of the host that reads a variable of the cell | `/model` | L7 (#378) |
 | `step.limits`: the smallest limit over the whole field, a quantity of the whole field | `/step/limits` | L7 (#378) |
 | A lifted parameter fed by data, or an input whose value reads one | `/model` | L4 (#375), forcing per column |
 | An input whose value reads the time, or a variable of a lifted component | `/model` | L4 (#375), host documents |

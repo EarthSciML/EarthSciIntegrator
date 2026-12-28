@@ -167,6 +167,45 @@ fn the_cells_documents_do_not_depend_on_the_field() {
     assert_eq!(of_cell(&files("size-9", &host(9), &run_config()).1), small);
 }
 
+/// The host reads `Column.warm`, which follows the parameter `Wind.h`.
+fn reads_a_parameter_of_the_host() -> Value {
+    let mut doc = host(2);
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["h"] = json!({"type": "parameter", "default": 3.0});
+    wind["variables"]["h_of"] = json!({"type": "unknown", "shape": GRID});
+    let field = json!({
+        "op": "faq", "args": [], "output_idx": ["i", "k"], "expr": "h",
+        "ranges": {"i": {"from": "x"}, "k": {"from": "lev"}}
+    });
+    let equations = wind["equations"].as_array_mut().unwrap();
+    equations.push(eq(json!("h_of"), field));
+    doc["coupling"][0]["from"] = json!("Wind.h_of");
+    doc["coupling"][2]["from"] = json!("Column.warm");
+    doc
+}
+
+/// The value is taken once, so a node of the host that sets the parameter
+/// would not see it with the value it sets.
+#[test]
+fn a_value_of_the_cells_with_a_parameter_that_a_node_sets_is_refused() {
+    let doc = reads_a_parameter_of_the_host();
+    files("own-value", &doc, &run_config());
+    let mut rc = run_config();
+    rc["schedule"]["sequence"][0]["bind_dt"] = json!({"Wind.h": "node"});
+    let Err(e) = try_plan("set-value", &doc, &rc) else {
+        panic!("planned")
+    };
+    let e = e.to_string();
+    for part in [
+        codes::UNSUPPORTED_LIFT,
+        "\"/model\"",
+        "Column.warm",
+        "the parameter Wind.h",
+    ] {
+        assert!(e.contains(part), "{e}: no {part:?}");
+    }
+}
+
 /// One change to the document and the run config, with the pointer and part
 /// of the message of its refusal.
 type Refusal = (
