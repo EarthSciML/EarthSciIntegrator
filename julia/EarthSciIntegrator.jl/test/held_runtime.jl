@@ -68,9 +68,28 @@
     # rate that decides its side is a held input. From the side the comparison
     # takes as written the first step would be a crossing located within
     # rounding of the start.
-    @testset "a start on a switching surface, $case (§5.4.1)" for case in ("rodas4", "tsit5")
-        run, pp = EarthSciIntegrator.build_plan_run(joinpath(PFIX, "held_switching_start", "$case.golden"))
-        @test pp.plan["operators"]["m"]["held"] == ["Rad.heat"]
+    @testset "a start on a switching surface, $case (§5.4.1)" for case in ("rodas4", "tsit5", "frozen")
+        source = joinpath(PFIX, "held_switching_start")
+        plan = joinpath(source, "$case.golden")
+        if case == "frozen"
+            # Only the frozen sum supplies x's positive starting rate.
+            config = JSON.parsefile(joinpath(source, "rodas4.run.json"))
+            config["model"] = joinpath(source, "model.esm")
+            leaf = config["schedule"]["sequence"][1]
+            leaf["leaf"] = "s"
+            leaf["frozen"] = ["m"]
+            dir = mktempdir()
+            input = joinpath(dir, "frozen.run.json")
+            write(input, JSON.json(config))
+            plan = joinpath(dir, "plan")
+            EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(input), plan)
+        end
+        run, pp = EarthSciIntegrator.build_plan_run(plan)
+        if case == "frozen"
+            @test !haskey(pp.plan["operators"]["m"], "held")
+        else
+            @test pp.plan["operators"]["m"]["held"] == ["Rad.heat"]
+        end
         forward!(run; history = true)
         @test run.retcode == "Success"
         records = [r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord]
