@@ -168,7 +168,7 @@ class Switching:
             places.append((number, as_index(own)))
         cells = 1
         if len(operators) == 1 and found[0].independent_cells:
-            width = slots.size // found[0].sites_per_cell
+            width = np.count_nonzero(~state_free) // found[0].sites_per_cell
             if (
                 width
                 and operators[0].writes.size % width == 0
@@ -199,15 +199,29 @@ class Switching:
         """Whether a step can be taken in a sliding mode."""
         return self.can_slide and not bool(self.state_free.all())
 
+    @property
+    def grid_order(self) -> jax.Array:
+        """Number slots consecutively across grid blocks, ignoring state-free sites."""
+        if self.cells > 1 and self.state_free.any():
+            return jnp.asarray(np.cumsum(~self.state_free) - 1)
+        return jnp.arange(self.count)
+
+    def blocks(self, values: jax.Array) -> jax.Array:
+        """One row per state-dependent site, keeping the original cell order."""
+        if self.cells > 1 and self.state_free.any():
+            values = values[~self.state_free]
+        return values.reshape(-1, self.cells)
+
     def batch(self, left: jax.Array, number: jax.Array) -> jax.Array:
         """Take the remaining cells of the first pending site in document order."""
         if self.cells == self.count:
             return left
-        return left & (jnp.arange(self.count) // self.cells == number // self.cells)
+        blocks = self.grid_order // self.cells
+        return left & (blocks == blocks[number])
 
     def simultaneous(self, active: jax.Array) -> jax.Array:
         """Whether any cell has more than one active surface."""
-        return jnp.any(jnp.sum(active.reshape(-1, self.cells), axis=0) > 1)
+        return jnp.any(jnp.sum(self.blocks(active), axis=0) > 1)
 
     def held(self, p: jax.Array, side: jax.Array) -> jax.Array:
         """Return the parameters with the shifts that hold each surface on its side."""
@@ -297,7 +311,7 @@ class Located:
             shares = jnp.where(here, weights, 0.0).astype(u.dtype)
             cells = self.surfaces.cells
             if cells > 1:
-                share = jnp.tile(shares.reshape(-1, cells).sum(axis=0), u.size // cells)
+                share = jnp.tile(self.surfaces.blocks(shares).sum(axis=0), u.size // cells)
             else:
                 share = jnp.sum(shares)
             return Progress(
@@ -455,7 +469,6 @@ class Located:
             made = self.slide(equations, self.p, mode, u, t)
             least = _COUPLED * (jnp.abs(made.below) + jnp.abs(made.above))
             base = jnp.where(sliding, jnp.int8(-1), mode.side)
-            order = jnp.arange(surfaces.count)
 
             def step(
                 progress: tuple[jax.Array, Hindrance],
@@ -470,13 +483,14 @@ class Located:
                 moved &= sliding & ~here
                 if surfaces.cells > 1:
                     # Only the shifted surface in the same cell can change this rate.
-                    cells = surfaces.cells
-                    source = number - number % cells + order % cells
+                    indices = surfaces.grid_order % surfaces.cells
+                    start = number - indices[number]
+                    source = start + indices
                     moved &= here[source] & (joined | joined[source])
                     # Report the first shifted cell, then the first affected site in it.
-                    cell = jnp.argmax(moved.reshape(-1, cells).any(axis=0))
-                    number = source[cell]
-                    moved &= order % cells == cell
+                    cell = jnp.argmax(surfaces.blocks(moved).any(axis=0))
+                    number = start + cell
+                    moved &= indices == cell
                 else:
                     moved &= joined | joined[number]
                 return left & ~here, found.then(

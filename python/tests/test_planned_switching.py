@@ -357,7 +357,8 @@ def test_a_document_without_the_sites_is_left_as_it_is():
     assert shift_name(number) in shifted
 
 
-def test_two_pointwise_sites_take_constant_grid_calls(tmp_path, monkeypatch):
+@pytest.mark.parametrize("time_switch", [False, True])
+def test_two_pointwise_sites_take_constant_grid_calls(tmp_path, monkeypatch, time_switch):
     seen = []
     original = plan_problem.PlannedOperator.rhs
 
@@ -371,6 +372,8 @@ def test_two_pointwise_sites_take_constant_grid_calls(tmp_path, monkeypatch):
         seen.clear()
         x = at("M.x")
         above = op("ifelse", op(">", x, 1.0), -2.0, -1.0)
+        if time_switch:
+            above = op("ifelse", op("<", "t", 1.0), above, -3.0)
         rate = op("ifelse", op("<", x, 0.0), 1.0, above)
         grid = op("makearray", regions=[[[1, n]]], values=[cellwise(rate, n)])
         model = {
@@ -381,7 +384,7 @@ def test_two_pointwise_sites_take_constant_grid_calls(tmp_path, monkeypatch):
         documents = {("a", "rhs"): document({"M": model}, n)}
         path = write_plan(tmp_path / str(n), documents, {"a": entry}, {"alg": "Tsit5"})
         spec = load_plan(path).spec
-        assert spec.problem.surfaces == 2 * n
+        assert spec.problem.surfaces == 2 * n + time_switch
         result = run(spec)
         jax.effects_barrier()
         assert result.succeeded

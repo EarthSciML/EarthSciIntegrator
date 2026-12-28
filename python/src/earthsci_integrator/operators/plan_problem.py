@@ -310,7 +310,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             shifted[path] = made
         path = _path(files, name, "rhs")
         content = json.loads(files.documents[path].content)
-        first = sites.sites[own[0]]
+        grid = [sites.sites[i] for i in own if not sites_of[name][i]]
         return SwitchingDocuments(
             surfaces=Surfaces(
                 slots=np.concatenate(
@@ -325,9 +325,10 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 state_free=np.concatenate(
                     [np.full(sites.sites[number].cells, sites_of[name][number]) for number in own]
                 ),
-                independent_cells=all(sites.sites[i].shape == first.shape for i in own)
-                and independent_cells(content, first),
-                sites_per_cell=len(own),
+                independent_cells=bool(grid)
+                and all(site.shape == grid[0].shape for site in grid)
+                and independent_cells(content, grid[0]),
+                sites_per_cell=len(grid),
                 buffers=frozenset(read_by_sites(content, sites, own, data_names)),
             ),
             functions=rewritten(path, switching_document(content, sites, own), (), COMPONENT),
