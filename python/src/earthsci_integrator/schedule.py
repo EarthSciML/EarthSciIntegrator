@@ -385,6 +385,8 @@ class SubcycleTolerance:
     reuse_jacobian: bool | Literal["trial"] = False
     """`True` allows a step to use the Jacobian of another from the same state and time, which
     this runtime forms again. `"trial"` asks for that of the trial's start in all its steps."""
+    first_step: float | None = None
+    """The first pair's size in seconds; `None` estimates it."""
     error_outputs: bool = False
     uncontrolled: tuple[str, ...] = ()
 

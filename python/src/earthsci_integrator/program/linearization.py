@@ -48,7 +48,9 @@ from .storage import (
     in_cells,
     in_columns,
     sparse_blocks,
+    state_places,
     stored_entries,
+    unique_indices,
     with_decoupled,
 )
 
@@ -147,7 +149,7 @@ def automatic_linsolve(operators: Sequence[Operator]) -> LinsolveSpec:
     dense = LinsolveSpec(kind="dense_lu", automatic=True)
     if not operators:
         return dense
-    positions = np.unique(np.concatenate([operator.writes for operator in operators]))
+    positions = unique_indices(np.concatenate([operator.writes for operator in operators]))
     try:
         layout = _block_layout(positions, operators, "")
         for operator in operators:
@@ -189,7 +191,7 @@ def build_linearization(
             raise UnsupportedError(f"a Jacobian in {operator.layout.structure!r} storage", node.id)
     # The states that only a frozen operator advances have no entries in their rows.
     advanced = [context.problem.operators[name].writes for name in node.operators]
-    coupled = np.unique(np.concatenate(advanced)) if advanced else positions
+    coupled = unique_indices(np.concatenate(advanced)) if advanced else positions
     if coupled.size == positions.size:
         coupled = positions
     if (
@@ -282,6 +284,10 @@ def _entry(operator: Operator, layout: MatrixLayout, node: str) -> _Entry:
         return _Entry(operator, _adding_at(_index(operator, layout, node)))
     assert isinstance(layout, ColumnLayout | CellBlockLayout | SparseBlockLayout | DecoupledLayout)
     rows, columns, advanced = entries_among(operator, layout.positions)
+    if isinstance(layout, DecoupledLayout):
+        # A square operator block includes zero rows for states it only reads.
+        active = layout.inner_index[rows] >= 0
+        rows, columns, advanced = rows[active], columns[active], advanced[active]
     read, places = stored_entries(operator.layout)[2][advanced], layout.places(rows, columns)
 
     def add(matrix: jax.Array, value: jax.Array) -> jax.Array:
@@ -385,7 +391,7 @@ def _index(operator: Operator, layout: DenseLayout | BlockDiagonalLayout, node: 
     own = operator.layout
     if own.structure == layout.structure and np.array_equal(own.positions, layout.positions):
         return None
-    rows = places_among(own.positions, layout.positions)
+    rows = state_places(own.positions, layout.positions)
     if isinstance(own, BlockDiagonalLayout | SparseBlockLayout):
         rows = rows.reshape(own.block_size, own.cells)
         if isinstance(layout, BlockDiagonalLayout):
