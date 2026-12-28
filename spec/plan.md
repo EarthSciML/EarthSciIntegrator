@@ -964,7 +964,7 @@ With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model
 ```
 
 - `host` is the plan of the host, whole: a `0.1.0` plan, of the run config's operators and nodes that are the host's. The document it names `derived/X.esm` is the file `derived/host.X.esm`.
-- `pieces` is the run config's root `sequence`, in order. Each child belongs to one side, and `children` is a half-open range, from 0, of the children of that side's own root sequence. A child that is a map whose target is on one side and whose sources are all on the other is a piece of its own: `document` evaluates the sources on the side `from`, at the time the macro step starts, and `states` gives the state of the document that each target takes. A side is `"host"`, or the place in `lifts` of the lift, from 0.
+- `pieces` is the run config's root `sequence`, in order. Each child belongs to one side, and `children` is a half-open range, from 0, of the children of that side's own root sequence. A child that is a map whose target is on one side and whose sources are all on the other is a piece of its own: `document` evaluates the sources on the side `from`, at the time the macro step starts, and `states` gives the state of the document that each target takes. The rule of §7.3 on `step.hit` holds for the data that such a source reads (`forcing_refresh_not_hit`). A side is `"host"`, or the place in `lifts` of the lift, from 0.
 - `outputs` is present exactly when the host reads a variable of the cell: `document`, of kind `lift_outputs`, evaluates them in one cell. The host's plan holds each as a parameter with the shape $H$ followed by its own.
 - The inputs document is a document of the host, and `evaluated` is `"piece"`.
 

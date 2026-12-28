@@ -1986,10 +1986,33 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
                 .find(is_discrete)
         })
         .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
-    let Some(p) = discrete else {
-        return Ok(());
-    };
-    let hit = cx.rc.at("/step/hit");
+    match discrete {
+        Some(p) => require_refresh_hit(cx.rc, &p),
+        None => Ok(()),
+    }
+}
+
+/// The same rule for the data that the sources of the maps between the sides
+/// of a recorded lift read (§7.8): no operator of a side has such a map.
+pub(crate) fn crossing_refresh_hit(
+    rc: &RunConfig,
+    info: &ModelInfo,
+    sources: &BTreeSet<String>,
+) -> Result<()> {
+    let read = crate::derived::forcing_of(info, sources);
+    match read
+        .iter()
+        .find(|p| info.data_fed[*p].cadence == "discrete")
+    {
+        Some(p) => require_refresh_hit(rc, p),
+        None => Ok(()),
+    }
+}
+
+/// `step.hit` names `forcing_refresh`, as the time-varying data-fed parameter
+/// `p` requires.
+fn require_refresh_hit(rc: &RunConfig, p: &str) -> Result<()> {
+    let hit = rc.at("/step/hit");
     if hit
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|h| h == "forcing_refresh"))

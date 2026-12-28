@@ -291,3 +291,39 @@ fn keywords_and_ids_are_not_operator_references() {
     rc["schedule"]["sequence"][2]["id"] = json!("in");
     files("keywords", &host(2), &rc);
 }
+
+/// Data that only the source of a map between the sides reads needs the
+/// refresh times among the steps' ends, as in the written form (spec/plan.md
+/// §7.3).
+#[test]
+fn data_that_only_a_map_between_the_sides_reads_needs_the_refresh_times() {
+    let mut doc = host(2);
+    doc["data_sources"] = json!({"Field": {
+        "kind": "grid", "source": {"url_template": "field_{date:%Y%m%d}.nc"},
+        "temporal": {"start": "2016-01-01T00:00:00Z", "frequency": "PT1H",
+            "file_period": "P1D", "records_per_file": 24, "time_variable": "time"}
+    }});
+    doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["F"] = json!({"type": "parameter", "default": 0.5,
+        "update": {"kind": "data", "source": "Field", "from": {"file_variable": "F"}}});
+    let equations = wind["equations"].as_array_mut().unwrap();
+    let source = equations.iter_mut().find(|e| e["lhs"] == json!("Q_out"));
+    let source = source.unwrap();
+    source["rhs"] = times(json!("F"), source["rhs"].clone());
+    for lifts in ["recorded", "written"] {
+        let mut rc = run_config();
+        rc["lifts"] = json!(lifts);
+        let Err(e) = try_plan("refresh", &doc, &rc) else {
+            panic!("{lifts}: planned")
+        };
+        let e = e.to_string();
+        assert!(e.contains(codes::FORCING_REFRESH_NOT_HIT), "{lifts}: {e}");
+        rc["step"]["hit"] = json!(["forcing_refresh"]);
+        if lifts == "recorded" {
+            let (plan, _) = files("refresh-hit", &doc, &rc);
+            let listed = plan["lifts"][0]["host"]["forcing"].as_object().unwrap();
+            assert!(listed.keys().eq(["Wind.F"]), "{listed:?}");
+        }
+    }
+}
