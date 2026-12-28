@@ -867,7 +867,10 @@ checks the count against its own and the restart file's, and appends from
 there. A run under `restart.from: "latest"` that finds no restart file
 starts at $t_0$ and first removes the streams this integrator wrote at its
 sinks' destinations (each one's arrays, manifest and writer claim), so a job
-killed before its first restart can be resubmitted unchanged. MPI region
+killed before its first restart can be resubmitted unchanged. The Python writer
+records the array names in the claim so a changed selection cannot remove
+other nodes. It checks all streams' claims and committed counts through the
+restart time before truncating any stream. MPI region
 writers are outside this append contract.
 
 #### Restart
