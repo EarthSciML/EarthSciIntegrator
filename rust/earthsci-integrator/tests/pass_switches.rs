@@ -129,8 +129,8 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
     let (fd, fo) = (fuse(&d), fuse(&o));
     assert!(fd.on && fd.builds == d.builds, "{d}");
     assert!(!fo.on && fo.builds == 0 && fo.fired == 0, "{o}");
-    // read_axes stays enabled but needs fusion to absorb broadcast gathers.
-    // The remaining backend passes are untouched.
+    // Without fusion, read_axes stays enabled but cannot absorb broadcast
+    // gathers, so it skips every build. Other backend passes are unaffected.
     for (a, b) in d.passes.iter().zip(&o.passes) {
         assert_eq!(a.name, b.name);
         if a.name == "read_axes" {
