@@ -164,12 +164,12 @@
             record = [r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord][3]
             @test record.rejected > 0
             # x rests on the surface, where the comparison is false, until the
-            # step that contains the firing at 1.5: c's rate is 1 before that
-            # step and 2 from its start.
-            start = only(t for (t, h) in record.steps if t <= 1.5 < t + h)
-            @test start > 1
+            # firing at 1.5. The first step that contains it crosses, and the
+            # crossing is located at the firing: a shorter trial step leaves it
+            # out and stays on the surface. So c's rate is 1 before 1.5, 2 after.
+            @test any(((t, h),) -> t < 1.5 && isapprox(t + h, 1.5; atol = 1.0e-12), record.steps)
             total = only(run.outputs[end][2][EarthSciIntegrator.state_dofs(pp.layout, ["S.c"])])
-            @test isapprox(total, 1 + (start - 1) + 2 * (2 - start); atol = 1.0e-6)
+            @test isapprox(total, 2.5; atol = 1.0e-9)
             @test EarthSciIntegrator.replay(run)[1] == run.outputs[end][2]
         end
     end

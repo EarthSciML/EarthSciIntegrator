@@ -453,7 +453,10 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
                         function step(u, p, t, x, stored)
                             kx = (reuse_stage && stored !== nothing && (!leaf_bound || _f64(fsal_h) == _f64(x))) ? stored : nothing
                             px = step_params === nothing ? apply_bindings(p, lb, x, 0.0, 0.0) : step_params(x)
-                            held && freeze!(leaf.ops, u, px, t, x)
+                            # The frozen sum of a step of this size, as the next
+                            # attempt takes it: a shorter step may leave out a
+                            # firing (§4.6 of spec/run-config.md).
+                            reuse_stage || freeze!(leaf.ops, u, px, t, x)
                             r = forward_attempt(ctx, leaf, fsw, px, u, t, x, kx, adaptive, hist, sw, false, workspace, end_value)
                             nf += r.nf
                             return r.newton_fail || r.singular ? nothing : r.u
