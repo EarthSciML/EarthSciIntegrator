@@ -10,13 +10,15 @@ import jax.numpy as jnp
 
 from ..operators.interface import DecoupledLayout, Evaluation, MatrixLayout
 from .linear import LeafGMRES, LinearSolver, shifted
-from .linear.rows import BlockLayout, product
+from .linear.rows import BlockLayout
 
 type Derivative = Callable[[jax.Array, jax.Array], Evaluation]
 """A derivative of a leaf's right-hand side, from the leaf's states and the time."""
 
-type SolveCorrection = Callable[[Callable[[jax.Array], jax.Array], jax.Array, jax.Array], jax.Array]
-"""Takes the product with the matrix of a linear system, the right-hand side and the solution that
+type SolveCorrection = Callable[
+    [BlockLayout | DecoupledLayout, LinearSolver, jax.Array, jax.Array, jax.Array], jax.Array
+]
+"""Takes the layout, solver, matrix, the right-hand side and the solution that
 was found, and returns the solution to use. The checks of a gradient need one, because the
 derivative of a step is that of the exact solutions of its systems."""
 
@@ -61,7 +63,7 @@ class Linearized:
             return self.solver.solve(factors, b)
         matrix, factors = factors
         layout = cast(BlockLayout | DecoupledLayout, self.layout)
-        return self.correct(lambda x: product(layout, matrix, x), b, self.solver.solve(factors, b))
+        return self.correct(layout, self.solver, matrix, b, self.solver.solve(factors, b))
 
 
 class Work(NamedTuple):

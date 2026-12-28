@@ -276,7 +276,7 @@ def by_entries(
     """
     size = positions.size // cells
     rows, columns = (places // cells for places in _all_entries(operators, positions))
-    entries = np.union1d(rows * size + columns, np.arange(size) * (size + 1))
+    entries = unique_indices(np.concatenate([rows * size + columns, np.arange(size) * (size + 1)]))
     return SparseBlockLayout(positions, cells, *np.divmod(entries, size))
 
 

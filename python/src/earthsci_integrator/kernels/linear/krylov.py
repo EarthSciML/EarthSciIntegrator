@@ -126,62 +126,60 @@ def gmres(
             singular=radius == 0,
         )
 
+    def check(x: jax.Array, cycle: _Cycle, iterations: jax.Array, r: jax.Array) -> _State:
+        """Start another cycle only if the true residual still needs work."""
+        norm = two_norm(r)
+        return _State(
+            x=jnp.where(jnp.isfinite(norm), x, jnp.nan),
+            cycle=cycle._replace(
+                basis=cycle.basis.at[0].set(r / _nonzero(norm)),
+                rest=norm,
+                length=jnp.int32(0),
+                ended=jnp.bool_(False),
+                singular=jnp.bool_(False),
+            ),
+            iterations=iterations,
+            converged=norm <= tolerance,
+            ended=~(norm > tolerance) | ~jnp.isfinite(norm) | (iterations >= maxiter),
+        )
+
     def run_cycle(state: _State) -> _State:
-        r = lax.cond(state.iterations == 0, lambda x: b, lambda x: b - apply(x), state.x)
-        size_of_r = two_norm(r)
         limit = jnp.minimum(length, maxiter - state.iterations)
         cycle = lax.while_loop(
             lambda cycle: ~cycle.ended & (cycle.length < limit),
             iterate,
-            state.cycle._replace(
-                basis=state.cycle.basis.at[0].set(r / _nonzero(size_of_r)),
-                rest=size_of_r,
-                length=jnp.int32(0),
-                ended=~(size_of_r > tolerance) | ~jnp.isfinite(size_of_r),
-                singular=jnp.bool_(False),
-            ),
+            state.cycle,
         )
         weights = _combination(cycle)
         correction = lax.fori_loop(
             0, cycle.length, lambda i, x: x + weights[i] * cycle.basis[i], jnp.zeros_like(b)
         )
         x = state.x + precondition(correction)
-        x = jnp.where(cycle.length == 0, state.x, x)
-        if by_residual:
-            # The last pass finds the iterations used up, or nothing left to do.
-            converged, ended = size_of_r <= tolerance, (cycle.length == 0) | cycle.singular
-        else:
-            converged = (jnp.abs(cycle.rest) <= tolerance) & ~cycle.singular
-            ended = cycle.ended | (state.iterations + cycle.length >= maxiter)
-        return _State(
-            x=jnp.where(jnp.isfinite(size_of_r), x, jnp.nan),
-            cycle=cycle,
-            iterations=state.iterations + cycle.length,
-            converged=converged,
-            ended=ended,
+        iterations = state.iterations + cycle.length
+        converged = (jnp.abs(cycle.rest) <= tolerance) & ~cycle.singular
+        done = cycle.singular if by_residual else cycle.ended | (iterations >= maxiter)
+        return lax.cond(
+            done,
+            lambda: _State(x, cycle, iterations, converged, done),
+            lambda: check(x, cycle, iterations, b - apply(x)),
         )
 
     zeros = jnp.zeros(length, b.dtype)
+    empty = _Cycle(
+        basis=jnp.zeros((length, size), b.dtype),
+        columns=jnp.zeros((length, length), b.dtype),
+        cosines=zeros,
+        sines=zeros,
+        rotated=zeros,
+        rest=jnp.zeros((), b.dtype),
+        length=jnp.int32(0),
+        ended=jnp.bool_(False),
+        singular=jnp.bool_(False),
+    )
     end = lax.while_loop(
         lambda state: ~state.ended,
         run_cycle,
-        _State(
-            x=jnp.zeros_like(b),
-            cycle=_Cycle(
-                basis=jnp.zeros((length, size), b.dtype),
-                columns=jnp.zeros((length, length), b.dtype),
-                cosines=zeros,
-                sines=zeros,
-                rotated=zeros,
-                rest=jnp.zeros((), b.dtype),
-                length=jnp.int32(0),
-                ended=jnp.bool_(False),
-                singular=jnp.bool_(False),
-            ),
-            iterations=jnp.int32(0),
-            converged=jnp.bool_(False),
-            ended=jnp.bool_(False),
-        ),
+        check(jnp.zeros_like(b), empty, jnp.int32(0), b),
     )
     return KrylovSolution(end.x, end.iterations, end.converged)
 

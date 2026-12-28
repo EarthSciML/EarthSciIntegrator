@@ -118,15 +118,21 @@ def ordered_product(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax
         made = ordered_product(layout.blocks, matrix, x[layout.order])
         return jnp.zeros_like(made).at[layout.order].set(made)
     if isinstance(layout, SparseBlockLayout):
-        order = np.lexsort((layout.columns, layout.rows))
+        rows, columns = layout.rows, layout.columns
+        # Leaf layouts are already in row-major order. Reduced blocks need not be.
+        if np.any(rows[1:] < rows[:-1]) or np.any(
+            (rows[1:] == rows[:-1]) & (columns[1:] < columns[:-1])
+        ):
+            order = np.lexsort((columns, rows))
+            rows, columns, matrix = rows[order], columns[order], matrix[order]
         by_cell = x.reshape(layout.block_size, layout.cells)
-        terms = matrix[order] * by_cell[layout.columns[order]]
+        terms = matrix * by_cell[columns]
 
         def add(i: jax.Array, result: jax.Array) -> jax.Array:
-            return result.at[rows[i]].add(terms[i])
+            return result.at[targets[i]].add(terms[i])
 
-        rows = jnp.asarray(layout.rows[order])
-        return jax.lax.fori_loop(0, len(order), add, jnp.zeros_like(by_cell)).ravel()
+        targets = jnp.asarray(rows)
+        return jax.lax.fori_loop(0, len(rows), add, jnp.zeros_like(by_cell)).ravel()
     vector = x if isinstance(layout, DenseLayout) else x.reshape(layout.block_size, layout.cells)
     terms = jnp.moveaxis(matrix * vector, 1, 0)
     return jax.lax.scan(lambda y, term: (y + term, None), jnp.zeros_like(vector), terms)[0].ravel()
