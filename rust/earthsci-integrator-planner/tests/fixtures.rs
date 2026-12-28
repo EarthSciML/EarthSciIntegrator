@@ -53,6 +53,10 @@ const CASES: &[(&str, &str)] = &[
     ("initial_data", "all"),
     ("initial_data", "params_only"),
     ("initial_data", "fields_only"),
+    ("initial_state", "data"),
+    ("initial_state", "system_only"),
+    ("initial_state", "system"),
+    ("initial_state", "system_no_data"),
     ("reseact_mini", "adjoint_params"),
     ("reseact_mini", "adjoint_rosenbrock"),
     ("reseact_mini", "cell"),
@@ -91,6 +95,10 @@ const CASES: &[(&str, &str)] = &[
     ("toy_subcycle_groups", "faq"),
     ("toy_subcycle_groups", "tolerance"),
     ("toy_subcycle_groups", "tolerance_whole"),
+    ("toy_scaled_decay", "leaf"),
+    ("toy_scaled_decay", "leaf_cell"),
+    ("toy_scaled_decay", "group_limits"),
+    ("toy_scaled_decay", "group_tolerance"),
     ("toy_regime_switch", "hold"),
     ("toy_regime_switch", "nohold"),
     ("toy_regime_locate", "hold"),
@@ -149,6 +157,7 @@ const CASES: &[(&str, &str)] = &[
     ("kept_observeds", "unshared"),
     ("handed_observeds", "handed"),
     ("handed_observeds", "unhanded"),
+    ("handed_observeds", "switching"),
     ("kept_observeds", "derivatives"),
     ("kept_observeds", "build_time"),
     ("mapped_unknown", "solved"),
@@ -249,6 +258,14 @@ fn run_config(fixture: &str, case: &str) -> PathBuf {
         .join("plans/fixtures")
         .join(fixture)
         .join(format!("{case}.run.json"))
+}
+
+#[test]
+fn ic_reads_follow_all_indexed_definitions() {
+    let path = conformance().join("plans/fixtures/initial_state/indexed.esm");
+    let file = earthsci_ast::load_path(&path).unwrap();
+    let flat = earthsci_ast::flatten(&file).unwrap();
+    assert!(earthsci_integrator_planner::model::ic_reads(&flat).contains("Store.s"));
 }
 
 /// The planner's `u_0` (spec/plan.md §4): the initial state the first

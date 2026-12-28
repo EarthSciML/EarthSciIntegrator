@@ -31,6 +31,7 @@ module EarthSciIntegrator
 
 using JSON
 using LinearAlgebra: dot
+using DataStructures: SortedDict
 using OrderedCollections: OrderedDict
 using Serialization: serialize, deserialize
 using SHA: sha256
@@ -98,6 +99,7 @@ include("operators.jl")
 include("toys.jl")
 include("tableaus.jl")
 include("control.jl")
+include("kept_steps.jl")
 include("erk.jl")
 include("static_block.jl")
 include("linsolve.jl")
@@ -105,6 +107,7 @@ include("sparse_block.jl")
 include("rosenbrock.jl")
 include("sdirk.jl")
 include("schedule.jl")
+include("named_abstol.jl")
 include("profile.jl")
 include("parameter_scope.jl")
 include("switching.jl")
@@ -139,6 +142,7 @@ include("planner/time.jl")
 include("planner/output.jl")
 include("planner/schedule_plan.jl")
 include("planner/groups.jl")
+include("planner/abstol.jl")
 include("planner/held.jl")
 include("planner/locate.jl")
 include("planner/outputs.jl")
@@ -157,10 +161,14 @@ include("forcing_runtime.jl")
 include("plan_runtime.jl")
 include("forcing_adjoint.jl")
 include("initial_condition.jl")
+include("sensitivities.jl")
 include("split_explicit.jl")
 include("scope.jl")
 include("algebraic_runtime.jl")
+include("trials.jl")
 include("group_runtime.jl")
+include("group_lanes.jl")
+include("group_trials.jl")
 include("handed_runtime.jl")
 include("serve.jl")
 
@@ -179,7 +187,7 @@ include("odefunction.jl")
 export SPEC_VERSION, UnsupportedError, ConfigError, ReplayMismatchError
 export rhs!, jvp_u!, vjp_u!, vjp_p!, jac!, ft!, hess_u!, hess_p!, ft_vjp_u!, ft_vjp_p!
 export apply!, map_vjp!, map_jvp!
-export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, odefunction
+export toy_problem, TABLEAUS, build_run, forward!, replay, gradient, sensitivities, Sensitivities, odefunction
 export plan_problem, build_plan_run, PlannedOperator, serve_plan, pass_summary, pass_builds, PassSummary
 export plan, plan_into, plan_dict, plan_json, write_plan, PlannerRefusal, PlannerStageError, PlanBackend, PendingBackend, DiffBackend, BandEntry, jcs
 export observed_document, ObservedDocument, observed_values, observed_names

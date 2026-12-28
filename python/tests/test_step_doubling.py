@@ -10,7 +10,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from earthsci_integrator import ConfigError, UnsupportedError, run
+from earthsci_integrator import ConfigError, UnsupportedError, replay, run
 from earthsci_integrator.host.tape import MacroRecord, SubcycleRecord
 from earthsci_integrator.problem import Capacities
 from earthsci_integrator.schedule import (
@@ -51,6 +51,13 @@ def spec_with(node, step=None, outputs=(0.5, 1.0), **options):
 
 def substeps_of(result):
     return [r.substeps for r in result.tape.records if isinstance(r, SubcycleRecord)]
+
+
+def test_first_step_resets_each_invocation():
+    child = leaf_of("own", "RK4", dt="step")
+    parts = doubled(child, first_step=0.03125)
+    result = compared(spec_with(sequence(parts)), **CLOSE)
+    assert [steps[0][1] for steps in substeps_of(result)] == [0.015625, 0.015625]
 
 
 @pytest.mark.parametrize("alg", tableau_names())
@@ -184,8 +191,32 @@ def test_what_a_tolerance_cannot_have():
             run(spec_with(SequenceNode(id="root", children=(doubled(child, **options),))))
 
 
-def test_a_reused_jacobian_changes_nothing():
+def test_ros2_reuse_is_refused_until_the_runtime_caches_jacobians():
     child = leaf_of("own", "ROS2", dt="step")
-    plain = run(spec_with(sequence(doubled(child))))
-    reused = run(spec_with(sequence(doubled(child, reuse_jacobian=True))))
-    np.testing.assert_array_equal(plain.final_state, reused.final_state)
+    with pytest.raises(UnsupportedError, match="reuse_jacobian"):
+        run(spec_with(sequence(doubled(child, reuse_jacobian=True))))
+
+
+def test_replay_cannot_resample_a_trial_hold_after_an_earlier_leaf():
+    child = sequence(
+        leaf_of("first", "Heun", "plain", dt="step"),
+        leaf_of("second", "Heun", "main", dt="step"),
+        node_id="child",
+    )
+    spec = spec_with(sequence(doubled(child, hold=("mix",))))
+    result = run(spec)
+    assert result.succeeded
+    with pytest.raises(UnsupportedError, match=r"tolerance\.hold sampled after another leaf"):
+        replay(spec, result.tape)
+
+
+def test_replay_cannot_resample_a_trial_hold_on_a_second_half_firing():
+    # The first macro step caches main. In the second it fires only after the midpoint.
+    child = leaf_of("own", "Heun", "plain", dt="step", frozen=(FrozenOperator("main", 0.9),))
+    spec = spec_with(sequence(doubled(child, hold=("mix",), abstol=10.0)))
+    result = run(spec)
+    assert result.succeeded
+    start, size, _ = substeps_of(result)[-1][-1]
+    assert start < 0.9 < start + size
+    with pytest.raises(UnsupportedError, match=r"tolerance\.hold.*periodic"):
+        replay(spec, result.tape)

@@ -32,7 +32,7 @@ from ..kernels.linearized import Work, no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
 from ..operators.interface import DocumentFault, Operator, no_document_fault
-from ..schedule import Control, LeafNode, PrecisionRoles, SubcycleTolerance
+from ..schedule import Control, LeafNode, PrecisionRoles, SubcycleTolerance, names_a_value
 from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
@@ -817,6 +817,7 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
         f"dt_scope {scope!r} of a leaf that chooses its own steps": (
             node.is_adaptive and scope != "global"
         ),
+        "an abstol that names a model value": names_a_value(node.control.abstol),
         "domain.check_stages of a method that is not a Rosenbrock method": (
             bool(node.domain.nonnegative) and node.domain.check_stages and family != "rosenbrock"
         ),

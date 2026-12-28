@@ -494,7 +494,12 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws Mismatch replay(run; tape = r3.tape)
     end
 
-    for file in (
+    # The planner and grouped runtime tests use private temporary files. Overlap
+    # them in CI with the remaining tests in an isolated Julia process so
+    # global test state and allocation measurements stay process-local.
+    # @sync waits for it and propagates a nonzero exit from run.
+    @sync for file in (
+            "planner_suite.jl",
             "test_operators.jl",
             "oracle.jl",
             "results_dir.jl",
@@ -518,35 +523,32 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "pass_switches.jl",
             "operator_bind_dt_runtime.jl",
             "no_operators_runtime.jl",
+            "initial_state_runtime.jl",
             "precision_runtime.jl",
             "plan_entries_runtime.jl",
             "implicit.jl",
-            "planner_pure.jl",
-            "planner.jl",
-            "planner_fixtures.jl",
             "plan_cache.jl",
             "zarr_output.jl",
             "observed.jl",
             "algebraic_runtime.jl",
             "column_runtime.jl",
             "cell_block_runtime.jl",
-            "map_limit_runtime.jl",
-            "subcycle_groups_runtime.jl",
-            "held_outside_group_runtime.jl",
-            "tolerance_trials_runtime.jl",
-            "kept_chord_runtime.jl",
-            "group_state_scaling_runtime.jl",
-            "profile_runtime.jl",
-            "pure_outputs_runtime.jl",
             "m2.jl",
             "m2_data.jl",
             "m3.jl",
             "m4.jl",
             "m4_products.jl",
             "m4_forcing.jl",
+            "sensitivities.jl",
             "switching.jl",
             "mosaic_eqwefic.jl",    # opt-in: EQWEFIC_DIR
         )
+        if file == "planner_suite.jl" && get(ENV, "EARTHSCIINTEGRATOR_PARALLEL_PLANNER", "") == "1"
+            suite = joinpath(@__DIR__, file)
+            @async run(`$(Base.julia_cmd()) --project=$(Base.active_project()) $suite`)
+            yield()  # Start the child before compiling the next test file.
+            continue
+        end
         @testset "$file" begin
             include(file)
         end

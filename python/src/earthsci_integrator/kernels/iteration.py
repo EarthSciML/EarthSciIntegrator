@@ -252,7 +252,7 @@ class _Solve:
         """Return what the method keeps, before the first iteration."""
         method, system = self.method, self.system
         if isinstance(method, PseudoTimeStep):
-            return jnp.full(self.groups.count, method.dt0)
+            return jnp.full(self.groups.count, method.dt0, dtype=jnp.float64)
         if method.chord:
             assert system.layout is not None
             return _Chord(jnp.zeros(system.layout.shape), jnp.ones(self.blocks.count, bool))
@@ -471,7 +471,8 @@ class _Solve:
 
         # The residual with the relaxed observeds, if it is affine in the unknowns.
         change, exact_fault, formed = lax.cond(
-            jnp.any(jnp.stack(list(self.start.frozen_factors.values())) != 1.0),
+            (state.iterations > 0)
+            & jnp.any(jnp.stack(list(self.start.frozen_factors.values())) != 1.0),
             moved,
             lambda z: (jnp.zeros_like(z), no_document_fault(), jnp.int64(0)),
             z,

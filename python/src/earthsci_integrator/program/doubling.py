@@ -19,7 +19,7 @@ from ..kernels.explicit import first_failed
 from ..kernels.linearized import no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..operators.interface import Evaluation, no_document_fault
-from ..schedule import LeafNode, ScheduleNode, SequenceNode, SubcycleNode, walk
+from ..schedule import LeafNode, ScheduleNode, SequenceNode, SubcycleNode, names_a_value, walk
 from ..tableau import tableau
 from ..time_arithmetic import midpoint, stop_rule
 from .carry import Carry, Interval, Local, SegmentInputs, make_interval
@@ -320,6 +320,7 @@ def _check(node: SubcycleNode, leaves: list[LeafNode], context: BuildContext) ->
     for construct, present in {
         "a subcycle with tolerance.locate": bool(tolerance.locate),
         "a subcycle with tolerance.reuse_jacobian 'trial'": tolerance.reuse_jacobian == "trial",
+        "an abstol that names a model value": names_a_value(tolerance.abstol),
         "uses_increment of a leaf in a subcycle with tolerance": any(
             leaf.uses_increment for leaf in leaves
         ),
@@ -334,6 +335,8 @@ def _check(node: SubcycleNode, leaves: list[LeafNode], context: BuildContext) ->
                 f"schedule node {node.id!r}: reuse_jacobian needs ROS2, and leaf {leaf.id!r} "
                 f"uses {leaf.alg}"
             )
+    if tolerance.reuse_jacobian and any(leaf.alg == "ROS2" for leaf in leaves):
+        raise UnsupportedError("a subcycle with tolerance.reuse_jacobian", node.id)
     read = {name for leaf, name in context.trial_observeds if leaf in {x.id for x in leaves}}
     if unread := sorted(set(tolerance.hold) - read):
         raise ConfigError(

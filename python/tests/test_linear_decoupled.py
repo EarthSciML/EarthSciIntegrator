@@ -4,6 +4,8 @@ The matrices have condition numbers of about 10 and 8 unknowns, so a solution ag
 bound of `plain_linear.rounding`.
 """
 
+from types import SimpleNamespace
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -11,6 +13,7 @@ import pytest
 from earthsci_integrator import ConfigError
 from earthsci_integrator.kernels.linear import BlockLU, make_solver, shifted
 from earthsci_integrator.operators.interface import BlockDiagonalLayout, DecoupledLayout
+from earthsci_integrator.program.storage import with_decoupled
 from earthsci_integrator.schedule import LinsolveSpec
 from plain_linear import rounding
 
@@ -49,3 +52,21 @@ def test_a_system_and_its_transpose(algebraic, rng):
 def test_no_entry_is_in_the_row_of_a_decoupled_state():
     with pytest.raises(ConfigError, match="decoupled"):
         layout().places(np.array([2]), np.array([0]))
+
+
+def test_repeated_couplings_need_no_grid_search(monkeypatch):
+    cells = 1024
+    positions = np.arange(2 * cells)
+    rows = positions[:cells]
+    inner = BlockDiagonalLayout(rows, cells=cells, block_size=1)
+    operator = SimpleNamespace(entries=(rows[::-1], rows[::-1] + cells))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("sorting unique keys or searching grid-sized arrays")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "unique", unexpected)
+        patch.setattr(np, "searchsorted", unexpected)
+        storage = with_decoupled(inner, positions, [operator, operator])
+        places = storage.places(rows, rows + cells)
+    np.testing.assert_array_equal(places, 2 * cells + rows)

@@ -6,14 +6,19 @@ tolerance for the first of them.
 
 from dataclasses import replace
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from earthsci_integrator import UnsupportedError, gradient
 from earthsci_integrator.adjoint.steps import adjoint_method
+from earthsci_integrator.conformance import adjoint_checks
+from earthsci_integrator.kernels.linear.block import BlockLU
 from earthsci_integrator.kernels.linear.block_reduction import ReducedBlockLU
-from earthsci_integrator.operators.interface import ok
+from earthsci_integrator.kernels.linearized import Linearized
+from earthsci_integrator.kernels.newton import Stage
+from earthsci_integrator.operators.interface import BlockDiagonalLayout, ok
 from earthsci_integrator.program.context import build_context
 from earthsci_integrator.schedule import ImexPartition, MacroStep
 from exact_operators import small_problem
@@ -61,8 +66,9 @@ def test_steps_that_backward_euler_chose(problem):
 
 
 @pytest.mark.parametrize("problem", ["nonstiff", "stiff"])
-def test_linearized_steps(problem):
-    spec = one_leaf(problem, "BackwardEuler", "final", implicit_solve="linearized")
+@pytest.mark.parametrize("over", ["final", "time"])
+def test_linearized_steps(problem, over):
+    spec = one_leaf(problem, "BackwardEuler", over, implicit_solve="linearized")
     assert_gradient_is_right(spec, SOLVED)
 
 
@@ -144,3 +150,35 @@ def test_the_runtime_chooses_the_sparse_elimination():
     spec = cells("Theta", None, theta=0.5)
     method = adjoint_method(spec.config.schedule, build_context(spec), np.arange(16), True)
     assert isinstance(method.linearization.solver, ReducedBlockLU)
+
+
+@pytest.mark.parametrize("count", [8, 1024])
+def test_gradient_checks_factor_one_small_matrix_per_cell(count):
+    """Independent decay rates require only linear storage in both stage corrections."""
+    shapes = []
+
+    class Solver(BlockLU):
+        def factor(self, matrix):
+            shapes.append(matrix.shape)
+            return super().factor(matrix)
+
+    layout = BlockDiagonalLayout(np.arange(count), cells=count, block_size=1)
+    rates = jnp.linspace(1.0, 2.0, count)
+    linear = Linearized(lambda u, t: ok(-rates[None, None, :]), None, layout, Solver())
+
+    def decay(u, t):
+        return ok(-rates * u)
+
+    def tangent(known):
+        return adjoint_checks._with_exact_tangent(decay, linear, stage._replace(known=known), z)
+
+    z = jnp.zeros(count)
+    stage = Stage(jnp.ones(count), 0.5, jnp.float64(0), jnp.float64(1), jnp.float64(2))
+    expected = -rates / (1 + 0.5 * rates)
+    _, change = jax.jvp(tangent, (stage.known,), (stage.known,))
+    np.testing.assert_allclose(change, expected)
+    assert shapes == [(1, 1, count)]
+    shapes.clear()
+    solved = adjoint_checks._solved_to_rounding(decay, linear, stage, z)
+    np.testing.assert_allclose(solved, expected)
+    assert shapes and all(shape == (1, 1, count) for shape in shapes)

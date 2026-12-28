@@ -154,6 +154,7 @@ jobs:
             Pkg.test(julia_args=`-O0`)'
         env:
           JULIA_NUM_THREADS: "4"
+          EARTHSCIINTEGRATOR_PARALLEL_PLANNER: "1"
           # Limit the compiled variants stored for each package.
           JULIA_MAX_NUM_PRECOMPILE_FILES: "3"
           # The directory uploaded below for the comparison with Rust.
@@ -210,7 +211,7 @@ jobs:
           EARTHSCI_RESULTS_DIR: ${{ github.workspace }}/rust-results
           EARTHSCI_M2_RESULTS_DIR: ${{ github.workspace }}/rust-m2-results
       - name: Planned Zarr streams
-        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output --test lifted_host_runtime
       - name: Planned Zarr streams require the native feature
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
       # D248: plans with grouped subcycles (one in lock-step batches) run
@@ -316,6 +317,22 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e "./python[test,dev]"
+      # Share compiled CPU executables across pytest workers and the M1 CLI.
+      # Only trusted main pushes publish executable cache entries.
+      - name: Configure JAX compilation cache
+        id: jax
+        run: |
+          echo "JAX_COMPILATION_CACHE_DIR=$RUNNER_TEMP/jax-cache" >> "$GITHUB_ENV"
+          echo "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0.1" >> "$GITHUB_ENV"
+          # Start a new archive each month to retire obsolete programs.
+          version=$(python -c 'import jaxlib; print(jaxlib.__version__)')
+          echo "prefix=jax-cpu-$RUNNER_ARCH-$version-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: jax-cache
+        with:
+          path: ${{ runner.temp }}/jax-cache
+          key: ${{ steps.jax.outputs.prefix }}${{ hashFiles('python/**/*.py') }}
+          restore-keys: ${{ steps.jax.outputs.prefix }}
       - run: ruff check . && ruff format --check .
       - run: mypy src
         working-directory: python
@@ -328,6 +345,11 @@ jobs:
           python -m earthsci_integrator.conformance run --suite m1 --out python-results
           python -m earthsci_integrator.conformance check --suite m1 --out python-results
           python tests/conformance/validate_schemas.py --results python-results
+      - uses: actions/cache/save@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.jax-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/jax-cache
+          key: ${{ steps.jax-cache.outputs.cache-primary-key }}
       - name: Upload conformance result files
         if: always()
         uses: actions/upload-artifact@v7

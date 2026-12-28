@@ -5,6 +5,9 @@
 """The path of the state document (spec/plan.md §6.11, D226) in a plan directory."""
 const STATE_DOCUMENT = "derived/state.esm"
 
+"""The document a run's initial state is built from (§6.16), relative to the plan directory."""
+const INITIAL_STATE_DOCUMENT = "derived/initial-state.esm"
+
 """
     DerivedDocument
 
@@ -1408,9 +1411,12 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
     initial_condition!(b, ctx, derived, wrt_params, wrt_forcing)
     # §6.8 (D132): each map operator's document, of its sources in target
     # order, and each observed step limit's.
+    abstols = schedule === nothing ? String[] : abstol_names(allnodes(build_snode(schedule, "root", "/schedule", false)))
     for (kind, o, obs) in vcat(
             Any[("map", o, Any[e["map"][t] for t in e["writes"]]) for (o, e) in ctx.maps],
-            Any[("limit", l, Any[l]) for l in ctx.limits]
+            Any[("limit", l, Any[l]) for l in ctx.limits],
+            # Each named absolute tolerance's (spec/run-config.md §4.2).
+            Any[("abstol", v, Any[v]) for v in abstols]
         )
         d = observed_document(m, o, String.(obs))
         path = "derived/$o.$kind.esm"

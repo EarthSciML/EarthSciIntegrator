@@ -1,0 +1,584 @@
+//! One document evaluated for many groups of a grouped subcycle in shared
+//! lane-program calls, ahead of the node runs that read the values.
+//!
+//! The direct driver of a grouped subcycle (`schedule_direct.rs`) runs a
+//! node for every lane before the next node. Where a node evaluates its
+//! document is known before the node runs, so the driver evaluates it first
+//! for all lanes ([`WideDoc::evaluate`]): each lane's inputs are
+//! gathered by a list found once per group, the calls are those the call
+//! sizes give, and each lane's results are kept. The node then runs once per
+//! lane, by the code that runs a group alone, and [`Document::eval_by`]
+//! takes the kept results in place of its evaluation ([`WideScope`]).
+
+use super::*;
+use crate::handed::{Buffers, Source, Store};
+use crate::lanes::{CellLanes, Inputs, Request};
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// One lane of a wide evaluation: the column of a lifted run it is of (0 in
+/// any other run), the group, its cell, and the state, parameters, time and
+/// handed-on values its node evaluates at.
+pub(crate) struct WidePoint<'a, T> {
+    pub(crate) column: usize,
+    pub(crate) group: usize,
+    pub(crate) u: &'a [T],
+    pub(crate) cell: &'a [i32],
+    pub(crate) p: &'a [f64],
+    pub(crate) t: f64,
+    pub(crate) store: &'a Store,
+    /// The invariant observeds of the solve the document is evaluated in.
+    pub(crate) invariants: Option<&'a InvariantScope>,
+    /// The parameters `(index, value)` the lane binds for itself, as a leaf
+    /// its step length; `p` is the vector without them.
+    pub(crate) own: &'a [(usize, f64)],
+    /// The leaf's step the evaluation is made in.
+    pub(crate) step: Option<crate::forcing::StepSpan>,
+}
+
+impl<T> WidePoint<'_, T> {
+    /// The values the point's evaluation takes from `source`.
+    fn values(&self, source: Source) -> Option<Arc<crate::handed::Values>> {
+        match source {
+            Source::Span(key) => self.store.values(key),
+            Source::Invariant(id, f64_state) => self.invariants?.values(id, f64_state).cloned(),
+        }
+    }
+}
+
+/// Where the inputs of a group's column come from.
+struct GroupInputs {
+    /// The group's cell.
+    cell: Vec<i32>,
+    /// `(position in the column, element of the model state)`.
+    model: Vec<(usize, usize)>,
+    /// `(position in the column, source, observed, element, its place among
+    /// the group's elements of the observed)`.
+    handed: Vec<(usize, Source, usize, usize, usize)>,
+    /// `(position in the column, place among the lane's results of the
+    /// held-input document)`.
+    held: Vec<(usize, usize)>,
+}
+
+/// A document's inputs of the groups at the cells of one scope, by group, and
+/// the request each lane (column and group) keeps between evaluations.
+#[derive(Default)]
+pub(super) struct WideInputs {
+    groups: HashMap<usize, GroupInputs>,
+    requests: HashMap<(usize, usize), Request>,
+    /// The parameters and forcing of each column's last evaluation, kept while
+    /// they are the same, as what the lanes find for them is.
+    of_column: HashMap<usize, Arc<Inputs>>,
+}
+
+/// A document that a node's lanes evaluate.
+pub(crate) struct WideDoc<'a> {
+    doc: &'a Document,
+    /// The element of the model state each state of the document is, when
+    /// they are not the same.
+    from: Option<&'a [usize]>,
+    /// The held inputs it reads, and where its states of them start.
+    held: Option<(&'a HeldState, &'a [usize])>,
+}
+
+/// What the lanes with one parameter vector and one forcing share.
+struct Base<'a> {
+    p: &'a [f64],
+    forcing: &'a Forcing,
+    inputs: Result<Arc<Inputs>, String>,
+}
+
+impl<'a> Base<'a> {
+    /// With NaN in the places `own` of the document's parameters, which each
+    /// lane holds for itself; `kept`, the column's last, where they are these.
+    fn new(
+        doc: &Document,
+        forcing: &'a Forcing,
+        p: &'a [f64],
+        own: &[(usize, usize)],
+        kept: Option<&Arc<Inputs>>,
+    ) -> Self {
+        let value = |s: &ParamSource| match *s {
+            ParamSource::P(k) => p[k],
+            ParamSource::Fixed(x) => x,
+        };
+        let mut params: Vec<f64> = doc.p_index.iter().map(value).collect();
+        own.iter().for_each(|&(k, _)| params[k] = f64::NAN);
+        let fs = doc.array_inputs.forcing_set(&doc.prog, forcing, p);
+        let inputs = fs.map(|fs| match kept.filter(|i| i.are(&params, &fs)) {
+            Some(kept) => Arc::clone(kept),
+            None => Inputs::new(params, &fs),
+        });
+        Base { p, forcing, inputs }
+    }
+}
+
+/// Where the elements of a document's inputs come from, by the program's slot:
+/// found once per document, whatever the sets and groups it is evaluated over.
+#[derive(Default)]
+pub(super) struct Sources {
+    /// The element of the model state.
+    model: HashMap<usize, usize>,
+    /// The source, observed and element.
+    handed: HashMap<usize, (Source, usize, usize)>,
+}
+
+/// A document's results for the lanes of a node, in the order of the points.
+pub(crate) struct WideResults {
+    prog: *const Program,
+    lanes: Arc<CellLanes>,
+    width: usize,
+    /// The lanes' cells, one after another.
+    cells: Vec<i32>,
+    values: Vec<f64>,
+    /// Per lane, why it has no result.
+    failed: Vec<Option<String>>,
+}
+
+/// A node run's results, its lane, and the bits of the results it has taken.
+type Taking = (Rc<Vec<WideResults>>, usize, u64);
+
+thread_local! {
+    /// The results the calling thread's node run reads, and its lane.
+    /// A result serves one evaluation, the node's first of its document:
+    /// the last field has the bits of those taken.
+    static WIDE: RefCell<Option<Taking>> = const { RefCell::new(None) };
+    /// A result a lane has alone and did not have in a shared call.
+    static BROKEN: RefCell<Option<String>> = const { RefCell::new(None) };
+    static TAKEN: Cell<usize> = const { Cell::new(0) };
+    /// The failures taken by the node run, repeated by its own evaluation.
+    static REPEATED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// While alive, evaluations on this thread of the documents in the results
+/// take lane `lane`'s.
+pub(crate) struct WideScope(());
+
+impl WideScope {
+    pub(crate) fn enter(results: &Rc<Vec<WideResults>>, lane: usize) -> WideScope {
+        WIDE.with(|w| *w.borrow_mut() = Some((Rc::clone(results), lane, 0)));
+        WideScope(())
+    }
+}
+
+impl Drop for WideScope {
+    fn drop(&mut self) {
+        WIDE.with(|w| *w.borrow_mut() = None);
+    }
+}
+
+/// What a lane that failed in a shared call and not alone is reported with;
+/// the driver takes it after every node run and returns it as the error.
+pub(crate) fn take_broken() -> Option<String> {
+    BROKEN.with(|b| b.borrow_mut().take())
+}
+
+/// The failed evaluations a node run has repeated since the last call.
+pub(crate) fn take_repeated() -> usize {
+    REPEATED.with(|t| t.replace(0))
+}
+
+/// Records that a failed evaluation failed again in the node run.
+pub(super) fn repeated() {
+    REPEATED.with(|t| t.set(t.get() + 1));
+}
+
+/// The results taken on this thread since the last call.
+pub(crate) fn take_taken() -> usize {
+    TAKEN.with(|t| t.replace(0))
+}
+
+/// How an evaluation is served.
+pub(super) enum Served {
+    Values(Rc<Vec<WideResults>>, usize, usize),
+    Failed(String),
+}
+
+/// How the evaluation of `doc` at `cells` is served, when it is.
+pub(super) fn served(doc: &Document, cells: &[i32]) -> Option<Served> {
+    WIDE.with(|w| {
+        let mut w = w.borrow_mut();
+        let (results, lane, taken) = w.as_mut()?;
+        let prog = Arc::as_ptr(&doc.prog);
+        let k = results.iter().position(|r| std::ptr::eq(r.prog, prog))?;
+        if *taken >> k & 1 == 1 || results[k].cell(*lane) != cells {
+            return None;
+        }
+        *taken |= 1 << k;
+        TAKEN.with(|t| t.set(t.get() + 1));
+        Some(match &results[k].failed[*lane] {
+            Some(e) => Served::Failed(e.clone()),
+            None => Served::Values(Rc::clone(results), k, *lane),
+        })
+    })
+}
+
+impl WideResults {
+    fn cell(&self, lane: usize) -> &[i32] {
+        let d = self.cells.len() / self.failed.len().max(1);
+        &self.cells[lane * d..(lane + 1) * d]
+    }
+
+    /// The value at place `k` of lane `lane`'s results.
+    fn value(&self, lane: usize, k: usize) -> f64 {
+        self.values[lane * self.width + k]
+    }
+
+    /// The document's evaluation failure for lane `lane`, when it has one.
+    pub(crate) fn failure(&self, lane: usize) -> Option<&str> {
+        self.failed[lane].as_deref()
+    }
+
+    /// Writes lane `lane`'s results, those of the cell `cell`, into `du`.
+    pub(super) fn scatter(&self, lane: usize, cell: &[i32], du: &mut [f64]) {
+        let at = lane * self.width;
+        self.lanes
+            .scatter_values(&self.values[at..at + self.width], cell, du);
+    }
+
+    /// Whether `du` holds lane `lane`'s results at `cell`, bit for bit.
+    pub(super) fn matches(&self, lane: usize, cell: &[i32], du: &[f64]) -> bool {
+        let mut own = du.to_vec();
+        self.scatter(lane, cell, &mut own);
+        own.iter().zip(du).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
+/// Records that `label`'s evaluation failed in a shared call with `wide` and
+/// succeeded alone.
+pub(super) fn broken(label: &str, cells: &[i32], wide: &str) {
+    let what = format!("the document {label} at the group {cells:?}");
+    BROKEN.with(|b| {
+        b.borrow_mut()
+            .get_or_insert_with(|| crate::lanes::shared_call_fault(&what, wide));
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SOURCE_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+impl PlannedFrozen {
+    pub(crate) fn of(f: &dyn crate::algebraic::FrozenEval) -> Option<&Self> {
+        f.as_any()?.downcast_ref()
+    }
+
+    /// The document a group's node run evaluates first: a solve's residual
+    /// document where it gives the residual, else the observeds' own.
+    fn wide_doc(&self) -> &Document {
+        match &self.observeds {
+            Some(doc) if self.gslots.is_none() => doc,
+            _ => &self.resid,
+        }
+    }
+
+    /// The document, for [`WideDoc::evaluate`].
+    pub(crate) fn wide(&self) -> WideDoc<'_> {
+        WideDoc {
+            doc: self.wide_doc(),
+            from: Some(&self.fromf),
+            held: None,
+        }
+    }
+}
+
+impl PlannedOperator {
+    /// The documents of a right-hand-side evaluation at the start of a leaf's
+    /// step in a group of `sets`: the held inputs', when it has them, and its
+    /// own. `None` where a group's evaluations are not only these, each at the
+    /// group's cell.
+    pub(crate) fn wide_rhs(
+        &self,
+        sets: &[String],
+        calls: &[Call],
+    ) -> Option<(Option<WideDoc<'_>>, WideDoc<'_>)> {
+        if self.switching.is_some() || crate::forcing::holds_pinned() {
+            return None;
+        }
+        let plain = |doc| WideDoc {
+            doc,
+            from: None,
+            held: None,
+        };
+        let Some(h) = &self.held else {
+            return self.rhs.held.is_none().then(|| (None, plain(&self.rhs)));
+        };
+        let Some((state, HeldBinding::State(offs))) = &self.rhs.held else {
+            return None;
+        };
+        if h.lag.is_some() || h.averaged.is_some() || h.step_start.is_some() {
+            return None;
+        }
+        if self.held_scope(h, sets, held_calls(calls)).whole {
+            return None;
+        }
+        let rhs = WideDoc {
+            doc: &self.rhs,
+            from: None,
+            held: Some((state, offs)),
+        };
+        Some((Some(plain(&h.values)), rhs))
+    }
+}
+
+impl WideDoc<'_> {
+    fn group_inputs<T>(
+        &self,
+        lanes: &CellLanes,
+        point: &WidePoint<'_, T>,
+        held: Option<&WideResults>,
+    ) -> Option<GroupInputs> {
+        let doc = self.doc;
+        // Expand the document's read blocks once across all sets and groups.
+        let sources = doc.sources.get_or_init(|| {
+            let mut sources = Sources::default();
+            for (j, slot) in doc.prog.read_slots() {
+                #[cfg(test)]
+                SOURCE_VISITS.set(SOURCE_VISITS.get() + 1);
+                let i = self.from.map_or(j, |from| from[j]);
+                if i != usize::MAX {
+                    sources.model.insert(slot, i);
+                }
+            }
+            for &(source, m, off, len) in &doc.handed.slots {
+                for e in 0..len {
+                    sources.handed.insert(off + e, (source, m, e));
+                }
+            }
+            sources
+        });
+        let (at, _) = lanes.positions(point.cell);
+        let mut model = Vec::new();
+        let mut handed = Vec::new();
+        for (&slot, &k) in &at {
+            if let Some(&i) = sources.model.get(&slot) {
+                model.push((k, i));
+            }
+            if let Some(&(source, m, e)) = sources.handed.get(&slot) {
+                let v = point.values(source)?;
+                let place = match &v.vals {
+                    Buffers::Whole(_) => e,
+                    Buffers::Cells(vals) => vals[m].iter().position(|&(i, _)| i == e)?,
+                };
+                handed.push((k, source, m, e, place));
+            }
+        }
+        model.sort_unstable();
+        handed.sort_unstable_by_key(|h| h.0);
+        // The held inputs, of which a group's document reads the elements at
+        // its cell: the held-input document writes each there.
+        let mut inputs = Vec::new();
+        if let Some((state, offs)) = self.held {
+            let written = held?.lanes.written(point.cell);
+            for (&off, &(slot, len)) in offs.iter().zip(&state.slots) {
+                for (&input, &k) in &at {
+                    if (off..off + len).contains(&input) {
+                        inputs.push((k, *written.get(&(slot + (input - off)))?));
+                    }
+                }
+            }
+            model.retain(|&(k, _)| inputs.iter().all(|&(at, _)| at != k));
+        }
+        Some(GroupInputs {
+            cell: point.cell.to_vec(),
+            model,
+            handed,
+            held: inputs,
+        })
+    }
+
+    /// Evaluates the document for each of `points`,
+    /// `batch` lanes a time when the calls keep the batch's width (`None`:
+    /// only as many as there are points), its held inputs from `held`, their
+    /// document's results for the same points. `None` where a group's
+    /// evaluation cannot be a lane; then each lane's node evaluates it.
+    pub(crate) fn evaluate<T: Scalar>(
+        &self,
+        sets: &[String],
+        points: &[WidePoint<'_, T>],
+        batch: Option<usize>,
+        held: Option<&WideResults>,
+    ) -> Option<WideResults> {
+        let doc = self.doc;
+        if doc.remap.is_some()
+            || !doc.shifts.is_empty()
+            || doc.held.is_some() != self.held.is_some()
+            || held.is_some() != self.held.is_some()
+        {
+            return None;
+        }
+        let first = points.first()?;
+        let scope = doc.cells_over(sets)?;
+        let mut lanes = doc.cell_lanes(&scope, first.cell)?;
+        if !points.iter().all(|q| lanes.holds(q.cell)) {
+            return None;
+        }
+        // The parameters each lane has of its own, as the document has them:
+        // `(place, which of the lane's)`.
+        let own_places: Vec<(usize, usize)> = (doc.p_index.iter().enumerate())
+            .filter_map(|(k, s)| {
+                let ParamSource::P(i) = *s else { return None };
+                let at = first.own.iter().position(|&(j, _)| j == i)?;
+                Some((k, at))
+            })
+            .collect();
+        if !own_places.is_empty() {
+            let places: Vec<usize> = own_places.iter().map(|x| x.0).collect();
+            lanes = lanes.holding(&places)?;
+        }
+        let width = lanes.n_scattered();
+        let mut failed: Vec<Option<String>> = vec![None; points.len()];
+        let mut requests: Vec<Option<Request>> = Vec::with_capacity(points.len());
+        let mut kept = scope.wide.lock().expect("wide inputs");
+        let kept = &mut *kept;
+        for q in points {
+            if (kept.groups.get(&q.group)).is_none_or(|g| g.cell != q.cell) {
+                let inputs = self.group_inputs(&lanes, q, held)?;
+                kept.groups.insert(q.group, inputs);
+            }
+        }
+        // The lanes read few parameter vectors and forcings, most often one:
+        // each is prepared once.
+        let mut bases: Vec<Base<'_>> = Vec::new();
+        let mut base_of = vec![0; points.len()];
+        let mut own: Vec<f64> = Vec::with_capacity(own_places.len());
+        for (l, q) in points.iter().enumerate() {
+            let forcing = match q.step {
+                Some(step) => doc.timeline.select(Some(step), q.t),
+                None => doc.timeline.at(q.t),
+            };
+            let same = |b: &Base<'_>| std::ptr::eq(b.p, q.p) && std::ptr::eq(b.forcing, forcing);
+            base_of[l] = match bases.iter().position(same) {
+                Some(b) => b,
+                None => {
+                    let last = kept.of_column.get(&q.column);
+                    let base = Base::new(doc, forcing, q.p, &own_places, last);
+                    if let Ok(inputs) = &base.inputs {
+                        kept.of_column.insert(q.column, Arc::clone(inputs));
+                    }
+                    bases.push(base);
+                    bases.len() - 1
+                }
+            };
+            let inputs = &kept.groups[&q.group];
+            let request = kept.requests.remove(&(q.column, q.group));
+            let request = request.filter(|r| r.serves(&lanes, q.cell));
+            own.clear();
+            own.extend(own_places.iter().map(|&(_, at)| q.own[at].1));
+            let from = held.map(|h| (h, l));
+            let filled = match from.and_then(|(h, l)| h.failure(l)) {
+                // The node run evaluates its held inputs again, for the error.
+                Some(e) => Err(e.to_string()),
+                None => Self::fill(&bases[base_of[l]], &lanes, inputs, request, q, from, &own),
+            };
+            requests.push(match filled {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    failed[l] = Some(e);
+                    None
+                }
+            });
+        }
+        let mut values = vec![0.0; width * points.len()];
+        // The lanes that can share a call.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (l, r) in requests.iter().enumerate() {
+            let Some(r) = r else { continue };
+            let same = |g: &&mut Vec<usize>| {
+                base_of[g[0]] == base_of[l]
+                    || lanes.share(requests[g[0]].as_ref().expect("filled"), r)
+            };
+            match groups.iter_mut().find(same) {
+                Some(g) => g.push(l),
+                None => groups.push(vec![l]),
+            }
+        }
+        for g in &groups {
+            let mut calls: Vec<&Request> = (g.iter())
+                .map(|&l| requests[l].as_ref().expect("filled"))
+                .collect();
+            // The batch's width with the lanes not at this node masked: each
+            // repeats a lane that is, and its results are not read.
+            if let Some(n) = batch {
+                calls.resize(n.max(calls.len()), calls[0]);
+            }
+            crate::profile::document(&doc.label, crate::profile::At::Cells, g.len(), || {
+                lanes.eval_strict(&calls, g.len(), &mut |k, column| {
+                    let l = g[k];
+                    match column {
+                        Ok((du, stride, lane)) => {
+                            let to = &mut values[l * width..(l + 1) * width];
+                            lanes.scattered(du, stride, lane, to);
+                        }
+                        // The lane's node run repeats the evaluation and
+                        // makes of a failure what it does without a driver.
+                        Err(fault) => failed[l] = Some(fault.text),
+                    }
+                })
+            });
+        }
+        for (q, r) in points.iter().zip(requests) {
+            kept.requests.extend(r.map(|r| ((q.column, q.group), r)));
+        }
+        Some(WideResults {
+            prog: Arc::as_ptr(&doc.prog),
+            lanes,
+            width,
+            cells: points.iter().flat_map(|q| q.cell).copied().collect(),
+            values,
+            failed,
+        })
+    }
+
+    /// The request of `q`'s evaluation: what [`Document::eval_by`] evaluates
+    /// there.
+    fn fill<T: Scalar>(
+        base: &Base<'_>,
+        lanes: &Arc<CellLanes>,
+        inputs: &GroupInputs,
+        request: Option<Request>,
+        q: &WidePoint<'_, T>,
+        held: Option<(&WideResults, usize)>,
+        own: &[f64],
+    ) -> Result<Request, String> {
+        let of = base.inputs.as_ref().map_err(String::clone)?;
+        let mut r = request.unwrap_or_else(|| lanes.empty_request(of, q.cell));
+        r.set_at(of, q.t);
+        r.hold(own);
+        for &(k, i) in &inputs.model {
+            r.set(k, q.u[i].to_f64());
+        }
+        let mut span: Option<(Source, Arc<crate::handed::Values>)> = None;
+        for &(k, key, m, e, place) in &inputs.handed {
+            if span.as_ref().is_none_or(|(of, _)| *of != key) {
+                let v = q.values(key).ok_or(
+                    "the values it is handed were not evaluated at the entry of their span (spec/plan.md §6.14) or solve (§6.13)",
+                )?;
+                span = Some((key, v));
+            }
+            let v = match &span.as_ref().expect("set above").1.vals {
+                Buffers::Whole(vals) => vals[m][e],
+                Buffers::Cells(vals) => match vals[m].get(place) {
+                    Some(&(i, v)) if i == e => v,
+                    _ => return Err("its handed-on values are of other elements".to_string()),
+                },
+            };
+            r.set(k, v);
+        }
+        if let Some((results, lane)) = held {
+            for &(k, at) in &inputs.held {
+                r.set(k, results.value(lane, at));
+            }
+        }
+        Ok(r)
+    }
+}
+
+impl PlannedMap {
+    /// The map's document, when its evaluation in a group's node run is the
+    /// one [`WideDoc::evaluate`] makes.
+    pub(crate) fn wide(&self) -> Option<&PlannedFrozen> {
+        self.params.is_empty().then_some(&self.frozen)
+    }
+}
