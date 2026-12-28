@@ -2478,11 +2478,30 @@ impl<T: Scalar> LeafSpec<T> {
         // (spec/methods.md §16.3, §16.6), with the parameters as the
         // invocation receives them.
         let run_err = |e: String| Error::Unimplemented(format!("leaf {}: {e}", self.id));
+        // A decision's own evaluations: a fault in one is the leaf's error,
+        // not the rates its NaN would give (spec/plan.md §5.4.1).
+        let decide = |t: f64, d: &mut dyn FnMut() -> Result<(), String>| {
+            let (r, fault) = crate::switching::catching_fault(d);
+            if let Some(f) = fault {
+                return Err(Error::Run(format!(
+                    "leaf {}: deciding the sides of its switching surfaces at t = {t:?}: {f}",
+                    self.id
+                )));
+            }
+            r.map_err(run_err)
+        };
         let mut mon: Vec<f64> = Vec::new();
         if let Some(s) = sw {
             b.set_step(t0, t1 - t0);
             s.set_scale(t1 - t0);
-            s.start(u, call.p, t0).map_err(run_err)?;
+            // The decision evaluates the right-hand side, so the held inputs
+            // are taken before it (spec/plan.md §5.4.1); the first step takes
+            // them again at the same state. Inside a split_explicit stage the
+            // node took them (D176).
+            if StageHoldScope::current().is_none() {
+                b.hold_inputs(u, call.p, t0);
+            }
+            decide(t0, &mut || s.start(u, call.p, t0))?;
             mon = s.monitors(u, call.p, t0);
         }
         // After every accepted step (spec/methods.md §16.6): when a monitor
@@ -2498,7 +2517,7 @@ impl<T: Scalar> LeafSpec<T> {
             let end = s.monitors(u, call.p, t);
             if crate::switching::Switched::<T>::crossed(mon, &end) {
                 let before = s.mode.borrow().clone();
-                s.after(mon, &end, u, call.p, t).map_err(run_err)?;
+                decide(t, &mut || s.after(mon, &end, u, call.p, t))?;
                 if *s.mode.borrow() != before {
                     *cache = None;
                 }

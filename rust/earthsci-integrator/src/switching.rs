@@ -1035,6 +1035,37 @@ fn cbrt_eps() -> f64 {
 /// another's switching function: the two are coupled (§16.5).
 const COUPLED: f64 = 1e-6;
 
+thread_local! {
+    /// While the calling thread decides a leaf's sides: the first fault its
+    /// operators met since then.
+    static DECISION_FAULT: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+/// Runs `decide` and returns with its result the first fault an operator met
+/// in it. An operator's own record keeps its first fault of the run, which an
+/// earlier rejected step may have left, so it does not say this.
+pub(crate) fn catching_fault<R>(decide: impl FnOnce() -> R) -> (R, Option<String>) {
+    struct Restore(Option<Option<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECISION_FAULT.set(self.0.take());
+        }
+    }
+    let _restore = Restore(DECISION_FAULT.replace(Some(None)));
+    let r = decide();
+    (r, DECISION_FAULT.take().flatten())
+}
+
+/// Notes `fault` if the calling thread is in [`catching_fault`] and met none
+/// yet.
+pub(crate) fn note_fault(fault: impl FnOnce() -> String) {
+    DECISION_FAULT.with(|c| {
+        if let Some(first) = c.borrow_mut().as_mut() {
+            first.get_or_insert_with(fault);
+        }
+    });
+}
+
 /// Whether the decisions take a state-free surface's rate without its
 /// fields (D266). Only tests turn it off, to compare with the fields'
 /// rates.
