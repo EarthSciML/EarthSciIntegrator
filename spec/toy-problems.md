@@ -154,6 +154,7 @@ A subcycle with `group` and `tolerance` whose leaf reads a regime flag, held ove
 - Index set `cell` (2). States $x$, $x(0) = (0, 0.5)$, $x' = s + r\,\mathrm{on}$ with the observed regime $\mathrm{on} = 1$ where $x > x_c$, else 0 ($s = 1$, $r = 3$, $x_c = 1$), so $x$ rises at 1 until it crosses $x_c$ (at $t = 1$ and $t = 0.5$), then at 4, and $x(2) = (5, 7)$; $y$, $y(0) = 1$, $y' = -k y$, $k = (2, 50)$. The observed $x_r = x / x_c$ is read by no operator. On $[0, 2]$ with `step.dt` 1.
 - Schedule: `subcycle` (id `trials`) over the ROS2 leaf over $x$ and $y$ (`dt` `step`), `group` `["cell"]`, `limits` `[{"max": 0.5}]`, `resolution` `"none"`, `tolerance` `{"reltol": 1e-4, "abstol": 1e-8}`.
 - Case `hold`: `tolerance.hold` `["Box.on"]`. Each trial holds the regime at its first sample, so the substep and both halves of a trial that crosses $x_c$ use one regime: a trial is not rejected for the jump between the regimes, and the cell takes fewer substeps than case `nohold`, $x(2)$ within one substep's change of slope ($0.5 \times 3$) of the exact value; $y$ is the same as without the hold. With BackwardEuler for ROS2 at reltol $10^{-6}$, the order-1 child takes over four times the substeps (D210). With `limits` `[{"max": 1}]`, the first pair of the stiff cell is estimated from $f$ (D211).
+- `tolerance.first_step` (methods.md §18.3), case `hold` with `limits` `[{"max": 1}]`, the macro step: with 1, the limit, the stiff cell's first pair is rejected and shrunk, so it takes more than one pair a macro step; `"1 min"`, above the limit, is the same run and is written to the plan as 60; $10^{-6}$ takes more substeps than 1. $y(2)$ is within $10^{-2}$ relative (plus $10^{-7}$) of $e^{-2k}$ in each, as without the key.
 - An overflowing trial (§18.3), case `hold` with $y' = 10^4 - e^y$, $y(0) = -1000$, `limits` `[{"max": 1}]` and `abstol` $10^6$ for $y$: once $y$ is near 0 the pair over the rest of the step puts a stage where $e^y$ overflows. The trial is rejected, and the run ends with $y(2)$ within $10^{-2}$ of $\ln 10^4$.
 - Case `nohold`: no `hold`; the regime is sampled at every step's start, and the trials that cross the switch are rejected until it falls between substeps, so $x(2)$ is within $10^{-2}$ of the exact value.
 - Refusals (rule 23): `tolerance.hold` naming the state `Box.x` (`subcycle-hold-not-observed`) or the unread observed `Box.xr` (`subcycle-hold-unread`), or `Box.on` in a subcycle over a leaf of `Box.y` alone when only another subcycle's leaf reads it (`subcycle-hold-read-elsewhere`), is `subcycle_hold_invalid` at the entry.
@@ -204,6 +205,15 @@ A solve whose Jacobian drifts slowly through a subcycle and jumps at a located s
 - Schedule: one macro step, a subcycle over the ROS2 leaf of $x$ and $s$ and then the `newton` solve of $z$ (`converged.residual` $10^{-12}$): with `group` and `tolerance`, with `group` under limits, under limits over both cells, and with a fixed `n`.
 - To $t = 4$, with `chord: "subcycle"`: the final $s$ is that with `chord: true` to $10^{-10}$, and each group forms one Jacobian (three under `tolerance`, whose first trial starts with none: its whole substep and each half form one). With `maxiter` 1 every attempt on a kept Jacobian fails, since the residual is linear and only the solve's own Jacobian solves it in one iteration; the attempt taken again succeeds, with the same $s$ and as many Jacobians as `chord: true` forms.
 - To $t = 10$, `tolerance` with `locate` `["Box.poor"]`: one located switch per cell, the same $s$ to $10^{-10}$, and less than half of the Jacobians of `chord: true`.
+
+### 1.23 `scaled_decay`
+
+A named absolute tolerance (spec/run-config.md §4.2): one problem in two units, the second with a scale that differs between levels. The toy `tests/conformance/toys/scaled_decay.esm`; the plan cases `tests/conformance/plans/fixtures/toy_scaled_decay/`.
+
+- Index sets `kind` (2) and `lev` (3). States $y' = e_l - k_s y^2$, $y(0) = 1$, and $x' = e_l/m_l - k_s m_l x^2$, $x(0) = 1/m_l$, over (`kind`, `lev`), with $k = (2, 300)$, $e = (1/2, 1/32, 8)$, $m = (1, 4, 1024)$: $x = y/m$ at all times. The scales are powers of two, so the scaled problem's arithmetic is the unscaled one's exactly.
+- The observed `tol`$_l = a/m_l$ over `lev` alone, $a = 10^{-3}$: the absolute tolerance of $x$ that is $a$ for $y$.
+- Cases, one macro step of 0.5: a `Rosenbrock23` leaf of $y$ with `abstol` $a$ and one of $x$ with `abstol` `Box.tol`, under one controller for the leaf, under one for each cell, and inside a subcycle grouped by `lev` with `limits`; and a subcycle grouped by `lev` with `tolerance` over a `ForwardEuler` leaf.
+- Required: $m_l x$ equals $y$ to rounding, and $x$'s leaf or subcycle accepts and rejects exactly as many steps as $y$'s, in every group and cell. With the number $a$ for $x$, they differ.
 
 ### 1.12 `column_imex` (M4b)
 
@@ -256,7 +266,7 @@ The suites check every output at multiples of 5 of every cell against these exac
 | `invariant` | The problem's invariants hold at every output time to `rtol`. | 2 |
 | `exact_discrete` | The end state equals §1's exact discrete solution to `rtol`. | 2 |
 | `reference` | Output states agree with the `reference` result (§3) to `rtol`, relative to the largest magnitude of each state component over the run. | 2 |
-| `dot_product` | spec/adjoint.md §7.1 for every step, with the frozen-tape tangent. Julia only (D44). | 2 |
+| `dot_product` | spec/adjoint.md §7.1 for every step, with the frozen-tape tangent. Julia and Python; Rust has no tangent (D44). | 2 |
 | `fd_gradient` | spec/adjoint.md §7.2, central differences at the listed `epsilons`. | 2 |
 | `reverse_diff` | Agreement with `SciMLSensitivity.ReverseDiffAdjoint` through OrdinaryDiffEq's same method, with the tape's step sequence imposed (spec/adjoint.md §7.3), to `rtol`; on cases too large for a ReverseDiff tape, and for Kvaerno4, through which ReverseDiffAdjoint returns a zero gradient, ForwardDiff through the same solve (§7.3). Julia only. | 2 |
 | `replay` | Replaying from the start with the tape reproduces every accepted step and the end state bitwise (D10). | 2 |

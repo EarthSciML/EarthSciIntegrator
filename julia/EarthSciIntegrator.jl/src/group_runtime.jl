@@ -259,7 +259,7 @@ function restrict_problems(prob::ToyProblem, keeps::Vector{Vector{Int}})
             prob.name, prob.N, prob.u0, prob.p, prob.pnames, prob.tspan,
             Dict{String, AbstractOperator}(k => o[γ] for (k, o) in ops), maps[γ], prob.variables,
             prob.invariants, prob.exact, prob.stiff, Dict{String, Any}(k => i[γ] for (k, i) in alg),
-            Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits), prob.switching
+            Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits), prob.switching, prob.dims, nothing, nothing, prob.abstols
         )
     end
 end
@@ -311,7 +311,8 @@ spec/methods.md §18, D196): per group, its child restricted to the group,
 its limits at the group, the error elements (the group's elements of the
 states its leaves write) and its leaves' controllers, which are the group's
 own; `after`, `resolution` as an adaptive subcycle's; `tol` the
-`(reltol, abstol per model DOF)` of `tolerance`, or `nothing`; `hold` its
+`(reltol, abstol per model DOF, per group what a named abstol gives of it)`
+of `tolerance`, or `nothing`; `hold` its
 trial-held observeds (D209), `locate` its located regimes (D212) or
 `nothing`, and `order` the child's order ([`_child_order`](@ref), D210).
 """
@@ -323,8 +324,9 @@ mutable struct GroupedSubcycleNode <: Node
     resolution::Any
     keep_chords::Bool
     after::Int
-    tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
+    tol::Union{Nothing, Tuple{Float64, Vector{Float64}, Vector{Any}}}
     reuse_jacobian::Symbol           # tolerance.reuse_jacobian: :off, :start (D219) or :trial (D273)
+    first_step::Union{Nothing, Float64}  # tolerance.first_step (spec/methods.md §18.3): seconds; nothing estimates it
     hold::Vector{String}
     locate::Any                      # a GroupLocate, or nothing
     order::Int
@@ -392,7 +394,8 @@ copies `p` into a buffer for the node and updates its bound entries across
 the groups of the subcycle. A leaf has a separate step buffer because it
 can read the invocation parameters during an attempt. Bound buffers are
 updated between evaluations and are never a macro step's scoped vector
-(D261).
+(D261). The lanes of a batch share the buffers, and each finds its own bound
+entries there whenever it runs ([`keep_bound!`](@ref)).
 Outside a group, or before a subcycle has set up its vectors, it is
 `apply_bindings`.
 """
@@ -409,6 +412,7 @@ function group_bound_params(ctx, id, p, bindings, Δleaf, Δnode, Δmacro; step 
     for (i, kind) in bindings
         q[i] = kind === :leaf ? Δleaf : kind === :node ? Δnode : Δmacro
     end
+    keep_bound!(key, q, (i for (i, _) in bindings))
     return q
 end
 
@@ -445,7 +449,7 @@ end
 
 @noinline function _checked_group_advance!(run, ctx, node, u, ta, tb)
     before = copy(u)
-    out = _advance_node_profiled!(run, ctx, node, u, ta, tb)
+    out = watched_state(() -> _advance_node_profiled!(run, ctx, node, u, ta, tb), before, u)
     # A node over the whole state (no `group`, spec/methods.md §18) has every
     # element among its targets.
     t = node_targets(node)
@@ -528,19 +532,15 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         push!(errdofs, d)
         push!(skipdofs, Int[])
     end
-    tol, hold, locate, reuse = nothing, String[], nothing, :off
+    tol, hold, locate, reuse, first_step = nothing, String[], nothing, :off, nothing
     if haskey(spec, "tolerance")
         t = spec["tolerance"]
         reltol = Float64(get(t, "reltol", 1.0e-3))
         at = get(t, "abstol", 1.0e-6)
-        abstol = fill(at isa Real ? Float64(at) : 1.0e-6, prob.N)
-        if at isa AbstractDict
-            for (name, v) in at
-                abstol[variable_dofs(prob, name)] .= Float64(v)
-            end
-        end
+        abstol, _ = resolve_abstol(prob, at, get(t, "abstol_dims", Dict{String, Any}()), 1:prob.N, "subcycle $id: tolerance")
         any(isempty, errdofs) && throw(ConfigError("subcycle $id: tolerance needs a leaf in its child (D196)"))
-        tol = (reltol, abstol)
+        nameds = Any[nothing for _ in 1:ng]
+        tol = (reltol, abstol, nameds)
         # D213: the states the plan leaves out of the error elements, the
         # run's pure outputs; none when they would be all of them.
         unc = String.(get(t, "uncontrolled", Any[]))
@@ -551,10 +551,25 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
                 isempty(kept) || ((errdofs[γ], skipdofs[γ]) = (kept, Int[j for j in errdofs[γ] if j in out]))
             end
         end
+        # The named entries of `abstol` among each group's error elements.
+        if haskey(t, "abstol_dims")
+            for γ in eachindex(errdofs)
+                _, named = resolve_abstol(prob, at, t["abstol_dims"], errdofs[γ], "subcycle $id: tolerance")
+                named === nothing && continue
+                W = keeps === nothing ? (1:prob.N) : keeps[γ]
+                entries = [(searchsortedfirst(W, d), d, k, e) for (_, d, k, e) in named.at]
+                nameds[γ] = NamedAbstol(named.what, named.docs, named.fdofs, entries, named.variables, named.dims)
+            end
+        end
         hold = String.(get(t, "hold", Any[]))
         rj = get(t, "reuse_jacobian", false)
         reuse = jacobian_reuse_mode(rj)
         reuse === nothing && throw(ConfigError("subcycle $id: tolerance.reuse_jacobian $rj"))
+        if haskey(t, "first_step")
+            f = t["first_step"]
+            f isa Real && !(f isa Bool) && 0 < f < Inf || throw(ConfigError("subcycle $id: tolerance.first_step $f"))
+            first_step = Float64(f)
+        end
         # D219: a Jacobian reused over a trial's start point keeps the order
         # of a W-method only.
         if reuse !== :off
@@ -584,7 +599,7 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
     end
     order = _child_order(kids[1], spec["subcycle"], after, hold)
     return GroupedSubcycleNode(
-        id, kids, probs, lims, res, _needs_chords(kids[1]), after, tol, reuse, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
+        id, kids, probs, lims, res, _needs_chords(kids[1]), after, tol, reuse, first_step, hold, locate, order, errdofs, skipdofs, something(keeps, Vector{Int}[]),
         [Dict{String, ControllerState}() for _ in 1:ng], gcells, 1, zeros(ng)
     )
 end
@@ -601,7 +616,12 @@ struct SharedCellProgram
     cp::Any                          # an EarthSciAST.CellProgram, untyped as PlanDocument's `prog`
     pool::Vector{Any}
     lock::ReentrantLock
+    # The same program built for the calls of a batch of groups, by the
+    # parameters that each may have for itself and the cells per pass, with
+    # its buffers (group_lanes.jl).
+    lanes::Dict{Tuple{Vector{Int}, Vector{Int}}, Vector{Any}}
 end
+SharedCellProgram(cp, pool, lock) = SharedCellProgram(cp, pool, lock, Dict{Tuple{Vector{Int}, Vector{Int}}, Vector{Any}}())
 
 """
 The cell programs over a subcycle's group sets, by program (`nothing` for a
@@ -1144,13 +1164,13 @@ end
 """One substep of the child after its leading solves: the rest of its sequence (with `after`) or the child, over `[a, b]`."""
 function _rest(run, ctx, node::GroupedSubcycleNode, child, history, u, a, b)
     node.after > 0 || return advance_node!(run, ctx, child, u, a, b)
-    return advance_sequence!(run, ctx, child, (node.after + 1):length(child.children), copy(history), u, a, b)
+    return advance_sequence!(run, ctx, child, (node.after + 1):length(child.children), copy(history), u, a, b, 0)
 end
 
 """The leading solves at `a` (with `after`), their sequence history."""
 function _lead(run, ctx, node::GroupedSubcycleNode, child, u, a)
     history = Vector{eltype(u)}[]
-    node.after > 0 && (u = advance_sequence!(run, ctx, child, 1:node.after, history, u, a, a))
+    node.after > 0 && (u = advance_sequence!(run, ctx, child, 1:node.after, history, u, a, a, length(child.children)))
     return u, history
 end
 
@@ -1163,6 +1183,8 @@ function advance!(run::Run, ctx::ExecCtx, node::GroupedSubcycleNode, u, ta::Floa
     profiled = _profile_group(node.id, length(node.children))
     if _groups_concurrent(run, ctx, node)
         u, counts = _advance_groups_threaded!(run, ctx, node, u, ta, tb; profiled)
+    elseif _groups_as_lanes(run, ctx, node)
+        u, counts = _advance_groups_lanes!(run, ctx, node, u, ta, tb; profiled)
     else
         # D278: the groups own one copy of the invocation's state, which
         # their nodes write their targets into, and share their leaves'
@@ -1206,7 +1228,20 @@ from the subcycle's start state and, by rule 23, reads nothing another group
 writes, so the groups are independent work.
 """
 function _groups_concurrent(run, ctx, node::GroupedSubcycleNode)
-    (node.threads > 1 && length(node.children) > 1) || return false
+    return node.threads > 1 && _groups_apart(run, ctx, node)
+end
+
+"""
+Whether the groups of `node` are lanes of a batch (spec/partitioning.md
+§3.5): on one thread, under `tolerance`, with an evaluation at the groups'
+cells, where they could also run on threads.
+"""
+_groups_as_lanes(run, ctx, node::GroupedSubcycleNode) = LANE_CALLS.on && node.tol !== nothing &&
+    all(c -> c !== nothing, node.cells) && _groups_apart(run, ctx, node)
+
+# Whether nothing but the state joins the groups' runs.
+function _groups_apart(run, ctx, node::GroupedSubcycleNode)
+    length(node.children) > 1 || return false
     (ctx.sample === nothing && run.functional === nothing && !run.wrt_u0 && isempty(run.wrt_p)) || return false
     for c in node.children, n in allnodes(c)
         n isa _GROUP_CHILD_NODES || return false
@@ -1268,52 +1303,99 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
                 γ = order[i]
                 γ > failed[] && continue
                 t0 = time_ns()
-                grun = _group_run(run)
-                gtape = Tape()
-                # A leaf counts its steps into the run where it records
-                # on the run's tape (not in a trial's scratch context).
-                ctx.mode.tape === run.tape && (grun.tape = gtape)
-                gctx = ExecCtx(ctx.k, ctx.Δmacro, copy(occ0), ForwardMode(gtape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
-                local group_err = nothing
-                local group_values = nothing
-                # The group's start values, from this task's copy (the start
-                # state itself is read only once, by that copy).
-                W = node.writes[γ]
-                start_values = ut[W]
-                result = nothing
-                try
-                    # The child writes no parameter, so a group's array
-                    # parameters are fixed for its run, as a scoped leaf's
-                    # are: its documents fill their array inputs once per
-                    # forcing set, in a scope of the group's own, instead of
-                    # comparing them at every call under one shared lock.
-                    group = try
-                        task_local_storage(:esi_scoped_array_inputs, ScopedArrayInputs()) do
-                            _run_group(grun, gctx, node, γ, ut, ta, tb, failed; profiled)
-                        end
-                    finally
-                        group_values = ut[W]
-                        ut[W] = start_values
-                    end
-                    (group === nothing || γ > failed[]) && continue
-                    uγ, n = group
-                    result = (values = uγ === ut ? group_values : uγ[node.writes[γ]], n = n)
-                catch e
-                    group_err = e
-                    Threads.atomic_min!(failed, γ)
+                # The child writes no parameter, so a group's array
+                # parameters are fixed for its run, as a scoped leaf's
+                # are: its documents fill their array inputs once per
+                # forcing set, in a scope of the group's own, instead of
+                # comparing them at every call under one shared lock.
+                results[γ] = task_local_storage(:esi_scoped_array_inputs, ScopedArrayInputs()) do
+                    _group_result(run, ctx, node, γ, ut, ta, tb, occ0, failed, profiled)
                 end
-                results[γ] = (; result, tape = gtape, occ = gctx.occ, err = group_err, grun.accepted, grun.rejected, grun.nf, grun.pending_outputs)
                 node.costs[γ] = (time_ns() - t0) / 1.0e9
             end
         end
     end
     foreach(wait, tasks)
+    return _merge_groups!(run, ctx, node, u, results, occ0, failed[])
+end
+
+"""
+Group `γ`'s run with its own counters, tape and occurrence counters, on the
+state `ut` that it shares with other groups: what it leaves for
+[`_merge_groups!`](@ref), its failure included; `nothing` when an earlier
+group failed. Its elements of `ut` are put back.
+"""
+function _group_result(run, ctx, node::GroupedSubcycleNode, γ, ut, ta, tb, occ0, failed, profiled)
+    grun = _group_run(run)
+    gtape = Tape()
+    # A leaf counts its steps into the run where it records on the run's tape
+    # (not in a trial's scratch context).
+    ctx.mode.tape === run.tape && (grun.tape = gtape)
+    gctx = ExecCtx(ctx.k, ctx.Δmacro, copy(occ0), ForwardMode(gtape, node.controllers[γ]), ctx.increment_params, ctx.sample, ctx.min_map_time)
+    group_err = nothing
+    group_values = nothing
+    # The group's start values, from this copy (the start state itself is
+    # read only once, by that copy).
+    W = node.writes[γ]
+    start_values = ut[W]
+    result = nothing
+    try
+        group = try
+            _run_group(grun, gctx, node, γ, ut, ta, tb, failed; profiled)
+        finally
+            group_values = ut[W]
+            ut[W] = start_values
+        end
+        (group === nothing || γ > failed[]) && return nothing
+        uγ, n = group
+        result = (values = uγ === ut ? group_values : uγ[W], n = n)
+    catch e
+        group_err = CapturedException(e, catch_backtrace())
+        Threads.atomic_min!(failed, γ)
+    end
+    return (; result, tape = gtape, occ = gctx.occ, err = group_err, grun.accepted, grun.rejected, grun.nf, grun.pending_outputs)
+end
+
+"""
+    _advance_groups_lanes!(run, ctx, node, u, ta, tb; profiled = nothing) -> (u, counts)
+
+The groups of `node` over `[ta, tb]` as the lanes of one batch
+([`run_lanes`](@ref)), in one model state, merged as groups on threads are.
+"""
+function _advance_groups_lanes!(run, ctx, node::GroupedSubcycleNode, u, ta, tb; profiled = nothing)
+    G = length(node.children)
+    occ0 = copy(ctx.occ)
+    results = Vector{Any}(nothing, G)
+    failed = Threads.Atomic{Int}(G + 1)
+    bound = Set{Int}(i for n in allnodes(node.children[1]) if hasproperty(n, :bindings) for (i, _) in n.bindings)
+    ut = copy(u)
+    # The lanes run one at a time, so one copy of the parameters serves them.
+    params = Dict{Tuple{String, Bool}, Tuple{Any, Any}}()
+    # One scope for the batch: the groups have the same array parameters.
+    task_local_storage(:esi_scoped_array_inputs, ScopedArrayInputs()) do
+        run_lanes(G, bound, node.cells[1].programs) do γ
+            tls = task_local_storage()
+            # Each lane keeps its own profile counters and LU scratch matrix.
+            for k in (:esi_profile_solves, :esi_profile_leaves, :esi_sparse_block_work)
+                delete!(tls, k)
+            end
+            tls[:esi_group_params] = params
+            results[γ] = _group_result(run, ctx, node, γ, ut, ta, tb, occ0, failed, profiled)
+        end
+    end
+    return _merge_groups!(run, ctx, node, u, results, occ0, failed[])
+end
+
+# The groups' results in group order: the state, the substeps of each, and the
+# statistics, tape records and occurrence counters of `run` and `ctx`; the
+# first failure is thrown.
+function _merge_groups!(run, ctx, node::GroupedSubcycleNode, u, results, occ0, first_failed)
+    G = length(node.children)
     out = copy(u)
     counts = Int[]
     shift = Dict{String, Int}()
     tape = ctx.mode.tape
     merge_err = nothing
-    first_failed = failed[]
     for γ in 1:min(G, first_failed)
         r = results[γ]
         if r.result !== nothing
@@ -1323,7 +1405,7 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
         for rec in r.tape.records
             push!(tape, _shift_path(rec, shift))
         end
-        γ == first_failed && (merge_err = _shift_failure(r.err, shift))
+        γ == first_failed && (merge_err = (_shift_failure(r.err.ex, shift), r.err))
         for (id, c) in r.occ
             shift[id] = get(shift, id, 0) + c - get(occ0, id, 0)
         end
@@ -1335,7 +1417,15 @@ function _advance_groups_threaded!(run, ctx, node::GroupedSubcycleNode, u, ta, t
     for (id, d) in shift
         ctx.occ[id] = get(occ0, id, 0) + d
     end
-    first_failed <= G && throw(merge_err)
+    if first_failed <= G
+        # The group's own failure, with the stack it was raised on as its cause.
+        err, raised = merge_err
+        try
+            throw(raised)
+        catch
+            throw(err)
+        end
+    end
     return out, counts
 end
 
@@ -1406,11 +1496,11 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
 end
 
 """
-    _first_pair(run, ctx, child, u, p, a, hmax, tol, order) -> h
+    _first_pair(run, ctx, child, u, p, a, hmax, W, tol, order) -> h
 
 The size of a group's first step-doubling pair (spec/methods.md §18.3,
 D211): the first step of spec/methods.md §9 over the error elements
-`tol.dofs`, with the subcycle's tolerances and the child's `order`, its
+`W[tol.dofs]`, with the subcycle's tolerances and the child's `order`, its
 right-hand side the sum of the child's leaves' at the model state with
 only the error elements changed, each leaf's other states, held inputs and
 frozen operators taken at `u` and its parameters bound for a node of Δ
@@ -1418,7 +1508,7 @@ frozen operators taken at `u` and its parameters bound for a node of Δ
 here, relative to the interval. An estimate that is not finite, or too small
 to halve, gives `hmax`.
 """
-function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
+function _first_pair(run, ctx, child, u, p, a, hmax, W, tol, order)
     leaves = [l for l in allnodes(child) if l isa LeafNode]
     # The estimate's states are the leaves' DOFs `D`, ascending: its
     # right-hand side reads and writes no other element of the model state,
@@ -1427,7 +1517,7 @@ function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
     D = any(l -> l.state === nothing, leaves) ? collect(1:length(u)) :
         sort!(unique!(reduce(vcat, (l.state.dofs for l in leaves))))
     at(dofs) = Int[searchsortedfirst(D, j) for j in dofs]
-    tolD = Tolerances(tol.reltol, tol.abstol[D], at(tol.dofs))
+    tolD = Tolerances(tol.reltol, tol.abstol[searchsortedfirst.(Ref(W), D)], at(W[tol.dofs]))
     return with_held_inputs() do
         evals = map(leaves) do leaf
             step = any(b -> b.second === :leaf, leaf.bindings)

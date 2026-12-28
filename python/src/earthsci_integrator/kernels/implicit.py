@@ -37,6 +37,8 @@ class ImplicitResult(NamedTuple):
     """The first check that failed in the step's evaluations, if any."""
     stages: jax.Array | None = None
     """[stages, states]: the state of each stage of a singly diagonally implicit method."""
+    change: jax.Array | None = None
+    """The change of the state in a linearized step."""
 
 
 class PreviousStep(NamedTuple):
@@ -129,6 +131,8 @@ class _Attempt:
             newton_solves=self.work.newton_solves + needed,
             newton_iterations=self.work.newton_iterations + made.iterations,
         )
+        if newton.correct is not None:
+            return newton.correct(f, self.linear, stage, made.z)
         return made.z
 
     def result(self, u: jax.Array, error: jax.Array | None = None) -> ImplicitResult:
@@ -271,4 +275,5 @@ def linearized_step(
     """
     attempt = _Attempt(linear, u, t, h, theta, kept)
     slope = add_up([attempt.evaluate(part, u, t) for part in parts])
-    return attempt.result(u + attempt.solve(slope / theta))
+    change = attempt.solve(slope / theta)
+    return attempt.result(u + change)._replace(change=change)

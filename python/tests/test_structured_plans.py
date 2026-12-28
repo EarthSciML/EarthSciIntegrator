@@ -18,14 +18,17 @@ import pytest
 from earthsci_integrator import load_plan, run
 from earthsci_integrator.kernels.linear import (
     BandedLU,
+    DecoupledSolver,
     ReducedBlockLU,
     StaticBlockLU,
     make_solver,
     shifted,
 )
+from earthsci_integrator.problem import StateVariable
 from earthsci_integrator.program.context import build_context
+from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.linearization import build_linearization
-from earthsci_integrator.program.storage import in_cells
+from earthsci_integrator.program.storage import _number_along, in_cells
 from earthsci_integrator.schedule import LeafNode, LinsolveSpec, walk
 from plain_linear import rounding
 from planner import needs_compiler
@@ -46,14 +49,13 @@ def objects(value):
 def loaded(directory, name, kind=None):
     """Load a golden plan, with another `linsolve` if `kind` is given.
 
-    Leaves choose one step for all cells and run no operator frozen, whatever the plan says,
-    because this runtime has neither another scope nor frozen operators.
+    Leaves choose one step for all cells, whatever the plan says, because this runtime has no
+    other scope.
     """
     copied = directory / f"{name.replace('/', '-')}-{kind}"
     shutil.copytree(PLANS / "fixtures" / f"{name}.golden", copied)
     raw = json.loads((copied / "plan.json").read_text())
     for each in objects(raw["schedule"]):
-        each.pop("frozen", None)
         if "dt_scope" in each:
             each["dt_scope"] = "global"
         if "linsolve" in each and kind is not None:
@@ -68,10 +70,9 @@ def implicit_leaf(spec):
         for node in walk(spec.config.schedule)
         if isinstance(node, LeafNode) and node.linsolve is not None
     )
-    operators = [spec.problem.operators[name] for name in node.operators]
-    positions = np.unique(np.concatenate([operator.writes for operator in operators]))
+    context = build_context(spec)
     names = node.operators if node.imex is None else node.imex.implicit
-    return build_linearization(node, build_context(spec), positions, names)
+    return build_linearization(node, context, context.positions(node), names)
 
 
 def solve(linearization, problem, b, sigma=20.0):
@@ -81,7 +82,9 @@ def solve(linearization, problem, b, sigma=20.0):
 
     @jax.jit
     def program(b):
-        linear = linearization.at_step(lambda x: u.at[positions].set(x), jnp.asarray(problem.p), ())
+        linear = linearization.at_step(
+            lambda x: u.at[positions].set(x), jnp.asarray(problem.p), ForcingEpochs(())
+        )
         jacobian = linear.jac(u[positions], jnp.float64(problem.tspan[0])).value
         factors, usable = linear.factor(jacobian, sigma)
         x, y = linear.solve(factors, b), linear.solver.solve_transposed(factors, b)
@@ -117,10 +120,13 @@ CASES = [
 def test_the_solutions_of_a_plans_systems(name, kind, solver, tmp_path, rng):
     spec, dense = loaded(tmp_path, name, kind), loaded(tmp_path, name, "dense_lu")
     linearization = implicit_leaf(spec)
+    own = linearization.solver
+    if isinstance(own, DecoupledSolver):  # some states are advanced by frozen operators alone
+        own = own.solver
     if isinstance(solver, BandedLU):
-        assert linearization.solver.solver == solver
+        assert own.solver == solver
     else:
-        assert isinstance(linearization.solver, solver)
+        assert isinstance(own, solver)
     b = rng.normal(size=linearization.layout.positions.size)
     _, x, y = solve(linearization, spec.problem, b)
     jacobian, _, _ = solve(implicit_leaf(dense), spec.problem, b)
@@ -166,3 +172,9 @@ def test_a_run_of_a_plan_agrees_with_a_dense_one(name, kind, tmp_path):
     assert (found.accepted, found.rejected) == (dense.accepted, dense.rejected)
     largest = np.max(np.abs(dense.states[-1]))
     np.testing.assert_allclose(found.states[-1], dense.states[-1], rtol=0, atol=1e-10 * largest)
+
+
+def test_a_scalar_state_has_one_element_along_no_dimension():
+    """A leaf stored by columns can have one, as a state of the border or to be refused."""
+    state = StateVariable(name="pool", offset=3, shape=(), index_sets=())
+    assert _number_along(state, []).tolist() == [0]

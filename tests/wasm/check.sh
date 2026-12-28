@@ -2,8 +2,11 @@
 # CI (Linux): plans with grouped subcycles run under WebAssembly (Node) as
 # natively (D248). `lockstep_boxes` is a grouped subcycle whose groups run in
 # lock-step batches (D232); `toy_subcycle_groups` (the planner fixture's
-# `limits` case) one whose groups run alone. Each plan is run under
-# WebAssembly by tools/wasm-replay/run.sh, with the requests of
+# `limits` case) one whose groups run alone. The `group_limits` case of
+# `toy_scaled_decay` names a model value as its leaf's absolute tolerance.
+# `lifted_steps` is a lifted plan
+# whose cells take other parameters at each macro step (D306). Each plan is run
+# under WebAssembly by tools/wasm-replay/run.sh, with the requests of
 # tests/wasm/<case>/requests.jsonl, and natively by
 # `run_plan --serve --threads 1` with the same requests twice: with the C
 # library's math functions, and with those WebAssembly links, Rust's port of
@@ -68,6 +71,10 @@ ln -sfn missing.json "$lockstep_plan/saved-results/state.json"
 check lockstep_boxes "$lockstep_plan" "$root/tests/wasm/lockstep_boxes/requests.jsonl" Box.r
 check toy_subcycle_groups "$root/tests/conformance/plans/fixtures/toy_subcycle_groups/limits.golden" \
     "$root/tests/wasm/toy_subcycle_groups/requests.jsonl" Box.s
+check toy_scaled_decay "$root/tests/conformance/plans/fixtures/toy_scaled_decay/group_limits.golden" \
+    "$root/tests/wasm/toy_scaled_decay/requests.jsonl" Box.m
+"$target/$out/examples/plan_one" "$root/tests/wasm/lifted_steps/run.json" "$work/lifted_steps/plan"
+check lifted_steps "$work/lifted_steps/plan" "$root/tests/wasm/lifted_steps/requests.jsonl" Column.profile
 
 check_collision() {
     local name=$1

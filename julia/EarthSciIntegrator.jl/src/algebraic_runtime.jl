@@ -2546,7 +2546,9 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
         init = run.u0[info.dofs]
         warm = node.warm_start === :initial ? init : Float64.(u[info.dofs])
         o = _profile_in_solve(node.id) do
-            run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id, cells = node.cells, take = node.take[])
+            in_lane_solve() do
+                run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id, cells = node.cells, take = node.take[])
+            end
         end
         o.ok || throw(RunFailure("SolveFailure", "solve node $(node.id) ($path) did not converge at t = $ta"))
         # Each target's values at the elements the node writes (spec/tape.md
@@ -2906,8 +2908,14 @@ end
 # ---------------------------------------------------------------------------
 # A relax node's documents at cells (spec/methods.md §15.9, D190)
 
-"""The cells one batch of an evaluation at cells holds (D190)."""
-const RELAX_CELL_CHUNK = 16
+"""
+The most cells one call of a relax node's documents evaluates (D190), read
+when the node is built. It never changes a value: a cell's results do not
+depend on the cells it is evaluated with. More cells share the work a call
+does ahead of its cells and make longer vector loops, but also need more
+scratch: on the chemistry column 64 was faster than 16, 128 and 512.
+"""
+const RELAX_BATCH_CELLS = Ref(64)
 
 """
     CellReads
@@ -3081,11 +3089,12 @@ function relax_cells(op, info::AlgebraicInfo, sets::Vector{String})
         return nothing
     # D245: a frozen residual document that gives the residual serves both.
     one = _one_document(Any[op], F, Float64[])
+    chunk = RELAX_BATCH_CELLS[]
     rcp, fcp, bcp = try
         (
-            one ? nothing : EarthSciAST.cell_program(op.rhs.prog, sets; chunk = RELAX_CELL_CHUNK),
-            EarthSciAST.cell_program(F.observeds.prog, sets; chunk = RELAX_CELL_CHUNK),
-            one ? EarthSciAST.cell_program(F.resid.prog, sets; chunk = RELAX_CELL_CHUNK) : nothing,
+            one ? nothing : EarthSciAST.cell_program(op.rhs.prog, sets; chunk),
+            EarthSciAST.cell_program(F.observeds.prog, sets; chunk),
+            one ? EarthSciAST.cell_program(F.resid.prog, sets; chunk) : nothing,
         )
     catch err
         err isa EarthSciAST.EarthSciASTError || rethrow()

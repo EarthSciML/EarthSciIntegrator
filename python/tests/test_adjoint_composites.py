@@ -15,7 +15,7 @@ from exact_operators import cell_problem
 from hand_built import leaf, with_operators
 from plain_adjoint import Reset, assert_gradient_is_right, differentiating, with_products
 from plain_run import spec_of
-from recorded_runs import CLIPS, TIGHT, sequence
+from recorded_runs import BLOCKS, CLIPS, TIGHT, sequence
 
 CELLS = 5
 LOOSE = replace(TIGHT, reltol=1e-4, abstol=1e-6)
@@ -31,6 +31,10 @@ def chemistry(node_id="chemistry", **options):
 
 def chosen(alg, **options):
     return {"alg": alg, "dt": None, "control": LOOSE, **options}
+
+
+def solved(alg):
+    return {"alg": alg, "dt": 0.04, "linsolve": BLOCKS}
 
 
 def reset(node_id="reset"):
@@ -54,6 +58,11 @@ SCHEDULES = {
     "subcycle, chosen steps": sequence(subcycle(chemistry(**chosen("BS3")), 2), transport()),
     "map": sequence(chemistry(alg="SSPRK104"), reset(), transport()),
     "map before and after": sequence(reset("first"), chemistry(alg="Heun"), reset("last")),
+    "implicit chemistry": sequence(transport(alg="SSPRK43"), chemistry(**solved("Rodas4"))),
+    "implicit strang": strang(
+        subcycle(transport(alg="Heun"), 2), chemistry(**solved("Kvaerno3")), reset()
+    ),
+    "implicit in halves": strang(chemistry(**solved("TRBDF2")), transport()),
     "everything": strang(
         subcycle(sequence(transport(alg="SSPRK43"), reset()), 2),
         chemistry(**chosen("Tsit5")),
@@ -83,9 +92,9 @@ def test_schedules(schedule, over):
     assert not masks or (len(masks) > 1 and any(0 < sum(mask) < CELLS for mask in masks))
 
 
-@pytest.mark.parametrize("schedule", ["strang of three", "everything"])
+@pytest.mark.parametrize("schedule", ["strang of three", "implicit strang", "everything"])
 def test_a_schedule_whose_large_operators_are_compiled_once(schedule):
-    """The replay runs the children of a strang node in a loop, and the reverse does not."""
+    """The replay and the reverse run the children of a strang node in a loop."""
     spec = run_of(SCHEDULES[schedule])
     spec = replace(spec, options=replace(spec.options, compile_size="loop"))
     assert_gradient_is_right(spec)

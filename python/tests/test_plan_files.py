@@ -17,17 +17,23 @@ from earthsci_integrator import ConfigError, UnsupportedError, load_plan
 from earthsci_integrator.kernels.linear import DIRECT_SOLVERS
 from earthsci_integrator.parse_schedule import require_supported, schema_problem
 from earthsci_integrator.plan import KNOWN_ENTRIES, load_plan_files
+from earthsci_integrator.program.linearization import SOLVE_LINSOLVES
 from earthsci_integrator.schedule import (
     Control,
     CoupledNode,
+    EveryNode,
     ImexPartition,
     LeafNode,
     MapNode,
+    Newton,
     PrecisionRoles,
+    PseudoTransient,
     SequenceNode,
+    SolveNode,
     StepOptions,
     StrangNode,
     SubcycleNode,
+    names_a_value,
     walk,
 )
 from earthsci_integrator.tableau import tableau
@@ -117,25 +123,35 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     def runs(node):
         match node:
             case LeafNode():
-                clips = node.domain.on_violation == "clip" and not node.is_adaptive
                 stages = node.domain.check_stages and tableau(node.alg).family != "rosenbrock"
-                bounded = node.domain.nonnegative and (clips or stages)
-                extras = node.frozen or node.freeze or bounded
+                bounded = node.domain.nonnegative and stages
+                named = names_a_value(node.control.abstol)
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
                 direct = node.linsolve is None or (
                     node.linsolve.kind in DIRECT_SOLVERS and node.jacobian == "symbolic"
                 )
                 double = config.precision[node.id] == PrecisionRoles()
-                return direct and double and not scoped and not extras
+                return direct and double and not scoped and not bounded and not named
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
-                return node.n is not None and not node.group and node.tolerance is None
+                tolerance = node.tolerance
+                located = tolerance is not None and tolerance.locate
+                named = tolerance is not None and names_a_value(tolerance.abstol)
+                return not node.group and not located and not named
+            case EveryNode():
+                return node.hold == "none"
+            case SolveNode():
+                iteration, linsolve = node.method.iteration, node.method.linsolve
+                exact = not (isinstance(iteration, Newton) and iteration.inexact)
+                if isinstance(iteration, PseudoTransient) and iteration.step_limit:
+                    return False
+                return exact and (linsolve is None or linsolve.kind in SOLVE_LINSOLVES)
             case _:
                 return False
 
     stopped = [node.id for node in walk(config.schedule) if not runs(node)]
-    if not stopped and not (config.step.limits or config.output or config.restart):
+    if not stopped and not (config.output or config.restart):
         require_supported(config)
         return
     with pytest.raises(UnsupportedError) as error:
