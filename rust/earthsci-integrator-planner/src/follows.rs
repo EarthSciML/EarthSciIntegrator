@@ -25,6 +25,9 @@ pub struct Follows {
     pub outputs: BTreeMap<String, usize>,
     /// Each input such a value reads, with the step that evaluates it.
     pub inputs: BTreeMap<String, usize>,
+    /// The inputs a value the host reads takes that do not follow the host's
+    /// state: no step gives them, so the cells hold them.
+    pub steady: BTreeSet<String>,
     /// The inputs whose value reads the time or a state the cells advance,
     /// itself or through other values and inputs, with one such name.
     pub unsteady: BTreeMap<String, String>,
@@ -207,12 +210,19 @@ impl Follows {
                 todo.extend(readers.get(&item).into_iter().flatten().cloned());
             }
         }
+        let mut steady = BTreeSet::new();
         for item in outputs {
+            let read = search.across(&item).into_iter();
+            steady.extend(
+                read.filter(|r| !search.follows.contains(r))
+                    .map(|r| r.name().clone()),
+            );
             if search.follows.contains(&item) {
                 search.place(&item)?;
             }
         }
         let mut found = Follows {
+            steady,
             unsteady: search.unsteady(&readers),
             ..Follows::default()
         };
@@ -387,7 +397,7 @@ impl Planned {
 
     /// The inputs of `lift` that a cell reads in its own pieces: in a document
     /// of this plan, the cell's, in a node of its schedule, or in a start
-    /// value. The steps of [`Follows`] alone read the others.
+    /// value. The values the host reads take the others.
     pub(crate) fn held_inputs(&self, lift: &Lift) -> BTreeSet<String> {
         let names: BTreeSet<String> = lift.inputs.keys().cloned().collect();
         let mut held: BTreeSet<String> = (self.documents_reading(&names).into_values())

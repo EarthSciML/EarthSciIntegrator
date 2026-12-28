@@ -518,3 +518,42 @@ fn data_that_only_the_cells_take_is_listed_for_the_run() {
     let e = refused(&doc, &rc);
     assert!(e.contains(codes::FORCING_WITHOUT_SCALE), "{e}");
 }
+
+/// A state that the host shares with the cells has a start in the host's
+/// documents, which build only with one.
+#[test]
+fn a_shared_state_without_a_start_has_one_in_the_documents_of_the_host() {
+    let mut cell = column();
+    let state = cell["models"]["Column"]["variables"]["a"].as_object_mut();
+    state.unwrap().remove("default");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("recorded-lift-host/no-start");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, v) in [
+        ("column.esm", &cell),
+        ("host.esm", &transported(4)),
+        ("run.json", &transported_run_config()),
+    ] {
+        std::fs::write(dir.join(name), v.to_string()).unwrap();
+    }
+    let planned = plan(&dir.join("run.json"), &Options::default(), &AstDiffBands);
+    let files = planned.unwrap().files().unwrap();
+    let mut hosts = 0;
+    let of_host = |n: &str| n.starts_with("derived/host.") && n.ends_with(".esm");
+    for (name, bytes) in files.iter().filter(|(n, _)| of_host(n)) {
+        let doc: Value = serde_json::from_slice(bytes).unwrap();
+        let a = &doc["models"]["Column"]["variables"]["a"];
+        if a["type"] != "unknown" {
+            continue;
+        }
+        hosts += 1;
+        assert_eq!(a["default"], json!(0.0), "{name}");
+        for (x, v) in doc["models"]["Column_each"]["variables"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(v["default"], json!(0.0), "{name}: {x}");
+        }
+    }
+    assert!(hosts > 0);
+}

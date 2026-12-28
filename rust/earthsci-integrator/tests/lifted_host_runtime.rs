@@ -1230,6 +1230,51 @@ fn values_that_follow_the_host_have_the_bits_of_the_written_form() {
     compare_of("physics-late", &column, &doc, physics_run_config);
 }
 
+/// A constant of the wind, spread over the columns or not, that only values
+/// which the wind reads of the cells take: `G` follows the wind's state, and
+/// `C` reads nothing else, so no step gives the constant. The cell's default
+/// is another number. The first node of the host reads both, before any piece
+/// of the cells has run: the cells have their inputs from the start.
+#[test]
+fn a_constant_that_only_values_for_the_host_read_reaches_the_cells() {
+    let mut column = physics_column();
+    let phys = &mut column["models"]["Phys"];
+    let input = json!({"type": "parameter", "default": 1.0});
+    phys["variables"]["gain"] = input.clone();
+    phys["variables"]["one"] = input;
+    phys["variables"]["C"] = json!({"type": "unknown", "shape": ["lev"]});
+    let equations = phys["equations"].as_array_mut().unwrap();
+    let g = equations.iter_mut().find(|e| e["lhs"] == "G").unwrap();
+    g["rhs"]["expr"] = op("*", json!(["gain", g["rhs"]["expr"]]));
+    equations.push(json!({"lhs": "C", "rhs": over(&["lev"], &[], op("*", json!(["one", "k"])))}));
+    let mut doc = physics_host(4, 3);
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["g0"] = json!({"type": "parameter", "default": 3.0});
+    wind["variables"]["gain_xy"] = json!({"type": "unknown", "shape": ["x", "y"]});
+    wind["variables"]["c"] = wind["variables"]["K"].clone();
+    let equations = wind["equations"].as_array_mut().unwrap();
+    equations.push(json!({"lhs": "gain_xy", "rhs": over(&["x", "y"], &[], json!("g0"))}));
+    let v = equations.iter_mut().find(|e| e["lhs"] == "V_set").unwrap();
+    v["rhs"] = op("+", json!([v["rhs"], op("*", json!([0.1, "c"]))]));
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    for (from, to) in [
+        ("Wind.gain_xy", "Phys.gain"),
+        ("Wind.gain_xy", "Phys.one"),
+        ("Phys.C", "Wind.c"),
+    ] {
+        coupling.push(
+            json!({"type": "variable_map", "from": from, "to": to, "transform": "param_to_var"}),
+        );
+    }
+    compare_of("physics-constant", &column, &doc, physics_run_config);
+    let files = planned_of("physics-constant", &column, &doc, &physics_run_config(true)).unwrap();
+    let plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+    let inputs = &plan["lifts"][0]["inputs"]["parameters"];
+    for name in ["Phys.gain", "Phys.one"] {
+        assert!(inputs[name].is_object(), "{name} in {inputs}");
+    }
+}
+
 /// The plan says which steps each document takes and where it is evaluated.
 #[test]
 fn the_plan_gives_the_steps_of_the_values_that_follow_the_host() {

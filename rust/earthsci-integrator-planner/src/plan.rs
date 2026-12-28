@@ -743,7 +743,8 @@ fn plan_read(
             ));
         }
     }
-    let held = planned.held_inputs(&lift);
+    let mut held = planned.held_inputs(&lift);
+    held.extend(follows.steady.iter().cloned());
     std::sync::Arc::make_mut(&mut lift).hold(held, &follows)?;
     planned.model.lift = Some(lift.clone());
     if let Some(doc) = lift.inputs_document(&planned.model) {
@@ -757,7 +758,7 @@ fn plan_read(
     }
     host.check_following(&follows, &rc)?;
     let reads = host.documents_reading(&lift.host.following);
-    let mut following = lift.following(&planned.model, &follows, &reads);
+    let mut following = lift.following(&planned.model, &follows, &reads)?;
     for (side, documents) in [
         (
             &mut host,

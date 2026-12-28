@@ -140,6 +140,7 @@ pub(crate) fn take_cell(
     let lifted = cell.components.iter().cloned().collect();
     let mapped = crate::sides::sources_of_host_maps(rc, &lifted);
     let outputs = declare_outputs(&mut flat, &cell, &mapped)?;
+    declare_starts(&mut flat, &cell);
     let mut host = read(file, flat)?;
     host.of_cells = outputs.iter().cloned().collect();
     let shared = host
@@ -225,6 +226,21 @@ fn declare_outputs(
         flat.parameters.insert(x.clone(), var);
     }
     Ok(outputs)
+}
+
+/// Gives a default to every state that the host shares with the cells and that
+/// nothing starts, and to a state that stands for several of them: the cells
+/// give the values when a run starts, and without a default the host's
+/// documents do not build (esm-spec §11.4).
+fn declare_starts(flat: &mut FlattenedSystem, cell: &earthsci_ast::LiftedCell) {
+    let started: BTreeSet<&String> = flat.field_ics.iter().map(|(x, _)| x).collect();
+    let stands_for = |name: &String| flat.applied.iter().any(|a| a.state == *name);
+    for (name, var) in &mut flat.state_variables {
+        let of_cells = cell.variables.contains_key(name) || stands_for(name);
+        if of_cells && var.default.is_none() && !started.contains(name) {
+            var.default = serde_json::from_value(json!(0.0)).ok();
+        }
+    }
 }
 
 fn extent(host: &ModelInfo, axis: &str) -> Result<i64> {
@@ -685,7 +701,7 @@ impl Lift {
         cell: &ModelInfo,
         follows: &Follows,
         reads: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Option<Following> {
+    ) -> Result<Option<Following>> {
         let mut reads = reads.clone();
         let (_, late) = self.inputs_by_source();
         if !late.is_empty() {
@@ -697,9 +713,20 @@ impl Lift {
         }
         let mut steps: Vec<Step> = Vec::new();
         let mut documents = Map::new();
+        let of_cell = crate::kept::observed_reads(cell);
         for (path, read) in &reads {
             let mut of = Vec::new();
+            let mut given = self.held.clone().unwrap_or_default();
             for step in follows.steps(read) {
+                // An input that nothing gives would keep the cell's default.
+                given.extend(step.inputs.iter().cloned());
+                let names = Self::closure(step.outputs.iter().cloned(), &of_cell);
+                let missing = |n: &&String| self.inputs.contains_key(*n) && !given.contains(*n);
+                if let Some(name) = names.iter().find(missing) {
+                    return Err(PlanError::Internal(format!(
+                        "a run would leave the coupled input {name} at the cell's default: a value that {path} reads takes it, and nothing in the plan gives it"
+                    )));
+                }
                 let place = steps.iter().position(|s| *s == step);
                 of.push(place.unwrap_or_else(|| {
                     steps.push(step);
@@ -711,7 +738,7 @@ impl Lift {
             }
         }
         if documents.is_empty() && late.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut found = Following {
             entry: Value::Null,
@@ -752,7 +779,7 @@ impl Lift {
             let doc = self.sources_document(cell, "lift.1.late_inputs", late.iter());
             found.host.push((LATE_INPUTS_DOCUMENT.into(), doc));
         }
-        Some(found)
+        Ok(Some(found))
     }
 }
 
