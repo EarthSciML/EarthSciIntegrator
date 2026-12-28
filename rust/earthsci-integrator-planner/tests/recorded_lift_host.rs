@@ -278,3 +278,16 @@ fn what_crosses_the_lift_otherwise_is_refused() {
         }
     }
 }
+
+#[test]
+fn keywords_and_ids_are_not_operator_references() {
+    let mut rc = run_config();
+    rc["operators"]["leaf"] = rc["operators"]
+        .as_object_mut()
+        .unwrap()
+        .remove("wind")
+        .unwrap();
+    rc["schedule"]["sequence"][0] = leaf("leaf");
+    rc["schedule"]["sequence"][2]["id"] = json!("in");
+    files("keywords", &host(2), &rc);
+}

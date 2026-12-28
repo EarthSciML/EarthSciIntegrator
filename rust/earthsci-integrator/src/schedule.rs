@@ -4771,7 +4771,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             params: (!inc.read[i].is_empty()).then(|| {
                 let mut p = self.p.to_vec();
                 for &(param, source, slot) in &inc.read[i] {
-                    p[param] = history[source][slot];
+                    // History ends just before i and starts at the piece boundary.
+                    let start = i - history.len();
+                    p[param] = history[source - start][slot];
                 }
                 p
             }),
@@ -8759,8 +8761,8 @@ fn walk_columns<T: Scalar>(
     };
     let _profiled = crate::profile::node(node.id());
     let increments = increments.as_ref();
-    // A history holds one entry per child, those before the range empty.
-    let mut histories = vec![vec![Vec::new(); range.start]; lanes.len()];
+    // Only sequences with increments retain entries for the children in this piece.
+    let mut histories = vec![Vec::new(); if increments.is_some() { lanes.len() } else { 0 }];
     let children = &children[..range.end];
     let mut next = range.start;
     while next < children.len() {
@@ -8770,23 +8772,27 @@ fn walk_columns<T: Scalar>(
         if alone > 0 || !matches!(child, SNode::Sequence { .. }) {
             next += alone.max(1);
             each_lane(lanes, |c, ex, u| {
-                (i..next).try_for_each(|i| {
-                    ex.exec_child(children, increments, i, &mut histories[c], u, t0, t1)
-                })
+                let mut empty = Vec::new();
+                let history = histories.get_mut(c).unwrap_or(&mut empty);
+                (i..next)
+                    .try_for_each(|i| ex.exec_child(children, increments, i, history, u, t0, t1))
             })?;
             continue;
         }
         next += 1;
         let mut entries = Vec::with_capacity(lanes.len());
         each_lane(lanes, |c, ex, u| {
-            entries.push(ex.enter_child(children, increments, i, &histories[c], u, t0)?);
+            let history = histories.get(c).map_or(&[][..], Vec::as_slice);
+            entries.push(ex.enter_child(children, increments, i, history, u, t0)?);
             Ok(())
         })?;
         walk_columns(child, 0..child.children(), lanes, t0, t1)?;
         let mut entries = entries.into_iter();
         each_lane(lanes, |c, ex, u| {
             let entry = entries.next().expect("an entry per lane");
-            ex.leave_child(children, increments, i, &mut histories[c], u, entry, Ok(()))
+            let mut empty = Vec::new();
+            let history = histories.get_mut(c).unwrap_or(&mut empty);
+            ex.leave_child(children, increments, i, history, u, entry, Ok(()))
         })?;
     }
     Ok(())

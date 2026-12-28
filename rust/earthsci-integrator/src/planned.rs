@@ -6890,6 +6890,12 @@ fn load_plan_impl<T: Scalar>(
             .map_err(|e| refuse(&h.node, &h.document, e))?;
         aux_programs.insert(h.document.as_str(), prog);
     }
+    for path in part.map_or(&[][..], |p| p.crossings) {
+        let prog = files
+            .build_slot_program(path, tspan, &forcing, &mut slots)
+            .map_err(|e| refuse(path, path, e))?;
+        aux_programs.insert(path.as_str(), prog);
+    }
     let mut invariant_programs = BTreeMap::new();
     for (op, (_, path)) in &invariant_docs {
         let prog = files
@@ -8052,7 +8058,7 @@ fn load_plan_impl<T: Scalar>(
             &[],
             path,
             None,
-            None,
+            aux_programs.remove(path.as_str()),
             &[],
             None,
         )?;

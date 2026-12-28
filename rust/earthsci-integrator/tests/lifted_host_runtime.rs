@@ -536,22 +536,28 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
         e["rhs"]["expr"] = op("+", json!([expr, op("index", json!(["F", 1, "i"]))]));
         e["rhs"]["args"] = json!(["T", "F"]);
     };
-    let equations = wind["equations"].as_array_mut().unwrap();
-    warmed(&mut equations[1]);
+    let mut crossing = doc.clone();
+    crossing["models"]["Wind"]["equations"][2]["rhs"] = over(
+        &["x", "y", "lev"],
+        &["F"],
+        op("index", json!(["F", 1, "i"])),
+    );
+    warmed(&mut doc["models"]["Wind"]["equations"][1]);
     let start = 82799.5;
     let run = |case: &str, column: &Value, recorded: bool| -> Result<(States, Vec<f64>), String> {
-        let mut rc = run_config(By::Coupling, recorded);
+        let (doc, by) = if case == "crossing" {
+            (&crossing, By::Maps)
+        } else {
+            (&doc, By::Coupling)
+        };
+        let mut rc = run_config(by, recorded);
         rc["time"] = json!({"start": start, "duration": 1});
         rc["step"]["hit"] = json!(["forcing_refresh"]);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("lifted-host/data-{case}-{recorded}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, v) in [
-            ("column.esm", column),
-            ("host.esm", &doc),
-            ("run.json", &rc),
-        ] {
+        for (name, v) in [("column.esm", column), ("host.esm", doc), ("run.json", &rc)] {
             std::fs::write(dir.join(name), v.to_string()).unwrap();
         }
         plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
@@ -589,6 +595,10 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
             ))
         }
     };
+    let (want, refreshes) = run("crossing", &column(), false).unwrap();
+    assert!(refreshes.contains(&82800.0));
+    assert_eq!(run("crossing", &column(), true).unwrap().0, want);
+
     let (want, refreshes) = run("plain", &column(), false).unwrap();
     assert!(refreshes.contains(&82800.0), "{refreshes:?}");
     assert_eq!(run("plain", &column(), true).unwrap().0, want);
@@ -828,10 +838,66 @@ mod streams {
             }
             rc["step"]["hit"] = json!(["output"]);
             rc["output"] = json!({"saveat": 0.5, "sinks": [
-                {"path": "out.zarr", "group": "all", "saveat": 0.1}
+                {"path": "out.zarr", "group": "all", "saveat": 0.1},
+                {"path": "out.zarr", "group": "sparse", "saveat": 0.25}
             ]});
             rc
         };
         written_and_recorded("alone", &doc, rc, 5);
     }
+}
+
+#[test]
+fn only_the_crossing_reads_the_supplied_array() {
+    let mut col = column();
+    col["models"]["Column"]["equations"][1]["rhs"] = op("*", json!([0.5, "a_in"]));
+    compare_of("array-crossing", &col, &host(3, 2), |recorded| {
+        run_config(By::Maps, recorded)
+    });
+}
+
+#[test]
+fn streaming_keeps_neither_output_history() {
+    let files = planned_of(
+        "streaming",
+        &column(),
+        &host(2, 1),
+        &run_config(By::Maps, true),
+    )
+    .unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    let inputs = spec.step_inputs(&[]).unwrap();
+    let mut saved = 0;
+    let run = spec
+        .run_with(
+            &inputs,
+            |_, _| Ok(()),
+            |_, _, _| {
+                saved += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(saved, 3 * spec.cells());
+    assert!(run.outputs.is_empty() && run.host_outputs.is_empty());
+}
+
+#[test]
+fn increments_in_a_later_piece_use_its_own_history() {
+    compare_of(
+        "later-increment",
+        &shared_column(),
+        &shared_host(2, 0, true),
+        |recorded| {
+            let mut rc = shared_run_config(recorded, whole("db"));
+            rc["passes"] = json!({"handed_observeds": false});
+            let sequence = rc["schedule"]["sequence"].as_array_mut().unwrap();
+            sequence.swap(1, 6);
+            sequence[5]["id"] = json!("later");
+            sequence[6]["uses_increment"] =
+                json!([{"from":"later","states":{"Column.gain":"Column.e"}}]);
+            rc
+        },
+    );
 }

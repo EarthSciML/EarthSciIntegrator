@@ -620,7 +620,7 @@ fn plan_read(
 ) -> Result<Planned> {
     use crate::sides::{Piece, Side};
     let Some(mut lift) = info.lift.clone().filter(|l| l.has_host()) else {
-        return plan_side(rc, info, options, bands, Vec::new());
+        return plan_side(rc, info, options, bands, Vec::new(), BTreeSet::new());
     };
     lift.check_outputs(&info)?;
     let owners = |model: &ModelInfo| -> BTreeSet<String> {
@@ -652,12 +652,25 @@ fn plan_read(
             .filter(|c| *c > 0)
             .collect()
     };
+    let sources = |side| {
+        split
+            .pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Map(m) if m.from == side => Some(m.map.values()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect()
+    };
     let mut host = plan_side(
         host_config,
         lift.host.clone(),
         options,
         bands,
         cuts(Side::Host),
+        sources(Side::Host),
     )?;
     lift.check_set(&crate::kept::changeable_parameters(
         &host.model,
@@ -669,7 +682,14 @@ fn plan_read(
     // `ic` equations read, which its plan has found (§4.1, §6.3).
     std::sync::Arc::make_mut(&mut lift).host.used = host.model.used.clone();
     info.lift = Some(lift.clone());
-    let mut planned = plan_side(cell_config, info, options, bands, cuts(Side::Cell(0)))?;
+    let mut planned = plan_side(
+        cell_config,
+        info,
+        options,
+        bands,
+        cuts(Side::Cell(0)),
+        sources(Side::Cell(0)),
+    )?;
     for piece in &split.pieces {
         let Piece::Map(crossing) = piece else {
             continue;
@@ -711,6 +731,7 @@ fn plan_side(
     options: &Options,
     bands: &dyn BandSource,
     cuts: Vec<usize>,
+    crossing_sources: BTreeSet<String>,
 ) -> Result<Planned> {
     trace("model read and flattened");
     // §4 step 8: the axes, then the time.
@@ -725,7 +746,7 @@ fn plan_side(
     // The used data-fed parameters (§4.1) include reads by both kinds of
     // operator and by initial conditions. Derived documents, including
     // probes, use this set for their declarations (§6.3).
-    info.set_used(terms.iter().map(|t| &t.names));
+    info.set_used(terms.iter().map(|t| &t.names).chain([&crossing_sources]));
     if !info.data_fed.is_empty() {
         let root = schedule::tree(&rc, &info, &BTreeMap::new());
         let limit_forcing = schedule::limit_forcing(&root, &rc, &info);
