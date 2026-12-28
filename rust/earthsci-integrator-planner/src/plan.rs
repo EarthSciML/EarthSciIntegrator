@@ -1821,6 +1821,10 @@ fn plan_side(
     for l in schedule::observed_limits(&planned.schedule, &planned.run_config) {
         observed.push(("limit", l.clone(), vec![l]));
     }
+    // §6.8: each named absolute tolerance's.
+    for v in crate::abstol::names(&planned.schedule) {
+        observed.push(("abstol", v.clone(), vec![v]));
+    }
     for (kind, o, obs) in observed {
         let extra: Vec<(String, Value, Value)> = obs
             .iter()
@@ -2257,6 +2261,30 @@ fn check_group_coupling(planned: &Planned, term_bands: &[Vec<BandEntry>]) -> Res
                 bands,
                 row_shapes,
             });
+        }
+        // The named absolute tolerances: the subcycle's own, then its child's
+        // leaves'. A name's document is over its own index sets, so a value
+        // without a group set reads a written state only at every group.
+        for c in std::iter::once(n).chain(child.leaves()) {
+            let mut seen = BTreeSet::new();
+            for (pointer, _, v) in crate::abstol::named(c) {
+                if !seen.insert(v) {
+                    continue;
+                }
+                let bands = match observed_doc("abstol", v) {
+                    Some(b) => doc_bands(b, &format!("the absolute tolerance {v}'s document"))?,
+                    None => vec![],
+                };
+                let row_shapes = BTreeMap::from([(
+                    crate::algebraic::frozen_state(1),
+                    crate::abstol::value_shape(info, v),
+                )]);
+                deps.push(Dependence {
+                    pointer,
+                    bands,
+                    row_shapes,
+                });
+            }
         }
         check_coupling(n.id(), &group, &written, &deps, info)?;
     }

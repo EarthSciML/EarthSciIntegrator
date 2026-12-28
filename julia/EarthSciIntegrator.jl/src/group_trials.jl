@@ -59,8 +59,6 @@ mutable struct TrialLane
     const group::Int
     const child::Node
     const W::Vector{Int}
-    # Over the model state, and over `W`.
-    const tol::Tolerances
     const tolW::Tolerances
     const frozen::Vector{Any}
     const kept::Union{Nothing, KeptChords}
@@ -111,17 +109,16 @@ mutable struct TrialLane
 end
 
 function TrialLane(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, kept)
-    child, (reltol, abstol) = node.children[γ], node.tol
-    tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
+    child, (reltol, abstol, nameds) = node.children[γ], node.tol
     # Without `group` the child may write anywhere, and `W` is every element.
     W = isempty(node.writes) ? collect(eachindex(u)) : node.writes[γ]
     posW = Dict(d => i for (i, d) in enumerate(W))
     inW(dofs) = Int[get(() -> throw(ArgumentError("subcycle $(node.id): error element $d is not written by group $γ")), posW, d) for d in dofs]
-    tolW = Tolerances(reltol, abstol[W], inW(tol.dofs), nothing, inW(tol.skipped))
+    tolW = Tolerances(reltol, abstol[W], inW(node.errdofs[γ]), nothing, inW(node.skipdofs[γ]), nameds[γ])
     frozen = collect(Any, Iterators.flatten(values(frozen_operators(run, allnodes(child)))))
     y = u[W]
     return TrialLane(
-        Trials(ta, tb, node.order, node.locate !== nothing), run, ctx, node, γ, child, W, tol, tolW, frozen, kept,
+        Trials(ta, tb, node.order, node.locate !== nothing), run, ctx, node, γ, child, W, tolW, frozen, kept,
         u, y, nothing, node.locate === nothing ? nothing : locate_masks(node.locate), nothing, nothing, nothing, nothing,
         ctx, u, nothing, nothing, nothing, nothing, nothing, y, NaN, (0, 0), 0, nothing,
         nothing, nothing, nothing, 0, 0, 0, 0, nothing
@@ -390,12 +387,15 @@ function _start_trial!(l::TrialLane)
     end
     p = _params(run, l.ctx.mode)
     lim = first(limit_value(node.probs[l.group], node.limits[l.group], _place!(l, y), p, a))
+    if l.tolW.named !== nothing
+        fill_named!(l.tolW, _place!(l, y), p, a)
+    end
     # Estimate the first pair after the leading nodes unless configured.
     first_trial = needs_first_pair(l.control)
     pair = NaN
     if first_trial
         most = trial_room(l.control, lim)
-        pair = node.first_step === nothing ? _first_pair(run, l.ctx, l.child, _place!(l, y), p, a, most, l.tol, node.order) :
+        pair = node.first_step === nothing ? _first_pair(run, l.ctx, l.child, _place!(l, y), p, a, most, l.W, l.tolW, node.order) :
             _first_pair_size(a, min(node.first_step, most), most)
     end
     l.start = TrialStart(

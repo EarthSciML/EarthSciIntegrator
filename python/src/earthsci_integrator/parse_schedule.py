@@ -80,6 +80,7 @@ from .schedule import (
     Underrelax,
     UnderrelaxFrozen,
     children,
+    names_a_value,
     walk,
 )
 from .tableau import tableau
@@ -258,7 +259,9 @@ class _Reader:
 
     def tolerance(self, raw: Json, path: str) -> SubcycleTolerance:
         given: dict[str, Any] = {
-            key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
+            key: tuple(value) if isinstance(value, list) else value
+            for key, value in raw.items()
+            if key != "abstol_dims"  # Where a named abstol repeats; `abstol` still names it.
         }
         if "first_step" in raw:
             given["first_step"] = self.seconds(raw, "first_step", path)
@@ -972,6 +975,11 @@ _NOT_SUPPORTED: tuple[
         "a subcycle with tolerance.reuse_jacobian 'trial'",
         lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
     ),
+    (
+        SubcycleNode,
+        "an abstol that names a model value",
+        lambda node, _: node.tolerance is not None and names_a_value(node.tolerance.abstol),
+    ),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
     *((SolveNode, construct, _applies(test)) for construct, test in UNSUPPORTED_OPTIONS),
@@ -989,6 +997,11 @@ _NOT_SUPPORTED: tuple[
         LeafNode,
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
         lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
+    ),
+    (
+        LeafNode,
+        "an abstol that names a model value",
+        lambda leaf, _: names_a_value(leaf.control.abstol),
     ),
     (
         LeafNode,

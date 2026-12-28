@@ -12,6 +12,7 @@ EarthSciIntegrator.GROUP_WRITE_CHECK[] = true
             "planner.jl",
             "planner_fixtures.jl",
             "map_limit_runtime.jl",
+            "named_abstol_runtime.jl",
             "subcycle_groups_runtime.jl",
             "held_outside_group_runtime.jl",
             "tolerance_trials_runtime.jl",

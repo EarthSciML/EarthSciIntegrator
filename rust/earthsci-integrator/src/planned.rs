@@ -5682,6 +5682,7 @@ pub(crate) fn set_document_threads<T: Scalar>(problem: &ToyProblem<T>, threads: 
     let frozen = problem
         .limits
         .values()
+        .chain(problem.abstols.values())
         .chain(problem.switching.values())
         .chain(
             problem
@@ -6997,7 +6998,7 @@ fn load_plan_impl<T: Scalar>(
     // spec/plan.md §4.1, D193) has its slot, and so its records.
     let mut aux_programs = BTreeMap::new();
     for ((name, kind), path) in &docs {
-        if kind != "limit" && kind != "map" && kind != "switching" {
+        if !matches!(kind.as_str(), "limit" | "abstol" | "map" | "switching") {
             continue;
         }
         let prog = files
@@ -8032,16 +8033,18 @@ fn load_plan_impl<T: Scalar>(
         }
         state_dofs.insert(name.clone(), r.collect());
     }
-    // §6.8 (D132): the map operators and the observed step limits, each a
+    // §6.8 (D132): the map operators, the observed step limits and the named
+    // absolute tolerances, each a
     // document built as a frozen residual document.
     let mut maps: Vec<Arc<dyn crate::operator::MapOperator<T>>> = Vec::new();
     let mut limits: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
+    let mut abstols: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
     // §6.10 (D212): each subcycle's switching document, of its located
     // regimes and then their switching functions.
     let mut switching: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
     let mut observed: Vec<(&(String, String), &String)> = docs
         .iter()
-        .filter(|((_, k), _)| k == "map" || k == "limit" || k == "switching")
+        .filter(|((_, k), _)| matches!(k.as_str(), "map" | "limit" | "abstol" | "switching"))
         .collect();
     observed.sort();
     for ((o, kind), path) in observed {
@@ -8102,6 +8105,13 @@ fn load_plan_impl<T: Scalar>(
         }
         if kind == "switching" {
             switching.insert(o.clone(), Arc::new(f));
+            continue;
+        }
+        if kind == "abstol" {
+            if f.fdofs.len() != 1 {
+                return Err(refuse(o, path, "an abstol document evaluates one value"));
+            }
+            abstols.insert(o.clone(), Arc::new(f));
             continue;
         }
         if kind == "map" {
@@ -8271,6 +8281,7 @@ fn load_plan_impl<T: Scalar>(
         extents: m.dofs.states.clone(),
         algebraic,
         limits,
+        abstols,
         switching,
         handed,
         shapes: m.shapes,
@@ -9911,6 +9922,29 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
                 .map(|s| s.iter().map(|&k| du[k]).collect())
                 .collect()
         })
+    }
+
+    /// Gather only the requested elements of the first frozen value.
+    fn selected_values(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        _n: usize,
+        p: &[f64],
+        t: f64,
+        elements: &[usize],
+    ) -> Result<Vec<f64>, String> {
+        self.eval_by(x, p, t, |du| {
+            let slots = self.fslots.first().map(Vec::as_slice).unwrap_or_default();
+            elements
+                .iter()
+                .map(|&e| {
+                    slots
+                        .get(e)
+                        .map(|&k| du[k])
+                        .ok_or_else(|| format!("missing frozen element {e}"))
+                })
+                .collect()
+        })?
     }
 
     fn limit_value(

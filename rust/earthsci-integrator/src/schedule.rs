@@ -184,6 +184,9 @@ pub struct GroupRun {
     /// pure outputs the plan names (D213), with their `abstol`.
     pub err: Vec<usize>,
     pub abstol: Vec<f64>,
+    /// What a named `tolerance.abstol` gives of `abstol`, evaluated at each
+    /// trial's start (spec/run-config.md §4.2).
+    pub named_abstol: Option<Arc<crate::abstol::NamedAbstol>>,
     /// The group's DOFs of the pure outputs left out of `err` (D213): not
     /// in the norm, but a non-finite value there rejects the trial.
     pub skipped: Vec<usize>,
@@ -1718,14 +1721,14 @@ impl<T: Scalar> Schedule<T> {
                         return Err(Error::Config(format!("subcycle {id}: tolerance.hold {v}")))
                     }
                 };
-                let abstol: Vec<f64> = match tol.get("abstol") {
-                    Some(serde_json::Value::Object(m)) => pb
-                        .variables
-                        .iter()
-                        .map(|v| m.get(v).and_then(|x| x.as_f64()).unwrap_or(1e-6))
-                        .collect(),
-                    _ => vec![num("abstol", 1e-6)?; pb.n],
-                };
+                let abstol = tol.get("abstol").cloned();
+                let dims: Option<BTreeMap<String, Vec<usize>>> = tol
+                    .get("abstol_dims")
+                    .map(|d| serde_json::from_value(d.clone()))
+                    .transpose()
+                    .map_err(|e| {
+                        Error::Config(format!("subcycle {id}: tolerance.abstol_dims: {e}"))
+                    })?;
                 // D212: the located regimes, their switching document and
                 // the regime of each switching function.
                 let names = |k: &str| -> Result<Vec<String>, Error> {
@@ -1793,11 +1796,11 @@ impl<T: Scalar> Schedule<T> {
                 }
                 (
                     Some((reltol, hold, locate, reuse_jacobian, first_step)),
-                    abstol,
+                    Some((abstol, dims)),
                     uncontrolled,
                 )
             }
-            None => (None, Vec::new(), Vec::new()),
+            None => (None, None, Vec::new()),
         };
         let mut groups = Vec::with_capacity(members.len());
         for (g, member) in members.into_iter().enumerate() {
@@ -1832,10 +1835,15 @@ impl<T: Scalar> Schedule<T> {
                     .into_iter()
                     .partition(|&j| uncontrolled.contains(&pb.variables[j]));
             }
-            let abstol = if abstol.is_empty() {
-                Vec::new()
-            } else {
-                err.iter().map(|&j| abstol[j]).collect()
+            let (abstol, named_abstol) = match &abstol {
+                Some((a, dims)) => crate::abstol::resolve(
+                    a.as_ref(),
+                    dims.as_ref(),
+                    pb,
+                    &err,
+                    &format!("subcycle {id}: tolerance"),
+                )?,
+                None => (Vec::new(), None),
             };
             let writes = self.group_writes(&child);
             groups.push(GroupRun {
@@ -1843,6 +1851,7 @@ impl<T: Scalar> Schedule<T> {
                 cells: Arc::from(cells[g].clone()),
                 err,
                 abstol,
+                named_abstol,
                 skipped,
                 leaves,
                 writes,
@@ -2657,7 +2666,7 @@ fn build_leaf_at<T: Scalar>(
 
     let ctl = l.control.clone().unwrap_or_default();
     // Tolerances over the leaf's state vector.
-    let (mut tol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb, &dofs)?;
+    let (mut tol, named_abstol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb, &dofs)?;
     // D213: the states the plan leaves out of the leaf's error norm, its
     // pure outputs; none when that would leave none in it.
     if let Some(names) = ctl.uncontrolled.as_ref().filter(|v| !v.is_empty()) {
@@ -2834,6 +2843,7 @@ fn build_leaf_at<T: Scalar>(
         ros_end_value: end_value,
         dt_mode,
         tol,
+        named_abstol,
         controller,
         dt0,
         dtmin,
@@ -3426,6 +3436,7 @@ fn scope_plan<T: Scalar>(
         )));
     }
     // Per-species tolerances and domain: equal over a species' cells.
+    // A named one's entries (`named`) are set per cell at each invocation.
     let mut abstol = Vec::with_capacity(n);
     for i in 0..n {
         let a = x.tol.abstol[i * ncells];
@@ -4009,7 +4020,14 @@ fn static_block_pattern<T: Scalar>(
     }
 }
 
-type ControlParts = (Tolerances, ControllerKind, Option<f64>, f64, Option<f64>);
+type ControlParts = (
+    Tolerances,
+    Option<Arc<crate::abstol::NamedAbstol>>,
+    ControllerKind,
+    Option<f64>,
+    f64,
+    Option<f64>,
+);
 
 /// Reads `control`. Defaults where the run config omits a key are
 /// DiffEqBase's: `reltol = 1e-3`, `abstol = 1e-6`.
@@ -4021,37 +4039,13 @@ fn control<T: Scalar>(
     dofs: &[usize],
 ) -> Result<ControlParts, Error> {
     let reltol = c.reltol.unwrap_or(1e-3);
-    let mut abstol = vec![1e-6; dofs.len()];
-    match &c.abstol {
-        None => {}
-        Some(v) if v.is_number() => abstol = vec![v.as_f64().unwrap(); dofs.len()],
-        Some(serde_json::Value::Object(m)) => {
-            for (name, val) in m {
-                val.as_f64().ok_or_else(|| {
-                    Error::Config(format!("leaf {id}: abstol for {name} is not a number"))
-                })?;
-                // The plan's layout indexes its states by name. The
-                // hand-written toys do not have that index.
-                if pb
-                    .extents
-                    .get(name)
-                    .is_none_or(|(j, _)| pb.variables.get(*j) != Some(name))
-                    && !pb.variables.iter().any(|v| v == name)
-                {
-                    return Err(Error::Config(format!(
-                        "{name:?} is not a variable of {}",
-                        pb.name
-                    )));
-                }
-            }
-            for (a, &j) in abstol.iter_mut().zip(dofs) {
-                if let Some(x) = m.get(&pb.variables[j]).and_then(serde_json::Value::as_f64) {
-                    *a = x;
-                }
-            }
-        }
-        Some(v) => return Err(Error::Config(format!("leaf {id}: abstol {v}"))),
-    }
+    let (abstol, named) = crate::abstol::resolve(
+        c.abstol.as_ref(),
+        c.abstol_dims.as_ref(),
+        pb,
+        dofs,
+        &format!("leaf {id}"),
+    )?;
     let kind = match c.controller.as_deref() {
         None | Some("auto") | Some("PI") => ControllerKind::PI,
         Some("I") => ControllerKind::I,
@@ -4066,6 +4060,7 @@ fn control<T: Scalar>(
     let dur = |v: &Option<serde_json::Value>| v.as_ref().map(parse_duration).transpose();
     Ok((
         Tolerances::new(abstol, reltol),
+        named,
         kind,
         dur(&c.dt0)?,
         dur(&c.dtmin)?.unwrap_or(0.0),
@@ -4448,6 +4443,7 @@ pub(crate) fn fixed_parameters<T: Scalar>(
             problem
                 .limits
                 .iter()
+                .chain(&problem.abstols)
                 .map(|(name, limit)| (name.as_str(), limit.fixed_parameters())),
         )
 }
@@ -5038,6 +5034,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         };
         // D310: a trial's solves start with the matrices its start holds.
         let chords = crate::kept_chord::KeptChordScope::enter();
+        let gr_tol = Tolerances::new(gr.abstol.clone(), reltol);
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
@@ -5077,6 +5074,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 Some(s) => s.limit_at(u, &self.p, a, g)?.0,
                 None => f64::INFINITY,
             };
+            // The tolerances of the trials from here (spec/run-config.md
+            // §4.2): a repeated trial starts from the same state.
+            let scales = crate::abstol::NamedAbstol::at(
+                gr.named_abstol.as_deref(),
+                &gr_tol,
+                &|j| u[j].to_f64(),
+                u.len(),
+                &self.p,
+                a,
+                &|j| self.sched.leaves[gr.leaves[0]].dof_names.describe(j),
+            )?;
             let y: Vec<T> = own(u);
             // A trial's error leaves `u` at the trial's start, as it was.
             macro_rules! tr {
@@ -5111,7 +5119,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let most = lim.min(t1 - a);
                 proposal = match tol.first_step {
                     Some(h) => first_pair_size(a, h.min(most), most),
-                    None => self.first_pair(gr, u, a, most, reltol, tol.order),
+                    None => self.first_pair(gr, u, a, most, &scales, tol.order),
                 };
             }
             let mut h = proposal.min(lim).min(t1 - a);
@@ -5177,7 +5185,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     None => f64::NAN,
                     Some(v) if !err_at.is_empty() => {
                         let mut sum = 0.0;
-                        for (&j, &at) in err_at.iter().zip(&gr.abstol) {
+                        for (&j, &at) in err_at.iter().zip(&scales.abstol) {
                             let (u0, v1, v2) = (y[j].to_f64(), v[j].to_f64(), fine[j].to_f64());
                             let sc = at + reltol * u0.abs().max(v2.abs());
                             let r = (v2 - v1) / sc;
@@ -5681,7 +5689,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         u: &mut [T],
         a: f64,
         hmax: f64,
-        reltol: f64,
+        tol: &Tolerances,
         order: u32,
     ) -> f64 {
         let sched = self.sched;
@@ -5695,13 +5703,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             .iter()
             .map(|&k| sched.leaves[k].estimate_rhs(&model, p, a, hmax, self.macro_dt))
             .collect();
-        let tol = Tolerances::new(gr.abstol.clone(), reltol);
         let inp = InitDtInput {
             u0: &u0,
             t0: a,
             dtmin: 0.0,
             dtmax: hmax,
-            tol: &tol,
+            tol,
             order,
             small: 1e-6 * hmax,
         };
@@ -7575,6 +7582,7 @@ impl<T: Scalar> RunSpec<T> {
                 problem
                     .limits
                     .values()
+                    .chain(problem.abstols.values())
                     .chain(problem.switching.values())
                     .flat_map(|doc| doc.forcing_refresh_times().iter().copied()),
             )
@@ -9311,8 +9319,12 @@ mod tests {
         assert_eq!(tol.abstol, [1e-5]);
         for (entries, want) in [
             (
+                serde_json::json!({"y": true}),
+                "abstol for y is not a number or a name",
+            ),
+            (
                 serde_json::json!({"y": "bad"}),
-                "abstol for y is not a number",
+                "the absolute tolerance bad has no document",
             ),
             (serde_json::json!({"unknown": 1e-4}), "is not a variable"),
         ] {

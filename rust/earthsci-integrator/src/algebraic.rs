@@ -80,6 +80,28 @@ pub trait FrozenEval: Send + Sync {
         let xs: Vec<f64> = (0..n).map(x).collect();
         self.values(&xs, p, t)
     }
+    /// Gather only the requested elements of the first frozen value.
+    fn selected_values(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        n: usize,
+        p: &[f64],
+        t: f64,
+        elements: &[usize],
+    ) -> Result<Vec<f64>, String> {
+        let values = self.values_by(x, n, p, t)?;
+        let slots = values.first().map(Vec::as_slice).unwrap_or_default();
+        elements
+            .iter()
+            .map(|&e| {
+                slots
+                    .get(e)
+                    .copied()
+                    .ok_or_else(|| format!("missing frozen element {e}"))
+            })
+            .collect()
+    }
+
     /// A step limit's value (spec/run-config.md §3.4): the first frozen
     /// observed at the model state read through `x`, of length `n`, at its
     /// only element or else at its element `g` (a grouped subcycle's group),

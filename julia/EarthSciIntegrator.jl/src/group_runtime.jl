@@ -259,7 +259,7 @@ function restrict_problems(prob::ToyProblem, keeps::Vector{Vector{Int}})
             prob.name, prob.N, prob.u0, prob.p, prob.pnames, prob.tspan,
             Dict{String, AbstractOperator}(k => o[γ] for (k, o) in ops), maps[γ], prob.variables,
             prob.invariants, prob.exact, prob.stiff, Dict{String, Any}(k => i[γ] for (k, i) in alg),
-            Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits), prob.switching
+            Dict{String, Any}(k => GroupLimit(l, γ, n) for (k, l) in prob.limits), prob.switching, prob.dims, nothing, nothing, prob.abstols
         )
     end
 end
@@ -311,7 +311,8 @@ spec/methods.md §18, D196): per group, its child restricted to the group,
 its limits at the group, the error elements (the group's elements of the
 states its leaves write) and its leaves' controllers, which are the group's
 own; `after`, `resolution` as an adaptive subcycle's; `tol` the
-`(reltol, abstol per model DOF)` of `tolerance`, or `nothing`; `hold` its
+`(reltol, abstol per model DOF, per group what a named abstol gives of it)`
+of `tolerance`, or `nothing`; `hold` its
 trial-held observeds (D209), `locate` its located regimes (D212) or
 `nothing`, and `order` the child's order ([`_child_order`](@ref), D210).
 """
@@ -323,7 +324,7 @@ mutable struct GroupedSubcycleNode <: Node
     resolution::Any
     keep_chords::Bool
     after::Int
-    tol::Union{Nothing, Tuple{Float64, Vector{Float64}}}
+    tol::Union{Nothing, Tuple{Float64, Vector{Float64}, Vector{Any}}}
     reuse_jacobian::Symbol           # tolerance.reuse_jacobian: :off, :start (D219) or :trial (D273)
     first_step::Union{Nothing, Float64}  # tolerance.first_step (spec/methods.md §18.3): seconds; nothing estimates it
     hold::Vector{String}
@@ -534,14 +535,10 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
         t = spec["tolerance"]
         reltol = Float64(get(t, "reltol", 1.0e-3))
         at = get(t, "abstol", 1.0e-6)
-        abstol = fill(at isa Real ? Float64(at) : 1.0e-6, prob.N)
-        if at isa AbstractDict
-            for (name, v) in at
-                abstol[variable_dofs(prob, name)] .= Float64(v)
-            end
-        end
+        abstol, _ = resolve_abstol(prob, at, get(t, "abstol_dims", Dict{String, Any}()), 1:prob.N, "subcycle $id: tolerance")
         any(isempty, errdofs) && throw(ConfigError("subcycle $id: tolerance needs a leaf in its child (D196)"))
-        tol = (reltol, abstol)
+        nameds = Any[nothing for _ in 1:ng]
+        tol = (reltol, abstol, nameds)
         # D213: the states the plan leaves out of the error elements, the
         # run's pure outputs; none when they would be all of them.
         unc = String.(get(t, "uncontrolled", Any[]))
@@ -550,6 +547,16 @@ function build_grouped_subcycle(spec::AbstractDict, prob::ToyProblem, id::String
             for γ in eachindex(errdofs)
                 kept = Int[j for j in errdofs[γ] if !(j in out)]
                 isempty(kept) || ((errdofs[γ], skipdofs[γ]) = (kept, Int[j for j in errdofs[γ] if j in out]))
+            end
+        end
+        # The named entries of `abstol` among each group's error elements.
+        if haskey(t, "abstol_dims")
+            for γ in eachindex(errdofs)
+                _, named = resolve_abstol(prob, at, t["abstol_dims"], errdofs[γ], "subcycle $id: tolerance")
+                named === nothing && continue
+                W = keeps === nothing ? (1:prob.N) : keeps[γ]
+                entries = [(searchsortedfirst(W, d), d, k, e) for (_, d, k, e) in named.at]
+                nameds[γ] = NamedAbstol(named.what, named.docs, named.fdofs, entries, named.variables, named.dims)
             end
         end
         hold = String.(get(t, "hold", Any[]))
@@ -1403,11 +1410,11 @@ function _group_limits!(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, prof
 end
 
 """
-    _first_pair(run, ctx, child, u, p, a, hmax, tol, order) -> h
+    _first_pair(run, ctx, child, u, p, a, hmax, W, tol, order) -> h
 
 The size of a group's first step-doubling pair (spec/methods.md §18.3,
 D211): the first step of spec/methods.md §9 over the error elements
-`tol.dofs`, with the subcycle's tolerances and the child's `order`, its
+`W[tol.dofs]`, with the subcycle's tolerances and the child's `order`, its
 right-hand side the sum of the child's leaves' at the model state with
 only the error elements changed, each leaf's other states, held inputs and
 frozen operators taken at `u` and its parameters bound for a node of Δ
@@ -1415,7 +1422,7 @@ frozen operators taken at `u` and its parameters bound for a node of Δ
 here, relative to the interval. An estimate that is not finite, or too small
 to halve, gives `hmax`.
 """
-function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
+function _first_pair(run, ctx, child, u, p, a, hmax, W, tol, order)
     leaves = [l for l in allnodes(child) if l isa LeafNode]
     # The estimate's states are the leaves' DOFs `D`, ascending: its
     # right-hand side reads and writes no other element of the model state,
@@ -1424,7 +1431,7 @@ function _first_pair(run, ctx, child, u, p, a, hmax, tol, order)
     D = any(l -> l.state === nothing, leaves) ? collect(1:length(u)) :
         sort!(unique!(reduce(vcat, (l.state.dofs for l in leaves))))
     at(dofs) = Int[searchsortedfirst(D, j) for j in dofs]
-    tolD = Tolerances(tol.reltol, tol.abstol[D], at(tol.dofs))
+    tolD = Tolerances(tol.reltol, tol.abstol[searchsortedfirst.(Ref(W), D)], at(W[tol.dofs]))
     return with_held_inputs() do
         evals = map(leaves) do leaf
             step = any(b -> b.second === :leaf, leaf.bindings)
