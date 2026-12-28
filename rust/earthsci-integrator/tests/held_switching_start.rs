@@ -259,3 +259,45 @@ fn a_retry_that_leaves_out_a_firing_decides_the_side_again() {
     let got = fwd.outputs.last().unwrap().1[at["S.c"]];
     assert!((got - 2.5).abs() <= 1e-9, "S.c = {got:?}");
 }
+
+#[test]
+fn a_leaf_bound_hold_uses_the_first_attempt_size() {
+    let mut model = json_of(&fixture().join("model.esm"));
+    let rad = &mut model["models"]["Rad"];
+    rad["variables"]["h"] = json!({"type":"parameter", "units":"1", "default":1.0});
+    rad["equations"][0]["rhs"] = json!({"op":"-", "args":["h", 0.5]});
+    let mut rc = json_of(&fixture().join("tsit5.run.json"));
+    let leaf = &mut rc["schedule"]["sequence"][0];
+    leaf["bind_dt"] = json!({"Rad.h":"leaf"});
+    leaf["control"]["dt0"] = 0.25.into();
+    // The held rate is negative for the first attempt, positive for dtmax.
+    let (fwd, _) = run_config("bound_hold", rc, &model);
+    assert_eq!(steps(&fwd.unwrap(), 0)[0], (0.0, 0.25));
+}
+
+#[test]
+fn a_short_carried_proposal_leaves_a_later_firing_alone() {
+    let mut model = json_of(&fixture().join("model.esm"));
+    model["solver"]["time_span"]["end"] = 2.into();
+    model["index_sets"] = json!({"k": {"kind":"interval", "size":2}});
+    // The frozen rate holds x on the surface. Evaluating it at t = 1
+    // would read past T, but the firing belongs to a later step.
+    let m = &mut model["models"]["M"];
+    m["variables"]["T"] = json!({"type":"parameter","shape":["k"],"default":[0.0,0.0]});
+    let index = json!({"op":"ifelse","args":[{"op":"==","args":["t",1]},3,1]});
+    m["equations"][0]["rhs"] = json!({"op":"index","args":["T",index]});
+    // Keep the controller's proposal short across the invocation boundary.
+    let s = &mut model["models"]["S"];
+    s["variables"]["z"] = json!({"type":"unknown","units":"1","default":0.0});
+    s["equations"].as_array_mut().unwrap().push(json!({
+        "lhs":{"op":"D","args":["z"],"wrt":"t"},
+        "rhs":{"op":"sin","args":[{"op":"*","args":[40,"t"]}]}
+    }));
+    let mut rc = json_of(&fixture().join("tsit5.run.json"));
+    let leaf = &mut rc["schedule"]["sequence"][0];
+    leaf["leaf"] = "s".into();
+    leaf["control"]["dt0"] = 1.into();
+    leaf["frozen"] = json!([{"every":"m","period":2,"phase":1.5,"hold":"tendency"}]);
+    let (fwd, _) = run_config("short_proposal", rc, &model);
+    assert!(steps(&fwd.unwrap(), 2)[0].1 < 0.5);
+}

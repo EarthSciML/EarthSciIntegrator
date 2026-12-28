@@ -2530,18 +2530,21 @@ impl<T: Scalar> LeafSpec<T> {
             s.set_scale(t1 - t0);
             let pb = self.params(call.p, pbuf, Some(h), call);
             let mut prepare = || b.freeze(u, pb, t0, h, &held);
-            decide(t0, &mut || s.start(u, call.p, t0, &mut prepare))?;
+            decide(t0, &mut || s.start_with(u, call.p, t0, &mut prepare))?;
             // An `every` entry fires only on a step.
             held.borrow_mut().pending.clear();
             *mon = s.monitors(u, call.p, t0);
             Ok(())
         };
         let mut mon: Vec<f64> = Vec::new();
-        let first = match call.replay {
-            Some((steps, _)) => steps.first().map_or(t1 - t0, |s| s[1]),
-            None => (self.dtmax.unwrap_or(t1 - t0)).min(stops.next_after(t0).0 - t0),
-        };
-        start(&mut mon, pbuf, u, first)?;
+        // A frozen firing or a held input bound to the leaf step can
+        // change the starting side on each attempt.
+        let size_dependent = !self.frozen.is_empty() || (leaf_bound && b.holds.is_some());
+        if let Some((steps, _)) = call.replay {
+            start(&mut mon, pbuf, u, steps.first().map_or(t1 - t0, |s| s[1]))?;
+        } else if !size_dependent {
+            start(&mut mon, pbuf, u, t1 - t0)?;
+        }
         // After every accepted step (spec/methods.md §16.6): when a monitor
         // crossed, the decisions at its end; a change of mode drops the
         // stored first-same-as-last value, which is the old mode's field.
@@ -2674,6 +2677,10 @@ impl<T: Scalar> LeafSpec<T> {
                 // DeltaMin = 1e-5 (rosenbrock.f90:339-340).
                 None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
+                    let cap = dtmax.min(stops.next_after(t0).0 - t0);
+                    if size_dependent {
+                        start(&mut mon, pbuf, u, cap)?;
+                    }
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
                     let pb = self.params(call.p, pbuf, Some(0.0), call);
                     let inp = InitDtInput {
@@ -2682,7 +2689,7 @@ impl<T: Scalar> LeafSpec<T> {
                         dtmin,
                         // Capped at the first stop, as OrdinaryDiffEqCore's
                         // _determine_initdt does (spec/methods.md §9).
-                        dtmax: dtmax.min(stops.next_after(t0).0 - t0),
+                        dtmax: cap,
                         tol,
                         order: self.method.order(),
                         small: 1e-6,
@@ -2756,10 +2763,7 @@ impl<T: Scalar> LeafSpec<T> {
                 out.retcode = rc;
                 break;
             }
-            // Which `every` entries fire, and so the frozen sum, depends on the
-            // attempt's size: until a step is accepted, each attempt decides
-            // the starting mode from its own.
-            if out.accepted == 0 && !self.frozen.is_empty() {
+            if out.accepted == 0 && size_dependent {
                 start(&mut mon, pbuf, u, h)?;
             }
             let tnew = if is_stop { ts } else { t + h };

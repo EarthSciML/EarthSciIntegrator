@@ -1517,10 +1517,14 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     }
 
     /// The mode at the start of an invocation, at `(u, t)` (§16.3).
+    pub fn start(&self, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
+        self.start_with(u, p, t, &mut || self.b.hold_inputs(u, p, t))
+    }
+
     /// `prepare` evaluates what the first step's fields hold constant, its
     /// held inputs and frozen sum ([`Bound::freeze`]); it is called only when
     /// a decision evaluates the fields.
-    pub fn start(
+    pub(crate) fn start_with(
         &self,
         u: &[T],
         p: &[f64],
