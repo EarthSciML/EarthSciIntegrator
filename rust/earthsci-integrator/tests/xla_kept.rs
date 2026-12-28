@@ -178,7 +178,7 @@ fn reads_a_supplied_field(id: &str, rhs: Value) {
     }});
     let u = &mut model["models"]["U"];
     u["variables"]["s"] = json!({
-        "type": "parameter", "shape": ["x"], "default": 1.0,
+        "type": "parameter", "shape": ["x"], "default": 2.0,
         "update": {"kind": "data", "source": "Scale", "from": {"file_variable": "S"}}
     });
     u["variables"]["w"] = json!({"type": "unknown", "shape": ["x"]});
