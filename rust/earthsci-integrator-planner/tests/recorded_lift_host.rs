@@ -184,25 +184,47 @@ fn reads_a_parameter_of_the_host() -> Value {
     doc
 }
 
+/// Puts a `bind_dt` into a run config.
+type SetIn = fn(&mut Value, Value);
+
 /// The value is taken once, so a node of the host that sets the parameter
 /// would not see it with the value it sets.
 #[test]
 fn a_value_of_the_cells_with_a_parameter_that_a_node_sets_is_refused() {
     let doc = reads_a_parameter_of_the_host();
     files("own-value", &doc, &run_config());
-    let mut rc = run_config();
-    rc["schedule"]["sequence"][0]["bind_dt"] = json!({"Wind.h": "node"});
-    let Err(e) = try_plan("set-value", &doc, &rc) else {
-        panic!("planned")
-    };
-    let e = e.to_string();
-    for part in [
-        codes::UNSUPPORTED_LIFT,
-        "\"/model\"",
-        "Column.warm",
-        "the parameter Wind.h",
-    ] {
-        assert!(e.contains(part), "{e}: no {part:?}");
+    let set = json!({"Wind.h": "node"});
+    let cases: [(&str, SetIn); 4] = [
+        ("node", |rc, set| {
+            rc["schedule"]["sequence"][0]["bind_dt"] = set;
+        }),
+        ("nested-node", |rc, set| {
+            let mut wind = leaf("wind");
+            wind["bind_dt"] = set;
+            rc["schedule"]["sequence"][0] = json!({"subcycle": wind, "n": 2});
+        }),
+        ("operator", |rc, set| {
+            rc["operators"]["wind"]["bind_dt"] = set;
+        }),
+        ("map-operator", |rc, set| {
+            rc["operators"]["back"]["bind_dt"] = set;
+        }),
+    ];
+    for (case, change) in cases {
+        let mut rc = run_config();
+        change(&mut rc, set.clone());
+        let Err(e) = try_plan(case, &doc, &rc) else {
+            panic!("{case}: planned")
+        };
+        let e = e.to_string();
+        for part in [
+            codes::UNSUPPORTED_LIFT,
+            "\"/model\"",
+            "Column.warm",
+            "the parameter Wind.h",
+        ] {
+            assert!(e.contains(part), "{case}: {e}: no {part:?}");
+        }
     }
 }
 
