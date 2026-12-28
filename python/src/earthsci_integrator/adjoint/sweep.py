@@ -264,7 +264,7 @@ class Sweep:
 
     def _rows(self, macro_steps: int) -> list[int]:
         """Return the most rows of each leaf that so many macro steps in a row have."""
-        tables, _ = table_sizes(self.clock, macro_steps)
+        tables, _, _ = table_sizes(self.clock, macro_steps)
         return [rows for _, rows, _ in tables[: len(self._steps)]]
 
     def backwards(self) -> Iterator[Replayed]:

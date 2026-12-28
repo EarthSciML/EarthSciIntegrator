@@ -105,7 +105,9 @@ class Newton:
     """Newton's method (spec/methods.md §15.3)."""
 
     inexact: bool = False
-    chord: bool = False
+    chord: bool | Literal["subcycle"] = False
+    """Whether a solve keeps its Jacobian from one iteration to the next, or `"subcycle"` for
+    one that the solves of an invocation of the subcycle around the node keep."""
     shift: float | None = None
 
 
@@ -189,6 +191,14 @@ class AlternateMethod:
     linesearch: Literal["none", "backtracking"] = "none"
     maxiter: int = 100
 
+
+_ACTION_NAMES = {
+    Underrelax: "underrelax",
+    UnderrelaxFrozen: "underrelax_frozen",
+    ScaleParameter: "scale_param",
+    RevertWarmStart: "revert_warm_start",
+    AlternateMethod: "method",
+}
 
 type RecoverAction = (
     Underrelax | UnderrelaxFrozen | ScaleParameter | RevertWarmStart | AlternateMethod
@@ -434,6 +444,30 @@ class SolveNode:
     method: NonlinearMethod
     warm_start: Literal["previous", "initial"] = "previous"
     uses_increment: tuple[IncrementBinding, ...] = ()
+
+    @property
+    def operators(self) -> tuple[str, ...]:
+        return (self.operator,)
+
+    @property
+    def bind_dt(self) -> Bindings:
+        """Such a node has no steps whose size a parameter could hold."""
+        return {}
+
+    @property
+    def last_pass(self) -> tuple[tuple[str, str], ...]:
+        """The states that a `relax` method sets, and the observed each takes, by name."""
+        iteration = self.method.iteration
+        return tuple(sorted(iteration.last_pass.items())) if isinstance(iteration, Relax) else ()
+
+    @property
+    def recovery_actions(self) -> tuple[str, ...]:
+        """The name of the action before each further attempt, in order (spec/tape.md §5)."""
+        names: list[str] = []
+        for action in self.method.recover:
+            repeats = action.max if isinstance(action, ScaleParameter) else 1
+            names += [_ACTION_NAMES[type(action)]] * repeats
+        return tuple(names)
 
 
 @dataclass(frozen=True, kw_only=True)
