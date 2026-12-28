@@ -119,24 +119,27 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
         let r = b.records.iter().find(|r| r.name == "fuse").unwrap();
         assert!(b.program && !r.ran && r.fired == 0, "{}", b.label);
     }
-    let fuse = |s: &earthsci_integrator::passes::PassSummary| {
+    let tape_pass = |s: &earthsci_integrator::passes::PassSummary, name: &str| {
         s.passes
             .iter()
-            .find(|p| p.name == "fuse" && p.backend == Some("tape"))
+            .find(|p| p.name == name && p.backend == Some("tape"))
             .cloned()
-            .unwrap_or_else(|| panic!("no tape record of fuse in\n{s}"))
+            .unwrap_or_else(|| panic!("no tape record of {name} in\n{s}"))
     };
-    let (fd, fo) = (fuse(&d), fuse(&o));
+    let (fd, fo) = (tape_pass(&d, "fuse"), tape_pass(&o, "fuse"));
     assert!(fd.on && fd.builds == d.builds, "{d}");
     assert!(!fo.on && fo.builds == 0 && fo.fired == 0, "{o}");
-    // read_axes relies on fusion to absorb broadcast gathers. Its switch
-    // stays on, but it cannot run without fuse.
+    // Tape's read_axes relies on fusion to absorb broadcast gathers.
+    // Its switch stays on, but it cannot run with fuse off.
+    let (rd, ro) = (tape_pass(&d, "read_axes"), tape_pass(&o, "read_axes"));
+    assert!(rd.on && rd.builds == d.builds, "{d}");
+    assert!(ro.on && ro.builds == 0 && ro.fired == 0, "{o}");
+    // The other backend passes are untouched.
     for (a, b) in d.passes.iter().zip(&o.passes) {
         assert_eq!(a.name, b.name);
-        if a.name == "read_axes" {
-            assert!(a.on && a.builds == d.builds, "{d}");
-            assert!(b.on && b.builds == 0 && b.fired == 0, "{o}");
-        } else if a.name != "fuse" && a.level == PassLevel::Backend {
+        assert_eq!(a.backend, b.backend);
+        let affected = a.backend == Some("tape") && matches!(a.name, "fuse" | "read_axes");
+        if a.level == PassLevel::Backend && !affected {
             assert_eq!((a.on, a.builds), (b.on, b.builds), "{}", a.name);
         }
     }
