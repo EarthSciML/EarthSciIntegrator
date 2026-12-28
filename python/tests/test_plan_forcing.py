@@ -648,7 +648,11 @@ def test_the_gradient_of_a_run_whose_data_changes(alg, over, tmp_path):
     spec = loaded(tmp_path, tspan, leaf=leaf, adjoint=wanted)
     assert spec.forcing_times.tolist() == [22 * HOUR, 23 * HOUR]
     operator = spec.problem.operators["all"]
-    products = [operator.whole_jacobian, *(each.document for each in operator.products.values())]
+    products = [each.document for each in operator.products.values()]
+    # Tsit5 forms no Jacobian, so its product with the transposed one has a document.
+    assert ("vjp_u" in operator.products) == (operator.whole_jacobian is None) == (alg == "Tsit5")
+    if operator.whole_jacobian is not None:
+        products.append(operator.whole_jacobian)
     assert {i for document in products for i in document.forcing} <= operator.buffers
 
     made = gradient(spec)

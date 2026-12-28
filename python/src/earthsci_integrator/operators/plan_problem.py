@@ -270,11 +270,16 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         name, entry, whole = operator.name, operator.entry, operator.jacobian
         assert files.config.adjoint is not None
         by_parameters = any(wrt != "u0" for wrt in files.config.adjoint.wrt)
-        if whole is None or operator.own_columns_only:
+        if _find(files, name, DOCUMENT_KINDS["vjp_u"]) is not None:
+            whole = None
+        elif whole is None or operator.own_columns_only:
             whole = derivative(name, "jacobian")
         products = {}
         for product, kind in DOCUMENT_KINDS.items():
             path = _find(files, name, kind)
+            if (path is None) != (kind not in entry):
+                has, lacks = ("entry", "document") if path is None else ("document", "entry")
+                raise ConfigError(f"operator {name!r} has the {has} {kind!r} without its {lacks}")
             if path is None or (product in OF_PARAMETERS and not by_parameters):
                 continue
             given = (*_observeds(entry), *product_inputs(entry, kind))
