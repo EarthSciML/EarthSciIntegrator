@@ -2525,13 +2525,6 @@ impl<T: Scalar> LeafSpec<T> {
         if let Some(s) = sw {
             b.set_step(t0, t1 - t0);
             s.set_scale(t1 - t0);
-            // The decision evaluates the right-hand side, so the held inputs
-            // are taken before it (spec/plan.md §5.4.1); the first step takes
-            // them again at the same state. Inside a split_explicit stage the
-            // node took them (D176).
-            if StageHoldScope::current().is_none() {
-                b.hold_inputs(u, call.p, t0);
-            }
             decide(t0, &mut || s.start(u, call.p, t0))?;
             mon = s.monitors(u, call.p, t0);
         }

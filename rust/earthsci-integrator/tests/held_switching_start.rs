@@ -109,3 +109,42 @@ fn a_fault_while_the_side_is_decided_stops_the_run() {
         }
     }
 }
+
+#[test]
+fn a_failed_hold_reports_the_original_document() {
+    let mut model = json_of(&fixture().join("model.esm"));
+    model["index_sets"] = json!({"k": {"kind": "interval", "size": 2}});
+    model["models"]["M"]["variables"]["x"]["default"] = 0.0.into();
+    let rad = &mut model["models"]["Rad"];
+    rad["variables"]["T"] = json!({"type": "parameter", "shape": ["k"], "default": [0.5, 0.5]});
+    rad["equations"][0]["rhs"] =
+        json!({"op": "index", "args": ["T", {"op": "+", "args": ["M.x", 2]}]});
+    let (fwd, _) = run("hold_fault", "tsit5", &model);
+    let e = fwd.err().expect("the hold should fail");
+    assert!(e.contains("operator m: its held-values document"), "{e}");
+    assert!(e.contains("deciding the sides"), "{e}");
+}
+
+#[test]
+fn a_fault_on_the_opposite_side_at_a_crossing_stops_the_run() {
+    let mut model = json_of(&fixture().join("model.esm"));
+    model["index_sets"] = json!({"k": {"kind": "interval", "size": 2}});
+    let s = &mut model["models"]["S"];
+    s["variables"]["T"] = json!({"type": "parameter", "shape": ["k"], "default": [1.0, 1.0]});
+    let rhs = &mut s["equations"][0]["rhs"];
+    // x reaches 1.25 at t = 0.5. Only the upper side reads T[y + 2],
+    // where y remains 1 throughout this leaf.
+    rhs["args"][0]["args"][1] = 1.25.into();
+    rhs["args"][1] = json!({"op":"index","args":["T", {"op":"+","args":["Rad.y",2]}]});
+    *rhs = json!({"op":"-", "args":[rhs.take(),"c"]});
+    let (fwd, _) = run("cross_fault", "tsit5", &model);
+    let e = fwd.err().expect("the crossing should fail");
+    assert!(
+        e.contains("deciding the sides of its switching surfaces at t = 0.5"),
+        "{e}"
+    );
+    assert!(
+        e.contains("operator s: its right-hand-side document"),
+        "{e}"
+    );
+}

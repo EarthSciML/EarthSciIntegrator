@@ -1435,6 +1435,10 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         })[i]
     }
 
+    fn uses_free_rate(&self, i: usize) -> bool {
+        self.state_free[i] && STATE_FREE_RATES.load(Ordering::Relaxed)
+    }
+
     /// The decision of §16.4 for surface `i`, reached at `(u, t)`; `free`
     /// holds the state-free surfaces' rates at that point once computed.
     #[allow(clippy::too_many_arguments)]
@@ -1448,7 +1452,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         t: f64,
         free: &mut Option<Vec<f64>>,
     ) -> Reached {
-        let (dm, dp) = if self.state_free[i] && STATE_FREE_RATES.load(Ordering::Relaxed) {
+        let (dm, dp) = if self.uses_free_rate(i) {
             let d = self.free_rate(free, i, u, p, t);
             (d, d)
         } else {
@@ -1516,6 +1520,13 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     pub fn start(&self, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
         let g = self.g(u, p, t);
         let at_zero: Vec<usize> = (0..g.len()).filter(|&i| g[i] == 0.0).collect();
+        // Only decisions that evaluate the fields need held inputs
+        // (spec/plan.md §5.4.1). A split_explicit stage already took them.
+        if at_zero.iter().any(|&i| !self.uses_free_rate(i))
+            && crate::forcing::StageHoldScope::current().is_none()
+        {
+            self.b.hold_inputs(u, p, t);
+        }
         let mut mode = Mode {
             side: g
                 .iter()
