@@ -15,6 +15,8 @@
 
 pub mod adjoint;
 pub mod algebraic;
+#[cfg(all(feature = "esio", not(target_arch = "wasm32")))]
+pub mod cell_file;
 pub(crate) mod clock;
 pub mod config;
 pub mod conformance;
