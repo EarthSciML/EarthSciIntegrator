@@ -179,12 +179,16 @@ fn reads_a_parameter_of_the_host() -> Value {
     });
     let equations = wind["equations"].as_array_mut().unwrap();
     equations.push(eq(json!("h_of"), field));
+    equations.push(eq(d("s"), times(json!(-1.0), json!("s"))));
+    equations.push(eq(json!("s_out"), times(json!(2.0), json!("s"))));
+    wind["variables"]["s"] = json!({"type": "unknown", "default": 1.0});
+    wind["variables"]["s_out"] = json!({"type": "unknown"});
     doc["coupling"][0]["from"] = json!("Wind.h_of");
     doc["coupling"][2]["from"] = json!("Column.warm");
     doc
 }
 
-/// Puts a `bind_dt` into a run config.
+/// Makes the host set `Wind.h` in a run config.
 type SetIn = fn(&mut Value, Value);
 
 /// The value is taken once, so a node of the host that sets the parameter
@@ -194,7 +198,7 @@ fn a_value_of_the_cells_with_a_parameter_that_a_node_sets_is_refused() {
     let doc = reads_a_parameter_of_the_host();
     files("own-value", &doc, &run_config());
     let set = json!({"Wind.h": "node"});
-    let cases: [(&str, SetIn); 4] = [
+    let cases: [(&str, SetIn); 7] = [
         ("node", |rc, set| {
             rc["schedule"]["sequence"][0]["bind_dt"] = set;
         }),
@@ -208,6 +212,25 @@ fn a_value_of_the_cells_with_a_parameter_that_a_node_sets_is_refused() {
         }),
         ("map-operator", |rc, set| {
             rc["operators"]["back"]["bind_dt"] = set;
+        }),
+        ("map-target", |rc, _| {
+            rc["operators"]["back"]["map"]["Wind.h"] = json!("Wind.s_out");
+        }),
+        ("uses-increment", |rc, _| {
+            let sequence = rc["schedule"]["sequence"].as_array_mut().unwrap();
+            sequence[0]["id"] = json!("w");
+            let mut wind = leaf("wind");
+            wind["uses_increment"] = json!([{"from": "w", "states": {"Wind.h": "Wind.s"}}]);
+            sequence.insert(1, wind);
+        }),
+        ("scale-param", |rc, _| {
+            rc["schedule"]["sequence"][0] = json!({
+                "solve": "wind", "unknowns": ["Wind.s"],
+                "method": {
+                    "newton": {}, "converged": {"residual": 1e-12}, "maxiter": 10,
+                    "recover": [{"scale_param": "Wind.h", "by": 2}]
+                }
+            });
         }),
     ];
     for (case, change) in cases {
