@@ -372,9 +372,9 @@ impl WideDoc<'_> {
         if let Some((state, offs)) = self.held {
             let written = held?.lanes.written(point.cell);
             for (&off, &(slot, len)) in offs.iter().zip(&state.slots) {
-                for e in 0..len {
-                    if let Some(&k) = at.get(&(off + e)) {
-                        inputs.push((k, *written.get(&(slot + e))?));
+                for (&input, &k) in &at {
+                    if (off..off + len).contains(&input) {
+                        inputs.push((k, *written.get(&(slot + (input - off)))?));
                     }
                 }
             }

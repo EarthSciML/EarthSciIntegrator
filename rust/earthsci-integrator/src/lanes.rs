@@ -1625,12 +1625,11 @@ impl ColumnPrograms {
             place.push(at);
         }
         for at in 0..kept.of.len() {
+            let mut pending = std::collections::HashSet::new();
             let mut new: Vec<&Request> = Vec::new();
             for (r, _) in reqs.iter().zip(&place).filter(|(_, &p)| p == at) {
                 let cell = r.target.coords();
-                if !kept.of[at].1.contains_key(cell)
-                    && new.iter().all(|n| n.target.coords() != cell)
-                {
+                if !kept.of[at].1.contains_key(cell) && pending.insert(cell) {
                     new.push(r);
                 }
             }
@@ -2020,7 +2019,8 @@ impl CellLanes {
         }
         for (k, slot) in prog.forcing_slots().iter().enumerate() {
             let (x, y) = (a.inputs.fs.buffer(k), b.inputs.fs.buffer(k));
-            if !std::ptr::eq(x, y) && !bits(x, y) {
+            // copy_lane_inputs requires shared arrays to have the same backing buffer.
+            if !std::ptr::eq(x, y) {
                 names.push(slot.name.clone());
             }
         }

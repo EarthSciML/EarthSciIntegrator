@@ -60,7 +60,11 @@ struct Tolerances
     # A `dt_scope: shard` unit's [`CellRatios`](@ref); `nothing` otherwise.
     cells::Union{Nothing, CellRatios}
     skipped::Vector{Int}
+    # What a named `abstol` gives of `abstol` (named_abstol.jl), evaluated at
+    # each invocation's start; `nothing` once it has its values.
+    named::Any
 end
+Tolerances(reltol, abstol, dofs, cells, skipped) = Tolerances(reltol, abstol, dofs, cells, skipped, nothing)
 Tolerances(reltol, abstol, dofs, cells) = Tolerances(reltol, abstol, dofs, cells, Int[])
 Tolerances(reltol, abstol, dofs) = Tolerances(reltol, abstol, dofs, nothing)
 Tolerances(reltol, abstol) = Tolerances(reltol, abstol, collect(eachindex(abstol)))

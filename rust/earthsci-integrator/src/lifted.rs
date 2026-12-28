@@ -1698,23 +1698,31 @@ impl<T: Scalar> LiftedSpec<T> {
         let start = self.cells.iter().map(Cell::start).collect();
         let cells = self.cells();
         let mut outputs: Vec<(f64, Vec<T>)> = Vec::new();
-        let mut run = self.advance(start, inputs, fill, |t, c, u| {
-            // The cells reach a time one after another; its field is there
-            // once the first has.
-            let i = match outputs.binary_search_by(|(x, _)| x.total_cmp(&t)) {
-                Ok(i) => i,
-                Err(i) => {
-                    let field = vec![T::from_f64(f64::NAN); u.len() * cells];
-                    outputs.insert(i, (t, field));
-                    i
+        let mut host_outputs = Vec::new();
+        let mut run = self.advance(
+            start,
+            inputs,
+            fill,
+            |t, u| host_outputs.push((t, u.to_vec())),
+            |t, c, u| {
+                // The cells reach a time one after another; its field is there
+                // once the first has.
+                let i = match outputs.binary_search_by(|(x, _)| x.total_cmp(&t)) {
+                    Ok(i) => i,
+                    Err(i) => {
+                        let field = vec![T::from_f64(f64::NAN); u.len() * cells];
+                        outputs.insert(i, (t, field));
+                        i
+                    }
+                };
+                for (d, x) in u.iter().enumerate() {
+                    outputs[i].1[d * cells + c] = *x;
                 }
-            };
-            for (d, x) in u.iter().enumerate() {
-                outputs[i].1[d * cells + c] = *x;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         run.outputs = outputs;
+        run.host_outputs = host_outputs;
         Ok(run)
     }
 
@@ -1737,7 +1745,7 @@ impl<T: Scalar> LiftedSpec<T> {
         let cells = self.cells.iter_mut();
         let start = cells.map(|cell| cell.set.take().unwrap_or_else(|| cell.start()));
         let start = start.collect();
-        self.advance(start, inputs, fill, save)
+        self.advance(start, inputs, fill, |_, _| {}, save)
     }
 
     fn advance<F, S>(
@@ -1745,6 +1753,7 @@ impl<T: Scalar> LiftedSpec<T> {
         start: Vec<Start<T>>,
         inputs: &StepInputs,
         mut fill: F,
+        mut save_host: impl FnMut(f64, &[T]),
         mut save: S,
     ) -> Result<LiftedRun<T>, Error>
     where
@@ -1838,7 +1847,7 @@ impl<T: Scalar> LiftedSpec<T> {
         let mut field = host.map(|host| HostState::new(host, &now));
         if let Some(field) = &field {
             field.host.spec.check_initial_state(&field.now[0].u)?;
-            out.host_outputs.push((t0, field.now[0].u.clone()));
+            save_host(t0, &field.now[0].u);
         }
         let output = self.output.as_ref();
         let place = |name: &str| self.place(name);
@@ -1951,7 +1960,7 @@ impl<T: Scalar> LiftedSpec<T> {
                 for (c, cell) in now.iter().enumerate() {
                     save(tb, c, &cell.u)?;
                 }
-                out.host_outputs.push((tb, field.now[0].u.clone()));
+                save_host(tb, &field.now[0].u);
             }
             for (t, u) in within {
                 streams.sample(t, &u)?;

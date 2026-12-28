@@ -628,24 +628,6 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
         run("map", By::Maps, &column(), &mapped, true).unwrap().0,
         want
     );
-    // The data that only this value reads is in the plan's list, and a
-    // plan that leaves it out is refused by name.
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lifted-host/data-map-true/plan");
-    let text = std::fs::read(dir.join("plan.json")).unwrap();
-    let mut plan: Value = serde_json::from_slice(&text).unwrap();
-    let listed = plan["lifts"][0]["host"].as_object_mut().unwrap();
-    let forcing = listed.remove("forcing").unwrap();
-    assert_eq!(forcing["Wind.F"]["shape"], json!(["rec", "gx"]));
-    std::fs::write(dir.join("plan.json"), plan.to_string()).unwrap();
-    let Err(e) = load_lifted_plan::<f64>(&dir, &DataOptions::default()) else {
-        panic!("loaded")
-    };
-    let e = e.to_string();
-    assert!(
-        e.contains("Wind.F, which is not in the plan's forcing"),
-        "{e}"
-    );
-
     // The same input, with nothing else that reads the data.
     let mut only = doc.clone();
     only["models"]["Wind"]["equations"][1] = host(4, 3)["models"]["Wind"]["equations"][1].clone();
@@ -1799,10 +1781,66 @@ mod streams {
             }
             rc["step"]["hit"] = json!(["output"]);
             rc["output"] = json!({"saveat": 0.5, "sinks": [
-                {"path": "out.zarr", "group": "all", "saveat": 0.1}
+                {"path": "out.zarr", "group": "all", "saveat": 0.1},
+                {"path": "out.zarr", "group": "sparse", "saveat": 0.25}
             ]});
             rc
         };
         written_and_recorded("alone", &doc, rc, 5);
     }
+}
+
+#[test]
+fn only_the_crossing_reads_the_supplied_array() {
+    let mut col = column();
+    col["models"]["Column"]["equations"][1]["rhs"] = op("*", json!([0.5, "a_in"]));
+    compare_of("array-crossing", &col, &host(3, 2), |recorded| {
+        run_config(By::Maps, recorded)
+    });
+}
+
+#[test]
+fn streaming_keeps_neither_output_history() {
+    let files = planned_of(
+        "streaming",
+        &column(),
+        &host(2, 1),
+        &run_config(By::Maps, true),
+    )
+    .unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    let inputs = spec.step_inputs(&[]).unwrap();
+    let mut saved = 0;
+    let run = spec
+        .run_with(
+            &inputs,
+            |_, _| Ok(()),
+            |_, _, _| {
+                saved += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(saved, 3 * spec.cells());
+    assert!(run.outputs.is_empty() && run.host_outputs.is_empty());
+}
+
+#[test]
+fn increments_in_a_later_piece_use_its_own_history() {
+    compare_of(
+        "later-increment",
+        &shared_column(),
+        &shared_host(2, 0, true),
+        |recorded| {
+            let mut rc = shared_run_config(recorded, whole("db"));
+            rc["passes"] = json!({"handed_observeds": false});
+            let sequence = rc["schedule"]["sequence"].as_array_mut().unwrap();
+            sequence.swap(1, 6);
+            sequence[5]["id"] = json!("later");
+            sequence[6]["uses_increment"] =
+                json!([{"from":"later","states":{"Column.gain":"Column.e"}}]);
+            rc
+        },
+    );
 }

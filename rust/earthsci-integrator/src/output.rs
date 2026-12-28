@@ -599,7 +599,17 @@ mod filesystem {
 
         /// Whether a stream takes a record at `time`, after its first one.
         pub(crate) fn takes(&self, time: f64) -> bool {
-            self.active.iter().any(|s| s.sink.times.contains(&time))
+            self.active.iter().any(|s| {
+                let times = &s.sink.times[s.committed.saturating_sub(1)..];
+                // Boundaries can only match the next record. Interior stops
+                // are collected before any of them are committed.
+                match times.first() {
+                    Some(&next) if next < time => {
+                        times.get(times.partition_point(|&t| t < time)) == Some(&time)
+                    }
+                    next => next == Some(&time),
+                }
+            })
         }
 
         pub(crate) fn close(self, time: f64) -> Result<(), Error> {

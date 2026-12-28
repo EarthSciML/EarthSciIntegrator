@@ -488,7 +488,7 @@ fn data_that_only_the_cells_take_is_listed_for_the_run() {
         }});
         doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
         let wind = &mut doc["models"]["Wind"];
-        wind["variables"]["F"] = json!({"type": "parameter", "default": 0.0,
+        wind["variables"]["F"] = json!({"type": "parameter", "default": 0.5,
             "update": {"kind": "data", "source": "Field", "from": {"file_variable": "F"}}});
         let equations = wind["equations"].as_array_mut().unwrap();
         let e = equations
@@ -556,4 +556,17 @@ fn a_shared_state_without_a_start_has_one_in_the_documents_of_the_host() {
         }
     }
     assert!(hosts > 0);
+}
+
+#[test]
+fn keywords_and_ids_are_not_operator_references() {
+    let mut rc = run_config();
+    rc["operators"]["leaf"] = rc["operators"]
+        .as_object_mut()
+        .unwrap()
+        .remove("wind")
+        .unwrap();
+    rc["schedule"]["sequence"][0] = leaf("leaf");
+    rc["schedule"]["sequence"][2]["id"] = json!("in");
+    files("keywords", &host(2), &rc);
 }

@@ -500,7 +500,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "condition", "held", "lagged", "averaged", "step_start", "held_once", "averaged_once", "step_start_once", "switching", "state", "kept", "invariant", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "lift_steps", "crossing"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "abstol", "condition", "held", "lagged", "averaged", "step_start", "held_once", "averaged_once", "step_start_once", "switching", "state", "kept", "invariant", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "lift_steps", "crossing"
       ]
     },
     "mapOperatorPlan": {

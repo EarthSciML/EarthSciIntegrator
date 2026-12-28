@@ -628,7 +628,7 @@ fn plan_read(
 ) -> Result<Planned> {
     use crate::sides::{Piece, Side};
     let Some(mut lift) = info.lift.clone().filter(|l| l.has_host()) else {
-        return plan_side(rc, info, options, bands, Vec::new());
+        return plan_side(rc, info, options, bands, Vec::new(), BTreeSet::new());
     };
     lift.check_names(&rc)?;
     let follows = lift.follows(&info)?;
@@ -695,12 +695,25 @@ fn plan_read(
             .filter(|c| *c > 0)
             .collect()
     };
+    let sources = |side| -> BTreeSet<String> {
+        split
+            .pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Map(m) if m.from == side => Some(m.map.values()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect()
+    };
     let mut host = plan_side(
         host_config,
         lift.host.clone(),
         options,
         bands,
         cuts(Side::Host),
+        sources(Side::Host),
     )?;
     lift.check_set(&crate::kept::set_parameters(
         &host.model,
@@ -710,18 +723,21 @@ fn plan_read(
     ))?;
     // The host's plan lists the data that only a value it hands to the cells
     // reads too (§7.8), so that a run supplies it.
-    let sources = split.pieces.iter().flat_map(|p| match p {
-        Piece::Map(c) if c.from == Side::Host => c.map.values().cloned().collect(),
-        _ => Vec::new(),
-    });
-    let handed = lift.data_handed_on(&sources.collect())?;
+    let handed = lift.data_handed_on(&sources(Side::Host))?;
     schedule::handed_refresh_hit(&rc, &host.model, &handed)?;
     host.model.used.extend(handed);
     // The documents the host evaluates for the cells declare the data its
     // `ic` equations read, which its plan has found (§4.1, §6.3).
     std::sync::Arc::make_mut(&mut lift).host.used = host.model.used.clone();
     info.lift = Some(lift.clone());
-    let mut planned = plan_side(cell_config, info, options, bands, cuts(Side::Cell(0)))?;
+    let mut planned = plan_side(
+        cell_config,
+        info,
+        options,
+        bands,
+        cuts(Side::Cell(0)),
+        sources(Side::Cell(0)),
+    )?;
     for piece in &split.pieces {
         let Piece::Map(crossing) = piece else {
             continue;
@@ -822,10 +838,11 @@ fn plan_side(
     options: &Options,
     bands: &dyn BandSource,
     cuts: Vec<usize>,
+    crossing_sources: BTreeSet<String>,
 ) -> Result<Planned> {
     let recorded = &info.flat.metadata.placeholder_instances;
     let written = crate::instances::name_instances(&mut rc, &|name| recorded.get(name));
-    plan_named(rc, info, options, bands, cuts).map_err(|e| written.at(e))
+    plan_named(rc, info, options, bands, cuts, crossing_sources).map_err(|e| written.at(e))
 }
 
 /// [`plan_side`], every observed of the schedule by its name in the model.
@@ -835,6 +852,7 @@ fn plan_named(
     options: &Options,
     bands: &dyn BandSource,
     cuts: Vec<usize>,
+    crossing_sources: BTreeSet<String>,
 ) -> Result<Planned> {
     trace("model read and flattened");
     // §4 step 8: the axes, then the time.
@@ -849,7 +867,7 @@ fn plan_named(
     // The used data-fed parameters (§4.1) include reads by both kinds of
     // operator and by initial conditions. Derived documents, including
     // probes, use this set for their declarations (§6.3).
-    info.set_used(terms.iter().map(|t| &t.names));
+    info.set_used(terms.iter().map(|t| &t.names).chain([&crossing_sources]));
     if !info.data_fed.is_empty() {
         let root = schedule::tree(&rc, &info, &BTreeMap::new());
         let limit_forcing = schedule::limit_forcing(&root, &rc, &info);
@@ -1984,6 +2002,10 @@ fn plan_named(
     for l in schedule::observed_limits(&planned.schedule, &planned.run_config) {
         observed.push(("limit", l.clone(), vec![l]));
     }
+    // §6.8: each named absolute tolerance's.
+    for v in crate::abstol::names(&planned.schedule) {
+        observed.push(("abstol", v.clone(), vec![v]));
+    }
     for (kind, o, obs) in observed {
         let extra: Vec<(String, Value, Value)> = obs
             .iter()
@@ -2422,6 +2444,30 @@ fn check_group_coupling(planned: &Planned, term_bands: &[Vec<BandEntry>]) -> Res
                 bands,
                 row_shapes,
             });
+        }
+        // The named absolute tolerances: the subcycle's own, then its child's
+        // leaves'. A name's document is over its own index sets, so a value
+        // without a group set reads a written state only at every group.
+        for c in std::iter::once(n).chain(child.leaves()) {
+            let mut seen = BTreeSet::new();
+            for (pointer, _, v) in crate::abstol::named(c) {
+                if !seen.insert(v) {
+                    continue;
+                }
+                let bands = match observed_doc("abstol", v) {
+                    Some(b) => doc_bands(b, &format!("the absolute tolerance {v}'s document"))?,
+                    None => vec![],
+                };
+                let row_shapes = BTreeMap::from([(
+                    crate::algebraic::frozen_state(1),
+                    crate::abstol::value_shape(info, v),
+                )]);
+                deps.push(Dependence {
+                    pointer,
+                    bands,
+                    row_shapes,
+                });
+            }
         }
         check_coupling(n.id(), &group, &written, &deps, info)?;
     }

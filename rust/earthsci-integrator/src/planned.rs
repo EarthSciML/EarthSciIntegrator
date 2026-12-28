@@ -251,54 +251,6 @@ fn declared_array_parameters_of_text(text: &str) -> Result<BTreeSet<String>, Str
     Ok(out)
 }
 
-/// The parameters that the document `text` takes from the model's data
-/// (spec/plan.md §6.3).
-fn data_fed_of_text(text: &str) -> Result<BTreeSet<String>, String> {
-    #[derive(serde::Deserialize)]
-    struct Doc {
-        #[serde(default)]
-        models: BTreeMap<String, Model>,
-        #[serde(default)]
-        data_sources: BTreeMap<String, Value>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Model {
-        variables: BTreeMap<String, Var>,
-        subsystems: BTreeMap<String, Model>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Var {
-        #[serde(default)]
-        update: Value,
-    }
-    fn walk(model: &Model, prefix: &str, fed: &mut dyn FnMut(String, &Value)) {
-        for (name, v) in &model.variables {
-            fed(format!("{prefix}{name}"), &v.update);
-        }
-        for (name, sub) in &model.subsystems {
-            walk(sub, &format!("{prefix}{name}."), fed);
-        }
-    }
-    const URL: &str = earthsci_integrator_planner::derived::FORCING_STUB_URL;
-    if !text.contains(URL) {
-        return Ok(BTreeSet::new());
-    }
-    let doc: Doc = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let mut out = BTreeSet::new();
-    let mut fed = |name: String, update: &Value| {
-        let source = update["source"].as_str();
-        let source = source.and_then(|s| doc.data_sources.get(s));
-        if source.is_some_and(|s| s["source"]["url_template"] == URL) {
-            out.insert(name);
-        }
-    };
-    for (name, model) in &doc.models {
-        walk(model, &format!("{name}."), &mut fed);
-    }
-    Ok(out)
-}
-
 impl<'a> PlanFiles<'a> {
     fn with_slots(self, slots: &'a ArraySlots) -> Self {
         match self {
@@ -5990,6 +5942,7 @@ pub(crate) fn set_document_threads<T: Scalar>(problem: &ToyProblem<T>, threads: 
     let frozen = problem
         .limits
         .values()
+        .chain(problem.abstols.values())
         .chain(problem.switching.values())
         .chain(
             problem
@@ -6932,28 +6885,6 @@ fn load_plan_impl<T: Scalar>(
             }
         }
     }
-    // Before anything is built: a run supplies only the data that the plan's
-    // `forcing` lists (§8.4).
-    let forcing = plan_forcing(&plan).map_err(cfg)?;
-    let crossing_paths = part.map_or(&[][..], |p| p.crossings);
-    let mut crossing_data = BTreeSet::new();
-    for path in plan["derived"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|d| d.0)
-    {
-        let text = files.src.read(path).map_err(cfg)?;
-        let read = data_fed_of_text(&text).map_err(|e| cfg(format!("{path}: {e}")))?;
-        if let Some(name) = read.iter().find(|n| !forcing.contains_key(*n)) {
-            return Err(cfg(format!(
-                "{path} reads the data-fed parameter {name}, which is not in the plan's forcing (spec/plan.md §4.1)"
-            )));
-        }
-        if crossing_paths.contains(path) {
-            crossing_data.extend(read);
-        }
-    }
     let mut names = Vec::new();
     let grouped = schedule_operators(&plan["schedule"], &mut names);
     // Only an adaptive leaf locates switching surfaces (spec/methods.md
@@ -7004,6 +6935,7 @@ fn load_plan_impl<T: Scalar>(
         /// one (§8.3).
         ncells: Option<usize>,
     }
+    let forcing = plan_forcing(&plan).map_err(cfg)?;
     let new_model = |path: &str,
                      prob: &earthsci_ast::EsmProblem,
                      prog: &RhsProgram,
@@ -7344,7 +7276,7 @@ fn load_plan_impl<T: Scalar>(
     // spec/plan.md §4.1, D193) has its slot, and so its records.
     let mut aux_programs = BTreeMap::new();
     for ((name, kind), path) in &docs {
-        if kind != "limit" && kind != "map" && kind != "switching" {
+        if !matches!(kind.as_str(), "limit" | "abstol" | "map" | "switching") {
             continue;
         }
         let prog = files
@@ -7357,6 +7289,12 @@ fn load_plan_impl<T: Scalar>(
             .build_slot_program(&h.document, tspan, &forcing, &mut slots)
             .map_err(|e| refuse(&h.node, &h.document, e))?;
         aux_programs.insert(h.document.as_str(), prog);
+    }
+    for path in part.map_or(&[][..], |p| p.crossings) {
+        let prog = files
+            .build_slot_program(path, tspan, &forcing, &mut slots)
+            .map_err(|e| refuse(path, path, e))?;
+        aux_programs.insert(path.as_str(), prog);
     }
     let mut invariant_programs = BTreeMap::new();
     for (op, (_, path)) in &invariant_docs {
@@ -7534,34 +7472,32 @@ fn load_plan_impl<T: Scalar>(
         // data-fed parameter the `ic` equations read, whichever products the
         // plan gives, so a parameter product reads the provider's values and
         // not the declared defaults.
-        // So has data that only a value handed to the cells of a lift reads
-        // (spec/plan.md §7.8), whose documents are built below.
-        let mut unslotted = crossing_data;
         if plan.get("initial_condition").is_some_and(|v| !v.is_null()) {
-            unslotted.extend(m.ic_reads.iter().cloned());
-        }
-        unslotted.retain(|n| forcing.contains_key(n) && !slots.contains_key(n));
-        for name in &unslotted {
-            let planned = &forcing[name];
-            let shape: Option<Vec<usize>> = planned
-                .shape
-                .iter()
-                .map(|x| m.sizes.get(x).copied())
-                .collect();
-            let shape = shape.ok_or_else(|| {
-                cfg(format!(
-                    "{}: {name}'s shape {:?} names an index set the document does not declare",
-                    m.path, planned.shape
-                ))
-            })?;
-            slots.insert(
-                name.clone(),
-                earthsci_ast::ForcingSlot {
-                    name: name.clone(),
-                    shape,
-                    kind: SlotKind::Forcing,
-                },
-            );
+            for name in m.ic_reads.iter().filter(|n| forcing.contains_key(*n)) {
+                if slots.contains_key(name) {
+                    continue;
+                }
+                let planned = &forcing[name];
+                let shape: Option<Vec<usize>> = planned
+                    .shape
+                    .iter()
+                    .map(|x| m.sizes.get(x).copied())
+                    .collect();
+                let shape = shape.ok_or_else(|| {
+                    cfg(format!(
+                        "{}: {name}'s shape {:?} names an index set the document does not declare",
+                        m.path, planned.shape
+                    ))
+                })?;
+                slots.insert(
+                    name.clone(),
+                    earthsci_ast::ForcingSlot {
+                        name: name.clone(),
+                        shape,
+                        kind: SlotKind::Forcing,
+                    },
+                );
+            }
         }
         let read: BTreeMap<String, PlanForcing> = forcing
             .iter()
@@ -8491,16 +8427,18 @@ fn load_plan_impl<T: Scalar>(
         }
         state_dofs.insert(name.clone(), r.collect());
     }
-    // §6.8 (D132): the map operators and the observed step limits, each a
+    // §6.8 (D132): the map operators, the observed step limits and the named
+    // absolute tolerances, each a
     // document built as a frozen residual document.
     let mut maps: Vec<Arc<dyn crate::operator::MapOperator<T>>> = Vec::new();
     let mut limits: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
+    let mut abstols: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
     // §6.10 (D212): each subcycle's switching document, of its located
     // regimes and then their switching functions.
     let mut switching: BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>> = BTreeMap::new();
     let mut observed: Vec<(&(String, String), &String)> = docs
         .iter()
-        .filter(|((_, k), _)| k == "map" || k == "limit" || k == "switching")
+        .filter(|((_, k), _)| matches!(k.as_str(), "map" | "limit" | "abstol" | "switching"))
         .collect();
     observed.sort();
     for ((o, kind), path) in observed {
@@ -8561,6 +8499,13 @@ fn load_plan_impl<T: Scalar>(
         }
         if kind == "switching" {
             switching.insert(o.clone(), Arc::new(f));
+            continue;
+        }
+        if kind == "abstol" {
+            if f.fdofs.len() != 1 {
+                return Err(refuse(o, path, "an abstol document evaluates one value"));
+            }
+            abstols.insert(o.clone(), Arc::new(f));
             continue;
         }
         if kind == "map" {
@@ -8625,7 +8570,7 @@ fn load_plan_impl<T: Scalar>(
     // §7.8: the documents of values the other side of a lift takes, each a
     // document of observeds as a map document is.
     let mut crossings = Crossings::new();
-    for path in crossing_paths {
+    for path in part.map_or(&[][..], |p| p.crossings) {
         let f = PlannedFrozen::load(
             &files,
             tspan,
@@ -8638,7 +8583,7 @@ fn load_plan_impl<T: Scalar>(
             &[],
             path,
             None,
-            None,
+            aux_programs.remove(path.as_str()),
             &[],
             None,
         )?;
@@ -8730,6 +8675,7 @@ fn load_plan_impl<T: Scalar>(
         extents: m.dofs.states.clone(),
         algebraic,
         limits,
+        abstols,
         switching,
         handed,
         shapes: m.shapes,
@@ -10375,6 +10321,29 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         })
     }
 
+    /// Gather only the requested elements of the first frozen value.
+    fn selected_values(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        _n: usize,
+        p: &[f64],
+        t: f64,
+        elements: &[usize],
+    ) -> Result<Vec<f64>, String> {
+        self.eval_by(x, p, t, |du| {
+            let slots = self.fslots.first().map(Vec::as_slice).unwrap_or_default();
+            elements
+                .iter()
+                .map(|&e| {
+                    slots
+                        .get(e)
+                        .map(|&k| du[k])
+                        .ok_or_else(|| format!("missing frozen element {e}"))
+                })
+                .collect()
+        })?
+    }
+
     fn limit_value(
         &self,
         x: &dyn Fn(usize) -> f64,
@@ -11939,7 +11908,8 @@ mod tests {
         // One program each for the residual, frozen observeds, and combined document.
         assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
 
-        // Resuming the kernel's completed passes must not resolve slots again.
+        // Each group's node resolves its slots once, for every run of it, and
+        // resuming the kernel's completed passes does not resolve them again.
         use crate::algebraic::RELAX_SLOT_BUILDS;
         use crate::schedule::NodeRounds;
         spec.set_threads(1);
@@ -11952,11 +11922,12 @@ mod tests {
                 .unwrap();
             RELAX_SLOT_BUILDS.get()
         };
-        let alone = builds(NodeRounds::Off);
-        assert!(alone > 0);
+        let parts = 4 * groups.len();
+        assert_eq!(builds(NodeRounds::Off), parts);
+        assert_eq!(builds(NodeRounds::Off), 0);
         use std::sync::atomic::Ordering::Relaxed;
         let before = crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
-        assert_eq!(builds(NodeRounds::Direct), alone);
+        assert_eq!(builds(NodeRounds::Direct), 0);
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 

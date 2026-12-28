@@ -59,8 +59,6 @@ mutable struct TrialLane
     const group::Int
     const child::Node
     const W::Vector{Int}
-    # Over the model state, and over `W`.
-    const tol::Tolerances
     const tolW::Tolerances
     const frozen::Vector{Any}
     const kept::Union{Nothing, KeptChords}
@@ -111,17 +109,16 @@ mutable struct TrialLane
 end
 
 function TrialLane(run, ctx, node::GroupedSubcycleNode, γ, u, ta, tb, kept)
-    child, (reltol, abstol) = node.children[γ], node.tol
-    tol = Tolerances(reltol, abstol, node.errdofs[γ], nothing, node.skipdofs[γ])
+    child, (reltol, abstol, nameds) = node.children[γ], node.tol
     # Without `group` the child may write anywhere, and `W` is every element.
     W = isempty(node.writes) ? collect(eachindex(u)) : node.writes[γ]
     posW = Dict(d => i for (i, d) in enumerate(W))
     inW(dofs) = Int[get(() -> throw(ArgumentError("subcycle $(node.id): error element $d is not written by group $γ")), posW, d) for d in dofs]
-    tolW = Tolerances(reltol, abstol[W], inW(tol.dofs), nothing, inW(tol.skipped))
+    tolW = Tolerances(reltol, abstol[W], inW(node.errdofs[γ]), nothing, inW(node.skipdofs[γ]), nameds[γ])
     frozen = collect(Any, Iterators.flatten(values(frozen_operators(run, allnodes(child)))))
     y = u[W]
     return TrialLane(
-        Trials(ta, tb, node.order, node.locate !== nothing), run, ctx, node, γ, child, W, tol, tolW, frozen, kept,
+        Trials(ta, tb, node.order, node.locate !== nothing), run, ctx, node, γ, child, W, tolW, frozen, kept,
         u, y, nothing, node.locate === nothing ? nothing : locate_masks(node.locate), nothing, nothing, nothing, nothing,
         ctx, u, nothing, nothing, nothing, nothing, nothing, y, NaN, (0, 0), 0, nothing,
         nothing, nothing, nothing, 0, 0, 0, 0, nothing
@@ -163,6 +160,7 @@ end
 
 """Makes the run the group's control asks for, and takes the control to the next."""
 function trial_run!(l::TrialLane)
+    next_cycle!()
     _open_run!(l)
     mode, quarter = l.node.reuse_jacobian, l.control.phase === QUARTER
     # A probe's quarters each factor their own matrix, even inside another pair.
@@ -261,6 +259,7 @@ function _run_pieces!(l::TrialLane)
         if !(phase in (WHOLE, SECOND)) && !(phase === START && l.carried !== nothing)
             with_trial_holds(l.holds) do
                 l.u, l.history = _lead(run, l.at, node, child, l.u, b)
+                at_position!(2 * length(children(child)) + 1)
                 l.regime = _wants_regime(l) ? locate_eval(node.locate, l.u, _params(run, l.ctx.mode), b) : nothing
             end
         end
@@ -389,11 +388,20 @@ function _start_trial!(l::TrialLane)
         l.carried = nothing
     end
     p = _params(run, l.ctx.mode)
+    at_position!(2 * length(children(l.child)) + 2)
     lim = first(limit_value(node.probs[l.group], node.limits[l.group], _place!(l, y), p, a))
-    # D211: the first pair's size is estimated from the child's leaves at the
-    # state the leading nodes leave.
+    if l.tolW.named !== nothing
+        fill_named!(l.tolW, _place!(l, y), p, a)
+    end
+    # Estimate the first pair after the leading nodes unless configured.
     first_trial = needs_first_pair(l.control)
-    pair = first_trial ? _first_pair(run, l.ctx, l.child, _place!(l, y), p, a, trial_room(l.control, lim), l.tol, node.order) : NaN
+    at_position!(2 * length(children(l.child)) + 3)
+    pair = NaN
+    if first_trial
+        most = trial_room(l.control, lim)
+        pair = node.first_step === nothing ? _first_pair(run, l.ctx, l.child, _place!(l, y), p, a, most, l.W, l.tolW, node.order) :
+            _first_pair_size(a, min(node.first_step, most), most)
+    end
     l.start = TrialStart(
         y, history, leading, regime, loc === nothing ? Dict{String, LocatedPreset}() : locate_presets(loc, regime),
         Dict{String, ControllerState}(k => copy(v) for (k, v) in node.controllers[l.group]), Any[copy(f.held) for f in l.frozen],

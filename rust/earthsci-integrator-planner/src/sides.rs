@@ -8,6 +8,7 @@
 
 use crate::error::{codes, refuse, token, Result};
 use crate::runconfig::RunConfig;
+use crate::schedule;
 use earthsci_ast::AppliedOperators;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -287,9 +288,32 @@ pub fn split(
     let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, child) in children.iter().enumerate() {
         let at = format!("/schedule/sequence/{i}");
-        let mut names = Vec::new();
-        strings(child, &mut names);
-        if let Some(name) = names.iter().find(|n| across.contains_key(*n)) {
+        let root = schedule::parse(child, format!("root.{i}"), at.clone(), false);
+        let mut ops = Vec::new();
+        let mut variables = Vec::new();
+        for n in root.preorder() {
+            ops.extend(schedule::named_ops(n));
+            ops.extend(schedule::stage_map_ops(n));
+            if let Some(map) = n.value.get("map").and_then(Value::as_str) {
+                ops.push((map.to_string(), n.key_ptr("map")));
+            }
+            for key in ["bind_dt", "limits"] {
+                if let Some(v) = n.value.get(key) {
+                    strings(v, &mut variables);
+                }
+            }
+            for entry in n
+                .value
+                .get("uses_increment")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                strings(&entry["states"], &mut variables);
+            }
+        }
+        let names = ops.iter().map(|(name, _)| name.as_str());
+        if let Some(name) = names.clone().find(|n| across.contains_key(*n)) {
             let node = child
                 .as_object()
                 .map_or(0, |o| o.keys().filter(|k| *k != "id").count());
@@ -302,14 +326,15 @@ pub fn split(
             if let Some(id) = child.get("id").and_then(Value::as_str) {
                 ids.insert(id, pieces.len());
             }
-            pieces.push(Piece::Map(across[*name].clone()));
+            pieces.push(Piece::Map(across[name].clone()));
             continue;
         }
-        let found = names.iter().flat_map(|n| match side_of.get(n) {
-            Some(side) => BTreeSet::from([*side]),
-            None if n.contains('.') => sides_of(n, components),
-            None => BTreeSet::new(),
-        });
+        let found = names.filter_map(|n| side_of.get(n).copied()).chain(
+            variables
+                .into_iter()
+                .filter(|n| n.contains('.'))
+                .flat_map(|n| sides_of(n, components)),
+        );
         let side = one(&found.collect(), &at, "the node")?;
         let list = own.entry(side).or_default();
         match pieces.last_mut() {
@@ -320,9 +345,12 @@ pub fn split(
             }),
         }
         if let Some(uses) = child.get("uses_increment") {
-            let mut from = Vec::new();
-            strings(uses, &mut from);
-            let other = from.iter().find(|n| {
+            let mut from = uses
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u["from"].as_str());
+            let other = from.find(|n| {
                 n.starts_with("root.") || ids.get(*n).is_some_and(|p| *p + 1 != pieces.len())
             });
             if let Some(n) = other {

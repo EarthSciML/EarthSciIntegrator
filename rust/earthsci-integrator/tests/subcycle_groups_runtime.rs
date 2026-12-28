@@ -1879,7 +1879,7 @@ fn groups_of_several_columns_share_calls() {
         // A scalar beside the arrays: the total's inflow, scaled.
         vars["gain"] = json!({"type": "parameter", "default": 1.0});
         // An array with the same values in every column, summed over with a
-        // state, so that the lanes of a call read one buffer of it.
+        // state, but backed by a separate buffer in each column.
         vars["w"] = json!({"type": "parameter", "shape": ["salt"], "default": [0.25, 0.75]});
         let by_x = |v: &Value, f: &dyn Fn(usize, f64) -> f64| -> Value {
             fn each(v: &Value, f: &dyn Fn(f64) -> f64) -> Value {
@@ -1966,6 +1966,24 @@ fn groups_of_several_columns_share_calls() {
                 .collect()
         };
         let alone = bits(&spec);
+        // No increment bindings. The last column runs alone even with rounds off.
+        spec.set_chunk(X - 1);
+        assert_eq!(bits(&spec), alone);
+        if case == "relax" {
+            spec.set_chunk(X);
+            spec.spec.set_node_rounds(NodeRounds::DirectMasked);
+            spec.spec.set_lanes(4);
+            GROUP_CALL_OBSERVER.set(Some(|width, _, _| {
+                WIDTHS.with_borrow_mut(|w| _ = w.insert(width))
+            }));
+            let limited = bits(&spec);
+            GROUP_CALL_OBSERVER.set(None);
+            assert_eq!(limited, alone);
+            // Four groups per column, each with at most two salt lanes.
+            let widths = WIDTHS.take();
+            assert!(matches!(widths.last(), Some(1..=8)), "{widths:?}");
+            spec.spec.set_lanes(N);
+        }
         for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
             spec.spec.set_node_rounds(rounds);
             for chunk in [1, 3, X] {
