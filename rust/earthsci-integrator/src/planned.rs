@@ -11072,7 +11072,8 @@ mod tests {
         // One program each for the residual, frozen observeds, and combined document.
         assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
 
-        // Resuming the kernel's completed passes must not resolve slots again.
+        // Each group's node resolves its slots once, for every run of it, and
+        // resuming the kernel's completed passes does not resolve them again.
         use crate::algebraic::RELAX_SLOT_BUILDS;
         use crate::schedule::NodeRounds;
         spec.set_threads(1);
@@ -11085,11 +11086,12 @@ mod tests {
                 .unwrap();
             RELAX_SLOT_BUILDS.get()
         };
-        let alone = builds(NodeRounds::Off);
-        assert!(alone > 0);
+        let parts = 4 * groups.len();
+        assert_eq!(builds(NodeRounds::Off), parts);
+        assert_eq!(builds(NodeRounds::Off), 0);
         use std::sync::atomic::Ordering::Relaxed;
         let before = crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
-        assert_eq!(builds(NodeRounds::Direct), alone);
+        assert_eq!(builds(NodeRounds::Direct), 0);
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 
