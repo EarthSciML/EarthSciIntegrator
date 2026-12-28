@@ -139,10 +139,8 @@ class Switching:
     """Width of each independent site block, or one for serial decisions."""
     can_slide: bool
     """Whether the leaf's method can integrate a sliding mode."""
-    lasts: bool
-    """Whether the leaf's mode goes on where data changes inside an invocation. It does if no
-    switching function reads such data. A function that does can change its sign there without
-    a crossing, so the mode is decided again, as at the start of an invocation."""
+    buffers: frozenset[int]
+    """The numbers of the forcing buffers that the switching functions read."""
 
     @classmethod
     def of(cls, node: StepOptions, context: BuildContext) -> "Switching | None":
@@ -183,10 +181,11 @@ class Switching:
             state_free=state_free,
             cells=cells,
             can_slide=tableau(node.alg).family != "rosenbrock",
-            lasts=not any(
-                buffer.times.size > 1 and (surfaces.buffers is None or number in surfaces.buffers)
-                for number, buffer in enumerate(context.problem.forcing)
+            buffers=frozenset(
+                number
+                for number in range(len(context.problem.forcing))
                 for surfaces in found.values()
+                if surfaces.buffers is None or number in surfaces.buffers
             ),
         )
 

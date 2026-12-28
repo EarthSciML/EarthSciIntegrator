@@ -226,6 +226,10 @@ class Sweep:
         """Divide a run into spans. A sweep serves one run."""
         times = sweep_clock(clock, self.context)
         self.clock, count = times.clock, times.clock.macro.count
+        self._output_steps = {
+            "final": np.array([count]),
+            "saveat": self.clock.output_steps[self.clock.reported],
+        }.get(self._over, np.empty(0, int))
         self._longest = self._longest_span()
         kept = kept_boundaries(self.context.config, True, clock.macro.count)
         # Made one at a time when they are needed, because a run can have very many.
@@ -386,9 +390,8 @@ class Sweep:
 
     def outputs(self, span: Span) -> np.ndarray:
         """Return `ReverseInputs.outputs` for a span."""
-        clock, result = self.clock, np.zeros(self._longest)
-        ends = {"final": np.array([clock.macro.count]), "saveat": clock.output_steps}
-        steps = ends.get(self._over, np.empty(0, int))
+        result = np.zeros(self._longest)
+        steps = self._output_steps
         first, last = np.searchsorted(steps, span, side="right")
         np.add.at(result, steps[first:last] - 1 - span.first, 1.0)
         return result
