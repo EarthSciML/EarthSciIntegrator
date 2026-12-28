@@ -1035,6 +1035,37 @@ fn cbrt_eps() -> f64 {
 /// another's switching function: the two are coupled (§16.5).
 const COUPLED: f64 = 1e-6;
 
+thread_local! {
+    /// While the calling thread decides a leaf's sides: the first fault its
+    /// operators met since then.
+    static DECISION_FAULT: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+/// Runs `decide` and returns with its result the first fault an operator met
+/// in it. An operator's own record keeps its first fault of the run, which an
+/// earlier rejected step may have left, so it does not say this.
+pub(crate) fn catching_fault<R>(decide: impl FnOnce() -> R) -> (R, Option<String>) {
+    struct Restore(Option<Option<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECISION_FAULT.set(self.0.take());
+        }
+    }
+    let _restore = Restore(DECISION_FAULT.replace(Some(None)));
+    let r = decide();
+    (r, DECISION_FAULT.take().flatten())
+}
+
+/// Notes `fault` if the calling thread is in [`catching_fault`] and met none
+/// yet.
+pub(crate) fn note_fault(fault: impl FnOnce() -> String) {
+    DECISION_FAULT.with(|c| {
+        if let Some(first) = c.borrow_mut().as_mut() {
+            first.get_or_insert_with(fault);
+        }
+    });
+}
+
 /// Whether the decisions take a state-free surface's rate without its
 /// fields (D266). Only tests turn it off, to compare with the fields'
 /// rates.
@@ -1404,6 +1435,10 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         })[i]
     }
 
+    fn uses_free_rate(&self, i: usize) -> bool {
+        self.state_free[i] && STATE_FREE_RATES.load(Ordering::Relaxed)
+    }
+
     /// The decision of §16.4 for surface `i`, reached at `(u, t)`; `free`
     /// holds the state-free surfaces' rates at that point once computed.
     #[allow(clippy::too_many_arguments)]
@@ -1417,7 +1452,7 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
         t: f64,
         free: &mut Option<Vec<f64>>,
     ) -> Reached {
-        let (dm, dp) = if self.state_free[i] && STATE_FREE_RATES.load(Ordering::Relaxed) {
+        let (dm, dp) = if self.uses_free_rate(i) {
             let d = self.free_rate(free, i, u, p, t);
             (d, d)
         } else {
@@ -1483,8 +1518,24 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
 
     /// The mode at the start of an invocation, at `(u, t)` (§16.3).
     pub fn start(&self, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
+        self.start_with(u, p, t, &mut || self.b.hold_inputs(u, p, t))
+    }
+
+    /// `prepare` evaluates what the first step's fields hold constant, its
+    /// held inputs and frozen sum ([`Bound::freeze`]); it is called only when
+    /// a decision evaluates the fields.
+    pub(crate) fn start_with(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        prepare: &mut dyn FnMut(),
+    ) -> Result<(), String> {
         let g = self.g(u, p, t);
         let at_zero: Vec<usize> = (0..g.len()).filter(|&i| g[i] == 0.0).collect();
+        if at_zero.iter().any(|&i| !self.uses_free_rate(i)) {
+            prepare();
+        }
         let mut mode = Mode {
             side: g
                 .iter()

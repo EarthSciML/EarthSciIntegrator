@@ -23,6 +23,7 @@ from ..program.composite import compiles_children_once, run_visits, strang_visit
 from ..program.context import BuildContext
 from ..program.records import Kept
 from ..program.step_start import held_observeds
+from ..program.switching import Switching
 from ..schedule import (
     CoupledNode,
     EveryNode,
@@ -122,6 +123,8 @@ def _refuse_options(node: StepOptions | MapNode, context: BuildContext) -> None:
         raise UnsupportedError("the adjoint of observeds held during a step", node.id)
     if node.domain.clips and not node.is_adaptive:
         raise UnsupportedError("the adjoint of clipping to the domain at a fixed step", node.id)
+    if Switching.of(node, context) is not None:
+        raise UnsupportedError("the adjoint of a leaf that locates switching surfaces", node.id)
 
 
 def _sequence(node: SequenceNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
