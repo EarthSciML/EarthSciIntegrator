@@ -2546,7 +2546,9 @@ function advance!(run::Run, ctx::ExecCtx, node::SolveNode, u, ta::Float64, tb::F
         init = run.u0[info.dofs]
         warm = node.warm_start === :initial ? init : Float64.(u[info.dofs])
         o = _profile_in_solve(node.id) do
-            run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id, cells = node.cells, take = node.take[])
+            in_lane_solve() do
+                run_solve(node.ops, info, u, p, ta, node.method, warm, init, run.prob.pnames; id = node.id, cells = node.cells, take = node.take[])
+            end
         end
         o.ok || throw(RunFailure("SolveFailure", "solve node $(node.id) ($path) did not converge at t = $ta"))
         # Each target's values at the elements the node writes (spec/tape.md

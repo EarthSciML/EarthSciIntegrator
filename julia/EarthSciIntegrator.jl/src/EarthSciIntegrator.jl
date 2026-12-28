@@ -31,6 +31,7 @@ module EarthSciIntegrator
 
 using JSON
 using LinearAlgebra: dot
+using DataStructures: SortedDict
 using OrderedCollections: OrderedDict
 using Serialization: serialize, deserialize
 using SHA: sha256
@@ -166,6 +167,7 @@ include("scope.jl")
 include("algebraic_runtime.jl")
 include("trials.jl")
 include("group_runtime.jl")
+include("group_lanes.jl")
 include("group_trials.jl")
 include("handed_runtime.jl")
 include("serve.jl")

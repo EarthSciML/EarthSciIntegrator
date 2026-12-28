@@ -125,13 +125,18 @@ end
     end
 end
 
+function _profile_clock()
+    lane = current_lane()
+    return lane === nothing ? time_ns() : time_ns() - lane.paused
+end
+
 function _profile_node_start(layout, id)
     lock(() -> (_pnode(layout, id).invocations += 1), _PROFILE_LOCK)
-    return time_ns()
+    return _profile_clock()
 end
 
 function _profile_node_stop(layout, id, t0)
-    dt = (time_ns() - t0) / 1.0e9
+    dt = (_profile_clock() - t0) / 1.0e9
     lock(() -> (_pnode(layout, id).seconds += dt), _PROFILE_LOCK)
     return nothing
 end
@@ -168,12 +173,12 @@ function profile_count(id::AbstractString, c::Symbol, n::Integer = 1)
 end
 
 """The start of a document evaluation: its clock reading, `nothing` when the profile is off."""
-@inline _profile_document_start() = _profile_active() ? time_ns() : nothing
+@inline _profile_document_start() = _profile_active() ? _profile_clock() : nothing
 
 """Count the evaluation started at `t0` of the document at `path` at `at` (`:domain` or `:cells`) serving `served` cells; `whole` says why one inside a group covers the whole domain."""
 @inline _profile_document_stop(::Nothing, path, at, served, whole = nothing) = nothing
 @noinline function _profile_document_stop(t0::UInt64, path, at::Symbol, served::Integer, whole = nothing)
-    dt = (time_ns() - t0) / 1.0e9
+    dt = (_profile_clock() - t0) / 1.0e9
     name = _profile_name(path)
     lock(_PROFILE_LOCK) do
         d = get!(() -> _ProfileDoc(0, 0, 0.0, 0, String[]), _PROFILE[].documents, (name, at))

@@ -160,6 +160,7 @@ end
 
 """Makes the run the group's control asks for, and takes the control to the next."""
 function trial_run!(l::TrialLane)
+    next_cycle!()
     _open_run!(l)
     mode, quarter = l.node.reuse_jacobian, l.control.phase === QUARTER
     # A probe's quarters each factor their own matrix, even inside another pair.
@@ -258,6 +259,7 @@ function _run_pieces!(l::TrialLane)
         if !(phase in (WHOLE, SECOND)) && !(phase === START && l.carried !== nothing)
             with_trial_holds(l.holds) do
                 l.u, l.history = _lead(run, l.at, node, child, l.u, b)
+                at_position!(2 * length(children(child)) + 1)
                 l.regime = _wants_regime(l) ? locate_eval(node.locate, l.u, _params(run, l.ctx.mode), b) : nothing
             end
         end
@@ -386,12 +388,14 @@ function _start_trial!(l::TrialLane)
         l.carried = nothing
     end
     p = _params(run, l.ctx.mode)
+    at_position!(2 * length(children(l.child)) + 2)
     lim = first(limit_value(node.probs[l.group], node.limits[l.group], _place!(l, y), p, a))
     if l.tolW.named !== nothing
         fill_named!(l.tolW, _place!(l, y), p, a)
     end
     # Estimate the first pair after the leading nodes unless configured.
     first_trial = needs_first_pair(l.control)
+    at_position!(2 * length(children(l.child)) + 3)
     pair = NaN
     if first_trial
         most = trial_room(l.control, lim)

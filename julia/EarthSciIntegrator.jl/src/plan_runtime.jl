@@ -1095,9 +1095,11 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
     pool = gc === nothing && d.threads > 1 && get(task_local_storage(), :esi_executor_task, false) === true ?
         d.serial_pool : d.pool
     profiled = _profile_document_start()
-    w = _acquire(d, pool)
+    # A lane of a batch of groups fills the batch's buffers at its cell.
+    shared = shared_call(d, gc)
+    w = shared === nothing ? _acquire(d, pool) : shared.w
     try
-        U, P = w.U, w.P
+        U, P = w.U, shared === nothing ? w.P : shared.P[current_lane().index]
         # An evaluation at cells leaves the output of no whole-domain one.
         gc === nothing || (w.valid = false)
         batches = nothing
@@ -1168,8 +1170,10 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
                 EarthSciAST.rhs!(w.du, d.prog, w.ws, U, w.aux, P, Float64(t), set)
                 w.valid = true
             end
-        else
+        elseif shared === nothing
             group_cells_rhs!(gc, w.du, U, w.aux, P, Float64(t), set)
+        else
+            lane_rhs!(shared, gc, Float64(t), set)
         end
         remap === nothing && return f(w.du)
         gc === nothing && return f(w.du[remap])
@@ -1177,7 +1181,7 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing, shifts = (); at_cel
         # whole-domain bounds scan so only the callback's indices are read.
         return f(@inbounds view(w.du, remap))
     finally
-        _release(d, w, pool)
+        shared === nothing && _release(d, w, pool)
         _profile_document_stop(profiled, d.path, gc === nothing ? :domain : :cells, gc === nothing ? 0 : size(gc.cells, 2), whole)
     end
 end
