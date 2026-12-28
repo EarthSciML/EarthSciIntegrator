@@ -31,6 +31,7 @@ module EarthSciIntegrator
 
 using JSON
 using LinearAlgebra: dot
+using DataStructures: SortedDict
 using OrderedCollections: OrderedDict
 using Serialization: serialize, deserialize
 using SHA: sha256

@@ -69,6 +69,7 @@ mutable struct GroupLane
     set::Any
     outcome::Symbol
     done::Bool
+    paused::UInt64                  # wait time less its share of calls
     # What the test of the groups' writes compares (`GROUP_WRITE_CHECK`): a
     # state and its values before a node, for each node that is running.
     const watched::Vector{Tuple{Any, Any}}
@@ -78,7 +79,7 @@ mutable struct GroupLane
     const bound::Dict{Tuple{String, Bool}, Tuple{Any, Vector{Int}, Any}}
 end
 GroupLane(batch, index) =
-    GroupLane(batch, index, Channel{Symbol}(1), 0, 0, nothing, nothing, nothing, NaN, nothing, :served, false, Tuple{Any, Any}[], Dict{Tuple{String, Bool}, Tuple{Any, Vector{Int}, Any}}())
+    GroupLane(batch, index, Channel{Symbol}(1), 0, 0, nothing, nothing, nothing, NaN, nothing, :served, false, 0, Tuple{Any, Any}[], Dict{Tuple{String, Bool}, Tuple{Any, Vector{Int}, Any}}())
 
 struct LaneBatch
     lanes::Vector{GroupLane}
@@ -171,8 +172,10 @@ end
 
 function _wait_watched!(l::GroupLane)
     held = isempty(l.watched) ? nothing : [copy(u) for (u, _) in l.watched]
+    start = _profile_active() ? time_ns() : nothing
     put!(l.batch.back, nothing)
     outcome = take!(l.resume)
+    start === nothing || (l.paused += time_ns() - start)
     held === nothing && return outcome
     for ((u, before), was) in zip(l.watched, held), j in eachindex(u)
         # An element that this lane has changed itself stays different.
@@ -284,13 +287,23 @@ _alone!(l::GroupLane, c::SharedCall) =
 
 _bits(x::Float64) = reinterpret(UInt64, x)
 
-# Whether lanes `a` and `b` can be in one call of `c`: the same arrays, and
-# the same value of every parameter that is not a lane's own.
-function _together(c::SharedCall, a::GroupLane, b::GroupLane)
-    a.set === b.set || return false
-    p, q = c.P[a.index], c.P[b.index]
-    c.uniform && _bits(a.time) != _bits(b.time) && return false
-    return all(j -> _bits(p[j]) == _bits(q[j]) || (!c.uniform && j in c.own), eachindex(p))
+# Keep first-seen order and compare array sets by identity. Parameter
+# values (and uniform times) must agree bit for bit.
+function _lane_parts(c::SharedCall, ls)
+    parts = Vector{GroupLane}[]
+    sets = IdDict{Any, Dict{Vector{UInt64}, Vector{GroupLane}}}()
+    for l in ls
+        byvalue = get!(valtype(sets), sets, l.set)
+        p = c.P[l.index]
+        key = UInt64[_bits(p[j]) for j in eachindex(p) if c.uniform || !(j in c.own)]
+        c.uniform && push!(key, _bits(l.time))
+        part = get!(byvalue, key) do
+            push!(parts, GroupLane[])
+            last(parts)
+        end
+        push!(part, l)
+    end
+    return parts
 end
 
 function _lanes_rhs!(c::SharedCall, ls::Vector{GroupLane}, width::Int)
@@ -336,23 +349,32 @@ alone, to find those at fault, and the others are called without them.
 """
 function serve_lanes!(b::LaneBatch, c::SharedCall, ls::Vector{GroupLane})
     width = LANE_CALLS.masked ? length(b.lanes) : 0
-    rest = ls
-    while !isempty(rest)
-        first_lane = rest[1]
-        part = filter(l -> _together(c, first_lane, l), rest)
+    parts = _lane_parts(c, ls)
+    for (i, part) in enumerate(parts)
         if !c.uniform && refuses_lane_values(c, part)
             c.uniform = true
-            continue
+            remaining = reduce(vcat, parts[i:end])
+            return serve_lanes!(b, c, sort!(remaining; by = l -> l.index))
         end
-        rest = filter(l -> !(l in part), rest)
-        if _returns(() -> _lanes_rhs!(c, part, width))
-            foreach(l -> l.outcome = :served, part)
-            continue
+        start = _profile_active() ? time_ns() : nothing
+        try
+            if _returns(() -> _lanes_rhs!(c, part, width))
+                foreach(l -> l.outcome = :served, part)
+                continue
+            end
+            sound = filter(l -> _returns(() -> _alone!(l, c)), part)
+            foreach(l -> l.outcome = :alone, part)
+            served = length(sound) < length(part) && !isempty(sound) && _returns(() -> _lanes_rhs!(c, sound, width))
+            foreach(l -> l.outcome = served ? :served : :refused, sound)
+        finally
+            # Credit each suspended node and document its share exactly once.
+            if start !== nothing
+                share = (time_ns() - start) ÷ length(part)
+                for l in part
+                    l.paused -= share
+                end
+            end
         end
-        sound = filter(l -> _returns(() -> _alone!(l, c)), part)
-        foreach(l -> l.outcome = :alone, part)
-        served = length(sound) < length(part) && !isempty(sound) && _returns(() -> _lanes_rhs!(c, sound, width))
-        foreach(l -> l.outcome = served ? :served : :refused, sound)
     end
     return nothing
 end
@@ -403,23 +425,31 @@ function run_lanes(f, n::Int, bound::Set{Int}, programs::CellPrograms)
         t.sticky = true
         t
     end
+    waiting = SortedDict{Tuple{Int, Int}, Vector{GroupLane}}()
+    function enqueue(l)
+        l.done || push!(get!(Vector{GroupLane}, waiting, (l.cycle, l.position)), l)
+    end
     try
-        for t in tasks
+        for (l, t) in zip(b.lanes, tasks)
             schedule(t)
             take!(b.back)
+            enqueue(l)
         end
-        while true
-            waiting = filter(l -> !l.done, b.lanes)
-            isempty(waiting) && break
-            at = minimum(l -> (l.cycle, l.position), waiting)
-            now = filter(l -> (l.cycle, l.position) == at, waiting)
-            rest = now
-            while !isempty(rest)
-                c = rest[1].call::SharedCall
-                serve_lanes!(b, c, filter(l -> l.call === c, rest))
-                rest = filter(l -> l.call !== c, rest)
+        while !isempty(waiting)
+            now = pop!(waiting, first(waiting).first)
+            # Lanes can arrive at the same position in different rounds.
+            sort!(now; by = l -> l.index)
+            calls = OrderedDict{SharedCall, Vector{GroupLane}}()
+            for l in now
+                push!(get!(Vector{GroupLane}, calls, l.call::SharedCall), l)
             end
-            foreach(l -> _resume!(b, l, l.outcome), now)
+            for (c, ls) in calls
+                serve_lanes!(b, c, ls)
+            end
+            for l in now
+                _resume!(b, l, l.outcome)
+                enqueue(l)
+            end
         end
     finally
         for (l, t) in zip(b.lanes, tasks)

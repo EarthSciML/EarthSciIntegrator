@@ -226,6 +226,70 @@ end
         return outcomes, p.calls
     end
 
+    @testset "compatibility keeps identity, signed zeros and first-seen order" begin
+        lanes = [GL.GroupLane(nothing, i) for i in 1:4]
+        lanes[1].set = lanes[2].set = lanes[4].set = Ref(0)
+        lanes[3].set = Ref(0)
+        c = GL.SharedCall(GL.PassProgram[], nothing, GL.DocWorkspace(d.prog, 3, 1),
+            [2], [[0.0, 1.0], [-0.0, 1.0], [0.0, 1.0], [0.0, 2.0]], false)
+        @test GL._lane_parts(c, lanes) == [lanes[[1, 4]], lanes[[2]], lanes[[3]]]
+        c.uniform = true
+        @test GL._lane_parts(c, lanes) == [[l] for l in lanes]
+    end
+
+    @testset "later arrivals rejoin in lane order before a long tail" begin
+        order = Int[]
+        values, calls = served(Int[], false) do evaluate, i
+            if i == 1
+                GL.at_position!(1)
+                evaluate()
+            end
+            GL.at_position!(2)
+            evaluate()
+            push!(order, i)
+            if i == 2
+                for _ in 1:20
+                    evaluate()
+                end
+            end
+        end
+        @test values == [2.0, 4.0, 6.0]
+        @test order == [1, 2, 3]
+        @test calls == [[1], [1, 2, 3], fill([2], 20)...]
+    end
+
+    @testset "suspended lanes exclude another lane's work" begin
+        old = GL.profile_enabled()
+        GL.profile_enable!()
+        try
+            GL._profile_forward(run) do
+                layout = GL._profile_context()
+                delay = Ref(0.0)
+                start = time_ns()
+                values, _ = served(Int[], false) do evaluate, i
+                    if i == 3
+                        before = time_ns()
+                        sleep(0.05)
+                        delay[] = (time_ns() - before) / 1e9
+                    end
+                    t = GL._profile_node_start(layout, "lane_test")
+                    doc_start = GL._profile_document_start()
+                    evaluate()
+                    GL._profile_document_stop(doc_start, "lane_test", :cells, 1)
+                    GL._profile_node_stop(layout, "lane_test", t)
+                end
+                budget = (time_ns() - start) / 1e9 - delay[]
+                @test values == [2.0, 4.0, 6.0]
+                doc = GL._PROFILE[].documents[("lane_test", :cells)]
+                @test doc.evaluations == 3
+                @test 0 < doc.seconds <= layout.nodes["lane_test"].seconds <= budget
+            end
+        finally
+            GL.profile_enable!(old)
+            GL.profile_reset!()
+        end
+    end
+
     @testset "a failed call" begin
         values, calls = served((f, i) -> f(), Int[], false)
         @test values == [2.0, 4.0, 6.0] && calls == [[1, 2, 3]]
