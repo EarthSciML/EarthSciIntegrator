@@ -398,7 +398,7 @@ def _runs(points: np.ndarray) -> list[tuple[int, np.ndarray]]:
     first = np.concatenate([[0], ends])
     lengths = np.diff(np.concatenate([first, [len(points)]]))
     # Find the few lengths in order without sorting all runs of an irregular band.
-    different = []
+    different: list[int] = []
     remaining = lengths
     while remaining.size:
         if len(different) == _MOST_LENGTHS:
