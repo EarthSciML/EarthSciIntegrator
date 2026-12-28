@@ -451,7 +451,7 @@ function run_lanes(f, n::Int, bound::Set{Int}, programs::CellPrograms)
     end
     waiting = SortedDict{Tuple{Int, Int}, Vector{GroupLane}}()
     function enqueue(l)
-        l.done || push!(get!(Vector{GroupLane}, waiting, (l.cycle, l.position)), l)
+        return l.done || push!(get!(Vector{GroupLane}, waiting, (l.cycle, l.position)), l)
     end
     try
         for (l, t) in zip(b.lanes, tasks)
