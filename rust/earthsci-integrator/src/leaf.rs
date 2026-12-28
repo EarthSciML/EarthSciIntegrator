@@ -2509,12 +2509,41 @@ impl<T: Scalar> LeafSpec<T> {
         // (spec/methods.md §16.3, §16.6), with the parameters as the
         // invocation receives them.
         let run_err = |e: String| Error::Unimplemented(format!("leaf {}: {e}", self.id));
-        let mut mon: Vec<f64> = Vec::new();
-        if let Some(s) = sw {
+        // A decision's own evaluations: a fault in one is the leaf's error,
+        // not the rates its NaN would give (spec/plan.md §5.4.1).
+        let decide = |t: f64, d: &mut dyn FnMut() -> Result<(), String>| {
+            let (r, fault) = crate::switching::catching_fault(d);
+            if let Some(f) = fault {
+                return Err(Error::Run(format!(
+                    "leaf {}: deciding the sides of its switching surfaces at t = {t:?}: {f}",
+                    self.id
+                )));
+            }
+            r.map_err(run_err)
+        };
+        // The mode is that of the first step's field, with the held inputs and
+        // the frozen sum a step of size `h` from here takes (spec/plan.md
+        // §5.4.1, spec/run-config.md §4.6).
+        let start = |mon: &mut Vec<f64>, pbuf: &mut [f64], u: &[T], h: f64| -> Result<(), Error> {
+            let Some(s) = sw else { return Ok(()) };
             b.set_step(t0, t1 - t0);
             s.set_scale(t1 - t0);
-            s.start(u, call.p, t0).map_err(run_err)?;
-            mon = s.monitors(u, call.p, t0);
+            let pb = self.params(call.p, pbuf, Some(h), call);
+            let mut prepare = || b.freeze(u, pb, t0, h, &held);
+            decide(t0, &mut || s.start_with(u, call.p, t0, &mut prepare))?;
+            // An `every` entry fires only on a step.
+            held.borrow_mut().pending.clear();
+            *mon = s.monitors(u, call.p, t0);
+            Ok(())
+        };
+        let mut mon: Vec<f64> = Vec::new();
+        // A frozen firing or a held input bound to the leaf step can
+        // change the starting side on each attempt.
+        let size_dependent = !self.frozen.is_empty() || (leaf_bound && b.holds.is_some());
+        if let Some((steps, _)) = call.replay {
+            start(&mut mon, pbuf, u, steps.first().map_or(t1 - t0, |s| s[1]))?;
+        } else if !size_dependent {
+            start(&mut mon, pbuf, u, t1 - t0)?;
         }
         // After every accepted step (spec/methods.md §16.6): when a monitor
         // crossed, the decisions at its end; a change of mode drops the
@@ -2529,7 +2558,7 @@ impl<T: Scalar> LeafSpec<T> {
             let end = s.monitors(u, call.p, t);
             if crate::switching::Switched::<T>::crossed(mon, &end) {
                 let before = s.mode.borrow().clone();
-                s.after(mon, &end, u, call.p, t).map_err(run_err)?;
+                decide(t, &mut || s.after(mon, &end, u, call.p, t))?;
                 if *s.mode.borrow() != before {
                     *cache = None;
                 }
@@ -2648,6 +2677,10 @@ impl<T: Scalar> LeafSpec<T> {
                 // DeltaMin = 1e-5 (rosenbrock.f90:339-340).
                 None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
+                    let cap = dtmax.min(stops.next_after(t0).0 - t0);
+                    if size_dependent {
+                        start(&mut mon, pbuf, u, cap)?;
+                    }
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
                     let pb = self.params(call.p, pbuf, Some(0.0), call);
                     let inp = InitDtInput {
@@ -2656,7 +2689,7 @@ impl<T: Scalar> LeafSpec<T> {
                         dtmin,
                         // Capped at the first stop, as OrdinaryDiffEqCore's
                         // _determine_initdt does (spec/methods.md §9).
-                        dtmax: dtmax.min(stops.next_after(t0).0 - t0),
+                        dtmax: cap,
                         tol,
                         order: self.method.order(),
                         small: 1e-6,
@@ -2729,6 +2762,9 @@ impl<T: Scalar> LeafSpec<T> {
             ) {
                 out.retcode = rc;
                 break;
+            }
+            if out.accepted == 0 && size_dependent {
+                start(&mut mon, pbuf, u, h)?;
             }
             let tnew = if is_stop { ts } else { t + h };
             if is_stop && h < eps_f64(t) {

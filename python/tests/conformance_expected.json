@@ -104,5 +104,11 @@
       "m2.data_monthly.tsit5"
     ],
     "skipped": {}
+  },
+  "output": {
+    "runs": [
+      "output.zarr"
+    ],
+    "skipped": {}
   }
 }

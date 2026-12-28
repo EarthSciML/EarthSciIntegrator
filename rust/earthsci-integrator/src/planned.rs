@@ -4787,6 +4787,7 @@ impl PlannedOperator {
 
     /// Records the first evaluation fault.
     fn record(&self, doc: &str, e: String) {
+        crate::switching::note_fault(|| format!("operator {}: its {doc} document: {e}", self.name));
         crate::lanes::record_fault(&self.fault, || format!("its {doc} document: {e}"));
     }
 
