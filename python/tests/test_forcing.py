@@ -396,7 +396,8 @@ def test_a_value_of_another_shape():
 
 @pytest.mark.parametrize("dt", [0.1, None])
 def test_a_fault_after_a_change_inside_a_macro_step(dt):
-    """The macro step from 1 to 2 fails after the changes at 1.5 and 1.9, and did not happen."""
+    """The macro step from 1 to 2 fails after the changes at 1.5 and 1.9, and did not happen.
+    The outputs that it reached stay."""
     control = Control(abstol=1e-7, reltol=1e-5)
     node = leaf("root", "forced", alg="BS3", dt=dt, control=control)
     outputs = [0.6, 1.0, 1.2, 1.9]
@@ -405,9 +406,11 @@ def test_a_fault_after_a_change_inside_a_macro_step(dt):
     assert 1.9 <= failed.failure.time <= 1.95
     assert failed.final_time == 1.0
     shorter = run(forced_run(node, (0.0, 1.0), 1.0, [0.6, 1.0], history=True))
-    np.testing.assert_allclose(failed.states, shorter.states, rtol=100 * RTOL)
-    np.testing.assert_array_equal(failed.final_state, failed.states[-1])
-    np.testing.assert_array_equal(failed.times, [0.0, 0.6, 1.0])
+    whole = run(forced_run(node, TSPAN, 1.0, outputs))
+    np.testing.assert_allclose(failed.states[:3], shorter.states, rtol=100 * RTOL)
+    np.testing.assert_allclose(failed.states, whole.states[:5], rtol=100 * RTOL)
+    np.testing.assert_array_equal(failed.final_state, failed.states[2])
+    np.testing.assert_array_equal(failed.times, [0.0, 0.6, 1.0, 1.2, 1.9])
     assert [record.path for record in failed.tape.records] == ["0/root", "0"]
     assert (failed.accepted, failed.rhs_calls) == (shorter.accepted, shorter.rhs_calls)
     assert [c.macro_index for c in failed.checkpoints] == [0, 1]

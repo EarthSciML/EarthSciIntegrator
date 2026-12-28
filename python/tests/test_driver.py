@@ -40,9 +40,6 @@ from earthsci_integrator.program.segment import build_segment
 from earthsci_integrator.program.status import ReturnCode
 from earthsci_integrator.schedule import (
     MapNode,
-    Output,
-    OutputSink,
-    Restart,
     SequenceNode,
     StrangNode,
 )
@@ -203,8 +200,8 @@ def test_only_what_an_output_asks_for_leaves_the_device(monkeypatch):
     asked = []
     original = driver._due_states
 
-    def spy(samples, u, inside, at_end):
-        rows = original(samples, u, inside, at_end)
+    def spy(samples, u, slots):
+        rows = original(samples, u, slots)
         asked.append(rows.shape)
         return rows
 
@@ -235,6 +232,7 @@ def test_short_segments_do_not_scan_the_whole_clock(monkeypatch):
             clock,
             stops=clock.stops.view(RunArray),
             output_steps=clock.output_steps.view(RunArray),
+            output_ends=clock.output_ends.view(RunArray),
             leaves=(replace(table, computed=table.computed.view(RunArray)),),
         )
 
@@ -492,11 +490,4 @@ def test_what_the_run_loop_does_not_support(tmp_path):
         with pytest.raises(UnsupportedError, match=construct):
             run(spec)
 
-    def configured(**settings):
-        return replace(spec, config=replace(spec.config, **settings))
-
-    sink = OutputSink(path="out", group="", times=(1.0,), axes={}, variables={})
-    output = Output(times=(1.0,), stream_only=False, time_units="s", sinks=(sink,))
-    refused("restart", configured(restart=Restart(path="out")))
-    refused("output streams", configured(output=output))
     refused("directory", with_options(spec, checkpoint_dir=tmp_path))
