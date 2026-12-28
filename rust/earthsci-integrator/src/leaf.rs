@@ -2521,13 +2521,27 @@ impl<T: Scalar> LeafSpec<T> {
             }
             r.map_err(run_err)
         };
-        let mut mon: Vec<f64> = Vec::new();
-        if let Some(s) = sw {
+        // The mode is that of the first step's field, with the held inputs and
+        // the frozen sum a step of size `h` from here takes (spec/plan.md
+        // §5.4.1, spec/run-config.md §4.6).
+        let start = |mon: &mut Vec<f64>, pbuf: &mut [f64], u: &[T], h: f64| -> Result<(), Error> {
+            let Some(s) = sw else { return Ok(()) };
             b.set_step(t0, t1 - t0);
             s.set_scale(t1 - t0);
-            decide(t0, &mut || s.start(u, call.p, t0))?;
-            mon = s.monitors(u, call.p, t0);
-        }
+            let pb = self.params(call.p, pbuf, Some(h), call);
+            let mut prepare = || b.freeze(u, pb, t0, h, &held);
+            decide(t0, &mut || s.start(u, call.p, t0, &mut prepare))?;
+            // An `every` entry fires only on a step.
+            held.borrow_mut().pending.clear();
+            *mon = s.monitors(u, call.p, t0);
+            Ok(())
+        };
+        let mut mon: Vec<f64> = Vec::new();
+        let first = match call.replay {
+            Some((steps, _)) => steps.first().map_or(t1 - t0, |s| s[1]),
+            None => (self.dtmax.unwrap_or(t1 - t0)).min(stops.next_after(t0).0 - t0),
+        };
+        start(&mut mon, pbuf, u, first)?;
         // After every accepted step (spec/methods.md §16.6): when a monitor
         // crossed, the decisions at its end; a change of mode drops the
         // stored first-same-as-last value, which is the old mode's field.
@@ -2741,6 +2755,12 @@ impl<T: Scalar> LeafSpec<T> {
             ) {
                 out.retcode = rc;
                 break;
+            }
+            // Which `every` entries fire, and so the frozen sum, depends on the
+            // attempt's size: until a step is accepted, each attempt decides
+            // the starting mode from its own.
+            if out.accepted == 0 && !self.frozen.is_empty() {
+                start(&mut mon, pbuf, u, h)?;
             }
             let tnew = if is_stop { ts } else { t + h };
             if is_stop && h < eps_f64(t) {

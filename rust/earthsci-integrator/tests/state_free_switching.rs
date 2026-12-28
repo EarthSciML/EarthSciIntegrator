@@ -109,18 +109,22 @@ fn check_decision_probes(spec: &mut RunSpec<f64>, u: &[f64], p: &[f64]) {
     let bound = leaf.bound(u);
     bound.set_step(0.0, 0.0);
     let sw = Switched::new(&bound, p.len(), true).unwrap();
-    sw.start(u, p, 0.0).unwrap();
+    sw.start(u, p, 0.0, &mut || bound.hold_inputs(u, p, 0.0))
+        .unwrap();
     assert_eq!(op.holds.swap(0, Relaxed), 1);
     // One initial g, four probes for the state-reading surface in each
     // of two passes, and two probes shared by all state-free decisions.
     assert_eq!(counts(), (11, 4));
 
     // With s above zero, only state-free surfaces start at zero.
-    sw.start(&vec![1.0; u.len()], p, 0.0).unwrap();
+    sw.start(&vec![1.0; u.len()], p, 0.0, &mut || {
+        panic!("no field is evaluated")
+    })
+    .unwrap();
     assert_eq!(op.holds.load(Relaxed), 0);
 
     bound.set_step(0.37, 0.01);
-    sw.start(u, p, 0.37).unwrap();
+    sw.start(u, p, 0.37, &mut || ()).unwrap();
     let start = sw.monitors(u, p, 0.37);
     let end = sw.monitors(u, p, 0.38);
     let before = sw.held_parameters(p).unwrap();

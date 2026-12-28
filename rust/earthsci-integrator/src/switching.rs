@@ -1517,15 +1517,20 @@ impl<'b, 'a, T: Scalar> Switched<'b, 'a, T> {
     }
 
     /// The mode at the start of an invocation, at `(u, t)` (§16.3).
-    pub fn start(&self, u: &[T], p: &[f64], t: f64) -> Result<(), String> {
+    /// `prepare` evaluates what the first step's fields hold constant, its
+    /// held inputs and frozen sum ([`Bound::freeze`]); it is called only when
+    /// a decision evaluates the fields.
+    pub fn start(
+        &self,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        prepare: &mut dyn FnMut(),
+    ) -> Result<(), String> {
         let g = self.g(u, p, t);
         let at_zero: Vec<usize> = (0..g.len()).filter(|&i| g[i] == 0.0).collect();
-        // Only decisions that evaluate the fields need held inputs
-        // (spec/plan.md §5.4.1). A split_explicit stage already took them.
-        if at_zero.iter().any(|&i| !self.uses_free_rate(i))
-            && crate::forcing::StageHoldScope::current().is_none()
-        {
-            self.b.hold_inputs(u, p, t);
+        if at_zero.iter().any(|&i| !self.uses_free_rate(i)) {
+            prepare();
         }
         let mut mode = Mode {
             side: g

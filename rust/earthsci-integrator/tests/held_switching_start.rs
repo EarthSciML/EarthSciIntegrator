@@ -22,11 +22,21 @@ fn json_of(path: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// The forward run of the fixture's run config `case` on `model` from
-/// `M.x = 1`, and the model's states' positions.
+/// [`run_config`] of the fixture's run config `case`.
 fn run(
     tag: &str,
     case: &str,
+    model: &Value,
+) -> (Result<ForwardRun<f64>, String>, HashMap<String, usize>) {
+    let rc = json_of(&fixture().join(format!("{case}.run.json")));
+    run_config(tag, rc, model)
+}
+
+/// The forward run of `rc` on `model` from `M.x = 1`, and the model's states'
+/// positions.
+fn run_config(
+    tag: &str,
+    mut rc: Value,
     model: &Value,
 ) -> (Result<ForwardRun<f64>, String>, HashMap<String, usize>) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -34,7 +44,6 @@ fn run(
         .join(tag);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut rc = json_of(&fixture().join(format!("{case}.run.json")));
     rc["model"] = "model.esm".into();
     std::fs::write(dir.join("model.esm"), model.to_string()).unwrap();
     std::fs::write(dir.join("run.json"), rc.to_string()).unwrap();
@@ -147,4 +156,57 @@ fn a_fault_on_the_opposite_side_at_a_crossing_stops_the_run() {
         e.contains("operator s: its right-hand-side document"),
         "{e}"
     );
+}
+
+/// The accepted steps `(t, h)` of the `k`-th leaf record.
+fn steps(fwd: &ForwardRun<f64>, k: usize) -> Vec<(f64, f64)> {
+    let mut leaves = fwd.tape.records.iter().filter_map(|r| match r {
+        TapeRecord::Leaf { steps, .. } => Some(steps.iter().map(|s| (s[0], s[1])).collect()),
+        _ => None,
+    });
+    leaves.nth(k).expect("a leaf record")
+}
+
+/// `x` moves only by the frozen operator `m`, whose sum is part of the field
+/// the starting side is decided from (spec/run-config.md §4.6).
+#[test]
+fn a_leaf_starts_on_the_side_its_frozen_operator_carries_it_to() {
+    let model = json_of(&fixture().join("model.esm"));
+    for case in ["rodas4", "tsit5"] {
+        let mut rc = json_of(&fixture().join(format!("{case}.run.json")));
+        let leaf = &mut rc["schedule"]["sequence"][0];
+        leaf["leaf"] = "s".into();
+        leaf["frozen"] = json!(["m"]);
+        let (fwd, at) = run_config(&format!("frozen_{case}"), rc, &model);
+        let fwd = fwd.unwrap_or_else(|e| panic!("{case}: {e}"));
+        let end = &fwd.outputs.last().unwrap().1;
+        assert!((end[at["M.x"]] - 1.5).abs() <= 1e-12, "{case}: {end:?}");
+        assert!((end[at["S.c"]] - 2.0).abs() <= 1e-12, "{case}: {end:?}");
+        let first = steps(&fwd, 0)[0].1;
+        assert!(first > 1e-6, "{case}: a first step of {first:e}");
+    }
+}
+
+/// The frozen `m` fires at t = 1.5, inside the first step of the leaf's second
+/// invocation, and carries `x` off the surface for that whole step: the side
+/// is decided from the sum the step takes, so no crossing is located.
+#[test]
+fn a_firing_inside_the_first_step_decides_the_side() {
+    let mut model = json_of(&fixture().join("model.esm"));
+    model["solver"]["time_span"]["end"] = 2.into();
+    model["models"]["Rad"]["variables"]["y"]["default"] = 0.into();
+    model["models"]["Rad"]["equations"][1]["rhs"] = 4.into();
+    let mut rc = json_of(&fixture().join("rodas4.run.json"));
+    let leaf = &mut rc["schedule"]["sequence"][0];
+    leaf["leaf"] = "s".into();
+    leaf["control"]["dt0"] = 1.into();
+    leaf["control"]["maxiters"] = 2.into();
+    leaf["frozen"] = json!([{"every": "m", "period": 2, "phase": 1.5, "hold": "tendency"}]);
+    let (fwd, at) = run_config("every", rc, &model);
+    let fwd = fwd.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(steps(&fwd, 2), [(1.0, 1.0)]);
+    let end = &fwd.outputs.last().unwrap().1;
+    for (v, want) in [("M.x", 3.0), ("Rad.y", 8.0), ("S.c", 3.0)] {
+        assert!((end[at[v]] - want).abs() <= 1e-12, "{v} = {:?}", end[at[v]]);
+    }
 }
