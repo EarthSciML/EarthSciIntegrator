@@ -120,7 +120,7 @@ fn a_failed_hold_reports_the_original_document() {
     rad["equations"][0]["rhs"] =
         json!({"op": "index", "args": ["T", {"op": "+", "args": ["M.x", 2]}]});
     let (fwd, _) = run("hold_fault", "tsit5", &model);
-    let e = fwd.err().expect("the hold should fail");
+    let e = fwd.expect_err("the hold should fail");
     assert!(e.contains("operator m: its held-values document"), "{e}");
     assert!(e.contains("deciding the sides"), "{e}");
 }
@@ -138,7 +138,7 @@ fn a_fault_on_the_opposite_side_at_a_crossing_stops_the_run() {
     rhs["args"][1] = json!({"op":"index","args":["T", {"op":"+","args":["Rad.y",2]}]});
     *rhs = json!({"op":"-", "args":[rhs.take(),"c"]});
     let (fwd, _) = run("cross_fault", "tsit5", &model);
-    let e = fwd.err().expect("the crossing should fail");
+    let e = fwd.expect_err("the crossing should fail");
     assert!(
         e.contains("deciding the sides of its switching surfaces at t = 0.5"),
         "{e}"
