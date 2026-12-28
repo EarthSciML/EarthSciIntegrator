@@ -129,7 +129,8 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
     let (fd, fo) = (tape_pass(&d, "fuse"), tape_pass(&o, "fuse"));
     assert!(fd.on && fd.builds == d.builds, "{d}");
     assert!(!fo.on && fo.builds == 0 && fo.fired == 0, "{o}");
-    // Tape lowering only runs read_axes when fusion is enabled.
+    // read_axes relies on fusion to absorb broadcast gathers. Its switch
+    // stays on, but it cannot run without fuse.
     let (rd, ro) = (tape_pass(&d, "read_axes"), tape_pass(&o, "read_axes"));
     assert!(rd.on && rd.builds == d.builds, "{d}");
     assert!(ro.on && ro.builds == 0 && ro.fired == 0, "{o}");

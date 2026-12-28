@@ -21,13 +21,13 @@ from referencing import Registry, Resource
 
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
-from .kernels.linear import DIRECT_SOLVERS
+from .kernels.linear import UNSUPPORTED_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
-from .program.linearization import automatic_linsolve
+from .program.linearization import UNSUPPORTED_PRECISIONS, automatic_linsolve
 from .program.solve_attempts import UNSUPPORTED_OPTIONS
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
@@ -714,6 +714,9 @@ def parse_adjoint(raw: Json, planned: Json | None = None) -> Adjoint:
     )
 
 
+_BITS = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64}
+
+
 def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str, PrecisionRoles]:
     """Return every role of every node that takes steps, by id (spec/plan.md §7.5)."""
     unknown = raw.keys() - {"default", *known, *(node.id for node in walk(root))}
@@ -725,15 +728,18 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
     for node in walk(root):
         if not isinstance(node, StepOptions | SplitExplicitNode):
             continue
+        sources = dict.fromkeys(raw.get("default", {}), "default")
         by_operator: dict[str, str] = {}
         for name in node.operators:
             for role, kind in raw.get(name, {}).items():
+                sources[role] = name
                 if by_operator.setdefault(role, kind) != kind:
                     raise _refusal(
                         "precision_conflict",
                         f"/precision/{name}",
                         f"the operators of node {node.id!r} disagree on {role}",
                     )
+        sources.update(dict.fromkeys(raw.get(node.id, {}), node.id))
         roles = {**raw.get("default", {}), **by_operator, **raw.get(node.id, {})}
         state = roles.get("state", "f64")
         rhs = roles.get("rhs", state)
@@ -741,13 +747,26 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
             raise _refusal(
                 "precision_rhs_below_state", "/precision", f"rhs is below state at {node.id!r}"
             )
-        resolved[node.id] = PrecisionRoles(
+        resolved[node.id] = own = PrecisionRoles(
             state=state,
             rhs=rhs,
             jacobian=roles.get("jacobian", rhs),
             factors=roles.get("factors", rhs),
             tables=roles.get("tables", "f64"),
         )
+        # These methods lose their order with a matrix that is not exact.
+        if (
+            isinstance(node, StepOptions)
+            and tableau(node.alg).family == "rosenbrock"
+            and node.alg != "Rosenbrock23"
+        ):
+            for role in ("jacobian", "factors"):
+                if _BITS[getattr(own, role)] < _BITS[rhs]:
+                    raise _refusal(
+                        "precision_low_with_classical_rosenbrock",
+                        f"/precision/{sources[role]}",
+                        f"node {node.id!r} takes {node.alg} with {role} below {rhs}",
+                    )
     return resolved
 
 
@@ -957,11 +976,10 @@ def _output(raw: Json) -> Output:
 # What this runtime can run
 
 
-def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> bool:
-    operators = node.evaluated if isinstance(node, LeafNode) else node.operators
+def _low_precision(node: SplitExplicitNode, config: RunConfig) -> bool:
     return any(
         config.precision.get(name, PrecisionRoles()) != PrecisionRoles()
-        for name in ("default", node.id, *operators)
+        for name in ("default", node.id, *node.operators)
     )
 
 
@@ -1001,10 +1019,13 @@ _NOT_SUPPORTED: tuple[
         "jacobian {0.jacobian!r}",
         lambda leaf, _: leaf.linsolve is not None and leaf.jacobian != "symbolic",
     ),
-    (
-        LeafNode,
-        "linsolve {0.linsolve.kind!r}",
-        lambda leaf, _: leaf.linsolve is not None and leaf.linsolve.kind not in DIRECT_SOLVERS,
+    *(
+        (
+            LeafNode,
+            construct.replace("{0.", "{0.linsolve."),
+            lambda leaf, _, applies=applies: leaf.linsolve is not None and applies(leaf.linsolve),
+        )
+        for construct, applies in UNSUPPORTED_SOLVERS
     ),
     (
         LeafNode,
@@ -1025,7 +1046,15 @@ _NOT_SUPPORTED: tuple[
             and tableau(leaf.alg).family != "rosenbrock"
         ),
     ),
-    ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
+    (SplitExplicitNode, "a precision other than f64", _low_precision),
+    *(
+        (
+            LeafNode,
+            construct,
+            lambda leaf, config, applies=applies: applies(leaf, config.precision),
+        )
+        for construct, applies in UNSUPPORTED_PRECISIONS
+    ),
     *(
         (
             RunConfig,
