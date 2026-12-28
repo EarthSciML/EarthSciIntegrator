@@ -235,6 +235,26 @@ fn every_cell_has_the_bits_of_the_column_alone() {
     assert!(accepted.iter().any(|a| *a != accepted[0]), "{accepted:?}");
 }
 
+/// The store of kept values has room for the cells that go through the
+/// schedule together, so none evicts another's: with chunks of two cells or
+/// more it holds the sets of all six here, and each is computed once in a
+/// run. (With one cell at a time it holds four sets, and the next macro step
+/// computes them again.)
+#[test]
+fn cells_of_a_chunk_do_not_evict_each_others_kept_values() {
+    let files = lifted_files("kept");
+    for chunk in [X * Y, 2] {
+        let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+        let timeline = plan.cell.timeline.clone();
+        let mut spec = LiftedSpec::new(plan, None).unwrap();
+        spec.set_chunk(chunk);
+        let before = timeline.kept_evaluations().unwrap();
+        spec.forward().unwrap();
+        let made = timeline.kept_evaluations().unwrap() - before;
+        assert_eq!(made, X * Y, "{chunk} cells at a time");
+    }
+}
+
 /// A caller's values for one cell change that cell only, and every cell has
 /// the bits of the column alone started from the same values.
 #[test]
