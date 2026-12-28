@@ -4,13 +4,14 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from ..errors import RunError
+from ..errors import RunError, UnsupportedError
 from ..host.driver import run, spec_of
 from ..host.replay import clock_of_run
 from ..host.results import ForwardRun
 from ..plan import LoadedPlan
 from ..problem import RunSpec
 from .objective import adjoint_of, differentiated, functional_value
+from .steps import require_parameters
 from .sweep import Sweep
 
 __all__ = ["Gradient", "gradient"]
@@ -56,7 +57,9 @@ def gradient(
     RunError
         The run failed.
     """
-    spec, sweep, wants_state, parameters = prepare(plan)
+    problem = spec_of(plan).problem
+    planned = _same(u0, problem.u0) and _same(p, problem.p)
+    spec, sweep, wants_state, parameters = prepare(plan, planned_start=planned)
     forward = run(spec, u0=u0, p=p)
     if forward.failure is not None:
         raise RunError(forward.failure.message)
@@ -70,13 +73,29 @@ def gradient(
     )
 
 
-def prepare(plan: LoadedPlan | RunSpec) -> tuple[RunSpec, Sweep, bool, np.ndarray]:
+def _same(given: np.ndarray | None, planned: np.ndarray) -> bool:
+    return given is None or np.array_equal(given, planned, equal_nan=True)
+
+
+def prepare(
+    plan: LoadedPlan | RunSpec, *, planned_start: bool = True
+) -> tuple[RunSpec, Sweep, bool, np.ndarray]:
     """Return a run that keeps its history, its reverse sweep, and what `adjoint.wrt` asks for.
 
-    This raises for everything that `gradient` refuses before it runs anything.
+    This raises for everything that `gradient` refuses before it runs anything. With
+    `planned_start` the initial state is the one that the equations of the model give, so a
+    parameter that these read has a derivative through it too (spec/adjoint.md §6.2).
     """
     spec = spec_of(plan)
     adjoint = adjoint_of(spec)
     spec = spec_of(replace(spec, options=replace(spec.options, history=True)))
     wants_state, parameters = differentiated(adjoint, spec.problem)
-    return spec, Sweep(spec, bool(parameters.any())), wants_state, parameters
+    if planned_start:
+        for name, wanted in zip(spec.problem.param_names, parameters, strict=True):
+            if wanted and name in spec.problem.initial_parameters:
+                raise UnsupportedError(
+                    f"the adjoint with respect to {name!r}, which the initial state depends on"
+                )
+    sweep = Sweep(spec, bool(parameters.any()))
+    require_parameters(spec, parameters)
+    return spec, sweep, wants_state, parameters

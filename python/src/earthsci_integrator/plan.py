@@ -3,18 +3,24 @@
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from os import PathLike
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .data import constant_data
+from .data import plan_data
 from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
 from .operators.plan_problem import plan_problem, scheduled_operators
-from .parse_schedule import check_version, parse_plan, require_supported, schema_problem
+from .parse_schedule import (
+    check_version,
+    parse_adjoint,
+    parse_plan,
+    require_supported,
+    schema_problem,
+)
 from .problem import DataOptions, RunOptions, RunSpec
 from .schedule import RunConfig
 
@@ -148,15 +154,21 @@ def load_plan(
     *,
     data: DataOptions | None = None,
     options: RunOptions | None = None,
+    adjoint: Mapping[str, Any] | None = None,
 ) -> LoadedPlan:
     """Load a plan: read it, build its operators and refuse what cannot run.
+
+    `adjoint` is what `gradient` is to differentiate, written as the `adjoint` of a run
+    configuration. A plan holds its own only if it has output streams (spec/plan.md §7.3), and
+    this takes the place of that one. The plan has the derivatives by those parameters alone
+    that the run configuration it was made from named.
 
     Both values of the plan's `backend` load, and both run on this runtime's one stepper.
 
     Raises
     ------
     ConfigError
-        The plan is malformed or stale, or JAX's 64-bit mode is off.
+        The plan or `adjoint` is malformed, the plan is stale, or JAX's 64-bit mode is off.
     UnsupportedError
         The plan uses a construct this runtime does not implement.
     """
@@ -164,16 +176,27 @@ def load_plan(
     files = load_plan_files(directory)
     if "gradient_output" in files.raw:
         raise UnsupportedError("the plan entry gradient_output")
+    if adjoint is not None:
+        files = _with_adjoint(files, adjoint)
     require_supported(files.config)
     data = data or DataOptions()
     return LoadedPlan(files=files, data=data, spec=_build_spec(files, data, options))
+
+
+def _with_adjoint(files: PlanFiles, adjoint: Mapping[str, Any]) -> PlanFiles:
+    raw = dict(adjoint)
+    defect = schema_problem(raw, "run-config", "/$defs/adjoint")
+    if defect is not None:
+        raise ConfigError(f"adjoint: {defect}")
+    parsed = parse_adjoint(raw, files.raw.get("checkpoint_schedule"))
+    return replace(files, config=replace(files.config, adjoint=parsed))
 
 
 def _build_spec(files: PlanFiles, data: DataOptions, options: RunOptions | None) -> RunSpec:
     """Return the run of a plan, with an operator built from its derived documents."""
     t0, tf = files.tspan
     scheduled_operators(files)
-    problem = plan_problem(files, constant_data(files, data))
+    problem = plan_problem(files, plan_data(files, data))
     require_supported(files.config, problem.layout)
     output = files.config.output
     return RunSpec(

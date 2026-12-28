@@ -1004,7 +1004,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     end
     ctrl = get(spec, "control", Dict{String, Any}())
     for k in keys(ctrl)
-        k in ("reltol", "abstol", "dt0", "dtmin", "dtmax", "controller", "dt_scope", "maxiters", "error_outputs", "uncontrolled") ||
+        k in ("reltol", "abstol", "dt0", "dtmin", "dtmax", "controller", "dt_scope", "maxiters", "error_outputs", "uncontrolled", "abstol_dims") ||
             throw(ConfigError("unknown control key '$k' on leaf $id"))
     end
     scope = get(ctrl, "dt_scope", "auto")
@@ -1030,12 +1030,10 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
     if dt === nothing || implicit
         reltol = Float64(get(ctrl, "reltol", 1.0e-3))
         at = get(ctrl, "abstol", 1.0e-6)
-        abstol = fill(at isa Real ? Float64(at) : 1.0e-6, N)
-        if at isa AbstractDict
-            for (name, v) in at
-                abstol[leafdofs(variable_dofs(prob, name))] .= Float64(v)
-            end
-        end
+        abstol, named = resolve_abstol(
+            prob, at, get(ctrl, "abstol_dims", Dict{String, Any}()),
+            leafstate === nothing ? (1:N) : leafstate.dofs, "leaf $id"
+        )
         dofs, skipped = writes(opsum, N), Int[]
         # D213: the states the plan leaves out of the leaf's error norm, its
         # pure outputs; none when they would be all of them.
@@ -1045,7 +1043,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
             kept = Int[j for j in dofs if !(j in out)]
             isempty(kept) || ((dofs, skipped) = (kept, Int[j for j in dofs if j in out]))
         end
-        tol = Tolerances(reltol, abstol, dofs, nothing, skipped)
+        tol = Tolerances(reltol, abstol, dofs, nothing, skipped, named)
     end
     controller = controller_kind(
         let c = get(ctrl, "controller", "auto")

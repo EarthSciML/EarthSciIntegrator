@@ -502,8 +502,8 @@ end
 Rule 2 as spec/plan.md §7.1 orders it, for the names §5.1.3 has not checked:
 operators' `bind_dt` keys; the parameter-name durations of `step` and
 `output`; per node in tree order its durations, `bind_dt` keys, per-variable
-`control.abstol` keys and `domain.nonnegative` entries; then the `precision`
-keys. Durations are read through [`plan_duration`](@ref), which also refuses
+`control.abstol` keys, the names it gives and `domain.nonnegative` entries;
+then the `precision` keys. Durations are read through [`plan_duration`](@ref), which also refuses
 a parameter default that is not a positive finite number (`run_config_invalid`).
 
 One node's own durations are checked in [`node_durations`](@ref)'s order.
@@ -548,6 +548,7 @@ function check_names(ctx, nodes)
                 need_kind(m, k, :state, nptr(n, "control", "abstol", k), "abstol key")
             end
         end
+        check_abstol_names(m, n)
         nn = get(get(n.spec, "domain", Dict{String, Any}()), "nonnegative", nothing)
         if nn isa AbstractVector
             for (i, v) in enumerate(nn)
@@ -901,6 +902,7 @@ function check_schedule(ctx, root::SNode)
     check_increments(ctx, root)
     # Rule 23 (D196), right after rule 21.
     check_groups(ctx, nodes)
+    check_abstol(ctx, nodes)
     return nothing
 end
 
@@ -1343,6 +1345,8 @@ function resolve_leaf(ctx, n::SNode, stiff)
     c = Dict{String, Any}("reltol" => reltol)
     at_ = get(ctrl, "abstol", 1.0e-6)
     c["abstol"] = at_ isa AbstractDict ? Dict{String, Any}(String(k) => v for (k, v) in at_) : at_
+    dims = abstol_dims(ctx, n)
+    dims === nothing || (c["abstol_dims"] = dims)
     # `cell` for a pointwise leaf with block_diagonal storage and no bind_dt
     # "leaf" parameter (D17, D97), `global` for every other leaf; a given
     # scope is kept.
