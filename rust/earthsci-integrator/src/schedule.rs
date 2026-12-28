@@ -8814,8 +8814,9 @@ fn walk_columns<T: Scalar>(
         let i = next;
         let child = &children[i];
         let alone = children[i..].iter().take_while(|n| !meets(n)).count();
-        if alone > 0 {
-            next += alone;
+        let together = columns_together(child, lanes);
+        if alone > 0 || (together.is_none() && !matches!(child, SNode::Sequence { .. })) {
+            next += alone.max(1);
             each_lane(lanes, |c, ex, u| {
                 let mut empty = Vec::new();
                 let history = histories.get_mut(c).unwrap_or(&mut empty);
@@ -8825,13 +8826,6 @@ fn walk_columns<T: Scalar>(
             continue;
         }
         next += 1;
-        let together = columns_together(child, lanes);
-        if together.is_none() && !matches!(child, SNode::Sequence { .. }) {
-            each_lane(lanes, |c, ex, u| {
-                ex.exec_child(children, increments, i, &mut histories[c], u, t0, t1)
-            })?;
-            continue;
-        }
         let mut entries = Vec::with_capacity(lanes.len());
         each_lane(lanes, |c, ex, u| {
             let history = histories.get(c).map_or(&[][..], Vec::as_slice);
@@ -8882,7 +8876,7 @@ fn columns_together<T: Scalar>(node: &SNode, lanes: &[ColumnLane<'_, T>]) -> Opt
             ..
         } => {
             let (threads, width) = ex.group_shape(groups);
-            if threads > 1 {
+            if threads > 1 || groups.len() > width {
                 return None;
             }
             ex.group_lockstep(groups, *after, limits, tolerance.as_ref(), threads, width)?
