@@ -1156,6 +1156,37 @@ fn box_relax_group() {
     assert_eq!(*iterations, 9);
 }
 
+/// The stop observed of a pass is read at its snapped iterate: here cell 2
+/// stops once its salt 1 is 0, which the first pass's snap makes it, so its
+/// salt 2 never leaves 0. Cell 1 snaps nothing and goes on as without that.
+#[test]
+fn relax_evaluates_a_snapped_cell_again() {
+    let (run, lp) = run_variant(
+        "box_relax_group",
+        "grouped",
+        "relax_stop_at_the_snap",
+        |model, _| {
+            let expr = &mut model["models"]["Salt"]["equations"][5]["rhs"]["expr"];
+            *expr = json!({"op": "ifelse", "args": [
+                {"op": "and", "args": [{"op": "==", "args": ["i", 2]},
+                    {"op": "==", "args": [{"op": "index", "args": ["E", "i", 1]}, 0.0]}]},
+                1.0,
+                expr
+            ]});
+        },
+    )
+    .unwrap();
+    let e = at_end(&run, &lp, "Salt.E");
+    assert!(
+        close(&e, &[8.986666666666666, 0.0, 9.933, 0.0], 1e-12),
+        "{e:?}"
+    );
+    let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 4);
+}
+
 /// `last_pass` (D221): Salt.W is set to the liquid L = T - E at the iterate
 /// each cell's last pass started from. Cell 2 snaps on its first pass, so its
 /// liquid is the one before the snap, 1 - 0.005; cell 3 stops on pass 4 and
@@ -1992,7 +2023,7 @@ fn relax_evaluates_one_document_per_pass() {
         // [whole-domain frozen observeds alone, whole-domain both, at cells
         // both, at cells frozen alone, at cells residual alone]. At cells:
         // the bounds' evaluation at the warm start, which serves pass 1, and
-        // pass 1's snap re-evaluation over the whole domain, then one
+        // pass 1's snap re-evaluation at cell 2 alone, then one
         // evaluation of the frozen residual document per pass at cells where
         // the two documents take two; the last-pass values come from the
         // passes (one block per cell). Over the whole domain: the same two,
@@ -2000,7 +2031,7 @@ fn relax_evaluates_one_document_per_pass() {
         // the blocks' last passes started from (three blocks, no cells), each
         // also giving G, which the two documents evaluate apart.
         let want = if at_cells {
-            ([0, 2, 8, 0, 0], [2, 0, 0, 8, 8])
+            ([0, 1, 8, 1, 0], [1, 0, 0, 9, 8])
         } else {
             ([0, 11, 0, 0, 0], [11, 0, 0, 0, 0])
         };

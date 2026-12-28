@@ -592,6 +592,29 @@ end
         @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 3
     end
+    @testset "relax evaluates a snapped cell again" begin
+        # The stop observed of a pass is read at its snapped iterate: cell 2
+        # stops once its salt 1 is 0, which the first pass's snap makes it, so
+        # its salt 2 never leaves 0. Cell 1 snaps nothing and goes on.
+        mktempdir() do dir
+            fixture = joinpath(PFIX, "box_relax_group")
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            rhs = model["models"]["Salt"]["equations"][6]["rhs"]
+            op(name, args...) = Dict("op" => name, "args" => Any[args...])
+            snapped = op("and", op("==", "i", 2), op("==", op("index", "E", "i", 1), 0.0))
+            rhs["expr"] = op("ifelse", snapped, 1.0, rhs["expr"])
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            path = joinpath(dir, "run.json")
+            cp(joinpath(fixture, "grouped.run.json"), path)
+            out = joinpath(dir, "plan")
+            mkpath(out)
+            AR.write_plan(AR.plan(path), out)
+            run, pp = AR.build_plan_run(out)
+            AR.forward!(run; history = true)
+            @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933, 0.0]; atol = 1.0e-12)
+            @test _solve_record(run).iterations == 4
+        end
+    end
     @testset "box_relax_last: last_pass (D221)" begin
         # Salt.W is the liquid L = T - E at the iterate each cell's last pass
         # started from: cell 2 snaps on its first pass, so its liquid is the

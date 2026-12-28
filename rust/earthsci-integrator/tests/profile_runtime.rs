@@ -380,15 +380,15 @@ fn profile_counts() {
     eprintln!("box_relax_group documents: {docs:?}");
     // The frozen residual document gives the residual (D245): the bounds'
     // evaluation at the warm start serves pass 1 (one start evaluation),
-    // pass 1's snap and passes 2 to 4 evaluate it over the whole domain,
-    // and passes 5 to 9 at cell 2 alone, once per pass; the residual
-    // document is not evaluated.
+    // pass 1's snap evaluates it at the cell that snapped, passes 2 to 4
+    // over the whole domain, and passes 5 to 9 at cell 2 alone, once per
+    // pass; the residual document is not evaluated.
     assert_eq!(docs.get("salt.residual@cells"), None, "{docs:?}");
     assert_eq!(docs.get("salt.residual@domain"), None, "{docs:?}");
-    assert_eq!(docs.get("salt.frozen_residual@cells"), Some(&(5, 5)));
+    assert_eq!(docs.get("salt.frozen_residual@cells"), Some(&(6, 6)));
     assert_eq!(
         docs.get("salt.frozen_residual@domain").map(|x| x.0),
-        Some(5),
+        Some(4),
         "{docs:?}"
     );
     let table = profile::format_table(&r);
