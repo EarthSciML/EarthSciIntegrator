@@ -1019,17 +1019,20 @@ def test_factors_below_f64_are_not_supported(factors):
 
 
 @pytest.mark.parametrize("role", ["jacobian", "factors"])
-def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role):
+@pytest.mark.parametrize("source", ["default", "a", "chemistry"])
+def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role, source):
     def parsed(alg):
         return parse(
             {**ROSENBROCK, "alg": alg, "linsolve": "block_lu", "id": "chemistry"},
-            precision={"chemistry": {role: "f32"}},
+            precision={source: {role: "f32"}},
         )
 
     for alg in ("Rodas4", "Rodas5P", "ROS3P"):
         with pytest.raises(ConfigError, match=r"chemistry.*f64") as error:
             parsed(alg)
-        assert "precision_low_with_classical_rosenbrock" in str(error.value)
+        assert str(error.value).startswith(
+            f"/precision/{source}: precision_low_with_classical_rosenbrock"
+        )
     for alg in ("Rosenbrock23", "TRBDF2"):
         assert getattr(parsed(alg).precision["chemistry"], role) == "f32"
 

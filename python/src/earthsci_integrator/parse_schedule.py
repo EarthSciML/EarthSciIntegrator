@@ -728,15 +728,18 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
     for node in walk(root):
         if not isinstance(node, StepOptions | SplitExplicitNode):
             continue
+        sources = dict.fromkeys(raw.get("default", {}), "default")
         by_operator: dict[str, str] = {}
         for name in node.operators:
             for role, kind in raw.get(name, {}).items():
+                sources[role] = name
                 if by_operator.setdefault(role, kind) != kind:
                     raise _refusal(
                         "precision_conflict",
                         f"/precision/{name}",
                         f"the operators of node {node.id!r} disagree on {role}",
                     )
+        sources.update(dict.fromkeys(raw.get(node.id, {}), node.id))
         roles = {**raw.get("default", {}), **by_operator, **raw.get(node.id, {})}
         state = roles.get("state", "f64")
         rhs = roles.get("rhs", state)
@@ -756,13 +759,14 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
             isinstance(node, StepOptions)
             and tableau(node.alg).family == "rosenbrock"
             and node.alg != "Rosenbrock23"
-            and any(_BITS[role] < _BITS[rhs] for role in (own.jacobian, own.factors))
         ):
-            raise _refusal(
-                "precision_low_with_classical_rosenbrock",
-                "/precision",
-                f"node {node.id!r} takes {node.alg} with a matrix or factors below {rhs}",
-            )
+            for role in ("jacobian", "factors"):
+                if _BITS[getattr(own, role)] < _BITS[rhs]:
+                    raise _refusal(
+                        "precision_low_with_classical_rosenbrock",
+                        f"/precision/{sources[role]}",
+                        f"node {node.id!r} takes {node.alg} with {role} below {rhs}",
+                    )
     return resolved
 
 
