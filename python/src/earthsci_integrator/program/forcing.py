@@ -21,8 +21,8 @@ class ForcingEpochs(NamedTuple):
 
     current: Forcing
     following: tuple[jax.Array | None, ...] = ()
-    """The next epoch's buffer of each parameter with two records, and `None` for the others.
-    Empty when none has two."""
+    """The next epoch's buffer of each two-record parameter read at the endpoint, and `None`
+    for the others. Empty when no such buffer is needed."""
     start: jax.Array | np.float64 = np.float64(np.inf)
     """f64: the time at which the next epoch starts, or infinity if the call ends before it."""
     kept: Forcing = ()
@@ -43,7 +43,7 @@ class ForcingEpochs(NamedTuple):
         if all(buffer is None for buffer in self.following):
             return t, self.at_start
         # The tolerance is the one by which the step was made to land there.
-        reached = t >= self.start - landing_tolerance(jnp, self.start, self.start)
+        reached = jnp.abs(t - self.start) <= landing_tolerance(jnp, self.start, self.start)
         chosen = tuple(
             now if following is None else jnp.where(reached, following, now)
             for now, following in zip(self.current, self.following, strict=True)
