@@ -137,7 +137,9 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
     // The other backend passes are untouched.
     for (a, b) in d.passes.iter().zip(&o.passes) {
         assert_eq!(a.name, b.name);
-        if !matches!(a.name, "fuse" | "read_axes") && a.level == PassLevel::Backend {
+        assert_eq!(a.backend, b.backend);
+        let affected = a.backend == Some("tape") && matches!(a.name, "fuse" | "read_axes");
+        if a.level == PassLevel::Backend && !affected {
             assert_eq!((a.on, a.builds), (b.on, b.builds), "{}", a.name);
         }
     }
