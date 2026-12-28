@@ -762,7 +762,8 @@ end
     raw = SG.build_plan_document("handed.esm", "handed", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(doc))
     layout = SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"])
     producer = SG.observed_eval("handed", "handed", raw, layout, String[])
-    full = SG.frozen_values(producer, collect(1.0:n), Float64[], 0.0)
+    x = collect(1.0:n)
+    full = SG.frozen_values(producer, x, Float64[], 0.0)
     reader = SG.with_handed(producer.observeds, [(1, 1, "FrozenEval.frozen_1")], "cell reader")
     # The document writes the frozen observed and reads the state: an
     # evaluation at a cell fills only the state.
@@ -771,6 +772,21 @@ end
     @test length(blocks) == 2
     cells = reshape(collect(Int32(2):Int32(2):Int32(n)), 1, :)
     active = axes(cells, 2)
+    group = SG.GroupCells(SG.CellPrograms(["cell"]), cells)
+    gc = SG._group_cell_program(group, reader.prog, reader.pool)
+    grouped = fill(NaN, reader.nslots)
+    relaxed = fill(NaN, reader.nslots)
+    SG._fill_cell_slots!(grouped, x, SG.group_cell_slots(gc, reader, producer.tolf))
+    reads = SG.cell_reads(reader, producer.tolf, ["cell"])
+    SG.fill_cell_reads!(relaxed, x, reads, cells, active)
+    for U in (grouped, relaxed)
+        slots = SG.block_slots(reader.slots, "Z.x")
+        @test U[slots[2:2:n]] == x[2:2:n]
+        @test all(isnan, U[slots[1:2:n]])
+        @test all(isnan, U[SG.block_slots(reader.slots, "FrozenEval.frozen_1")])
+    end
+
+    # Handed values use the complete block list, including write-only states.
     U = fill(NaN, reader.nslots)
     store = SG.HandedStore()
     store.spans[1] = full

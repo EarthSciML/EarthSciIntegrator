@@ -839,7 +839,13 @@ function cell_state_blocks(d::PlanDocument, sets::Vector{String})
             # A document that computes a Jacobian holds each entry as a state,
             # which its equations write and never read.
             reads = EarthSciAST.state_reads(d.prog)
-            return CellBlocks(blocks, filter(b -> reads === nothing || any(r -> b.base in r, reads), blocks))
+            reads === nothing && return CellBlocks(blocks, blocks)
+            # state_reads returns ascending ranges, merging adjacent blocks.
+            selected = filter(blocks) do b
+                i = searchsortedlast(reads, b.base; by = first)
+                i > 0 && b.base in reads[i]
+            end
+            return CellBlocks(blocks, selected)
         end
     end
 end

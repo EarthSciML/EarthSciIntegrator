@@ -56,10 +56,9 @@ Whether the slots `w.U` and parameters `w.P` just filled, the time `t` and
 the forcing set `set` are those of the workspace's last whole-domain
 evaluation, bit for bit and by the set's epoch (which a change of a run-time
 array parameter, a stored array or an invariant value moves, as each gives a
-new set). The whole slot buffer is compared, not only the blocks the program
-reads, as Julia's EarthSciAST has no counterpart of the Rust `state_reads()`
-to take that set from. Either way `w` then records them as the last inputs:
-the slot buffers are exchanged, so the next call fills the older one.
+new set). The comparison covers the entire state buffer, including blocks
+the program never reads. After either result, `w` records the inputs by
+exchanging state buffers so the next call fills the older one.
 """
 function same_inputs!(w::DocWorkspace, t::Float64, set)
     if w.last === nothing
