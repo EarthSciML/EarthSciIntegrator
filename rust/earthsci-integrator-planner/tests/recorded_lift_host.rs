@@ -473,3 +473,48 @@ fn what_would_read_a_shared_state_as_it_moves_is_refused() {
         }
     }
 }
+
+/// Data that only the source of a map to the cells reads is in the host's
+/// `forcing`, under the rules of the data an operator reads (spec/plan.md
+/// §7.8).
+#[test]
+fn data_that_only_the_cells_take_is_listed_for_the_run() {
+    let fed = |of: &str| {
+        let mut doc = host(2);
+        doc["data_sources"] = json!({"Field": {
+            "kind": "grid", "source": {"url_template": "field_{date:%Y%m%d}.nc"},
+            "temporal": {"start": "2016-01-01T00:00:00Z", "frequency": "PT1H",
+                "file_period": "P1D", "records_per_file": 24, "time_variable": "time"}
+        }});
+        doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
+        let wind = &mut doc["models"]["Wind"];
+        wind["variables"]["F"] = json!({"type": "parameter", "default": 0.0,
+            "update": {"kind": "data", "source": "Field", "from": {"file_variable": "F"}}});
+        let equations = wind["equations"].as_array_mut().unwrap();
+        let e = equations
+            .iter_mut()
+            .find(|e| e["lhs"] == json!(of))
+            .unwrap();
+        e["rhs"] = times(json!("F"), e["rhs"].clone());
+        doc
+    };
+    let mut rc = run_config();
+    rc["step"]["hit"] = json!(["forcing_refresh"]);
+    let (plan, _) = files("data", &fed("Q_out"), &rc);
+    let listed = &plan["lifts"][0]["host"]["forcing"];
+    assert_eq!(listed.as_object().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["Wind.F"]["cadence"], "discrete");
+    let refused = |doc: &Value, rc: &Value| match try_plan("data-refused", doc, rc) {
+        Ok(_) => panic!("planned"),
+        Err(e) => e.to_string(),
+    };
+    let e = refused(&fed("Q_out"), &run_config());
+    assert!(e.contains(codes::FORCING_REFRESH_NOT_HIT), "{e}");
+    let mut doc = fed("Q_out");
+    let f = doc["models"]["Wind"]["variables"]["F"]
+        .as_object_mut()
+        .unwrap();
+    f.remove("default");
+    let e = refused(&doc, &rc);
+    assert!(e.contains(codes::FORCING_WITHOUT_SCALE), "{e}");
+}

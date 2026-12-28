@@ -531,6 +531,21 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
         "type": "parameter", "shape": ["rec", "gx"], "default": 0.1,
         "update": {"kind": "data", "source": "Field", "from": {"file_variable": "F"}}
     });
+    // The field read by the source of a map to the cells, and by nothing else
+    // of the host.
+    let mut mapped = doc.clone();
+    let coupling = mapped["coupling"].as_array_mut().unwrap();
+    coupling.retain(|c| c["to"] != json!("Column.a_in"));
+    let equations = mapped["models"]["Wind"]["equations"]
+        .as_array_mut()
+        .unwrap();
+    let source = equations.iter_mut().find(|e| e["lhs"] == json!("Q_out"));
+    let read = json!([
+        op("index", json!(["Q", "i", "j", "k"])),
+        op("index", json!(["F", 1, "i"]))
+    ]);
+    source.unwrap()["rhs"] = over(&["x", "y", "lev"], &["Q", "F"], op("+", read));
+    let wind = &mut doc["models"]["Wind"];
     let warmed = |e: &mut Value| {
         let expr = e["rhs"]["expr"].clone();
         e["rhs"]["expr"] = op("+", json!([expr, op("index", json!(["F", 1, "i"]))]));
@@ -551,11 +566,12 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     doc["coupling"][0]["from"] = json!("Wind.seen");
     let start = 82799.5;
     let run = |case: &str,
+               by: By,
                column: &Value,
                doc: &Value,
                recorded: bool|
      -> Result<(States, Vec<f64>), String> {
-        let mut rc = run_config(By::Coupling, recorded);
+        let mut rc = run_config(by, recorded);
         rc["time"] = json!({"start": start, "duration": 1});
         rc["step"]["hit"] = json!(["forcing_refresh"]);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -600,9 +616,48 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
             ))
         }
     };
-    let (want, refreshes) = run("plain", &column(), &doc, false).unwrap();
+    let (want, refreshes) = run("plain", By::Coupling, &column(), &doc, false).unwrap();
     assert!(refreshes.contains(&82800.0), "{refreshes:?}");
-    assert_eq!(run("plain", &column(), &doc, true).unwrap().0, want);
+    assert_eq!(
+        run("plain", By::Coupling, &column(), &doc, true).unwrap().0,
+        want
+    );
+
+    let want = run("map", By::Maps, &column(), &mapped, false).unwrap().0;
+    assert_eq!(
+        run("map", By::Maps, &column(), &mapped, true).unwrap().0,
+        want
+    );
+    // The data that only this value reads is in the plan's list, and a
+    // plan that leaves it out is refused by name.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lifted-host/data-map-true/plan");
+    let text = std::fs::read(dir.join("plan.json")).unwrap();
+    let mut plan: Value = serde_json::from_slice(&text).unwrap();
+    let listed = plan["lifts"][0]["host"].as_object_mut().unwrap();
+    let forcing = listed.remove("forcing").unwrap();
+    assert_eq!(forcing["Wind.F"]["shape"], json!(["rec", "gx"]));
+    std::fs::write(dir.join("plan.json"), plan.to_string()).unwrap();
+    let Err(e) = load_lifted_plan::<f64>(&dir, &DataOptions::default()) else {
+        panic!("loaded")
+    };
+    let e = e.to_string();
+    assert!(
+        e.contains("Wind.F, which is not in the plan's forcing"),
+        "{e}"
+    );
+
+    // The same input, with nothing else that reads the data.
+    let mut only = doc.clone();
+    only["models"]["Wind"]["equations"][1] = host(4, 3)["models"]["Wind"]["equations"][1].clone();
+    let want = run("input", By::Coupling, &column(), &only, false)
+        .unwrap()
+        .0;
+    assert_eq!(
+        run("input", By::Coupling, &column(), &only, true)
+            .unwrap()
+            .0,
+        want
+    );
 
     // A column that the written form refuses, for an array constant that is
     // an equation's whole right-hand side: the data is read from the model
@@ -625,11 +680,23 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     let constant = with_table(json!({"op": "const", "args": [], "value": [0.5, 0.75, 1.0]}));
     let formula = op("+", json!([0.25, op("*", json!([0.25, "k"]))]));
     let formula = with_table(over(&["lev"], &[], formula));
-    let refused = run("constant", &constant, &doc, false).unwrap_err();
+    let refused = run("constant", By::Coupling, &constant, &doc, false).unwrap_err();
     assert!(refused.contains("lift_over_unsupported"), "{refused}");
-    let want = run("formula", &formula, &doc, false).unwrap().0;
-    assert_eq!(run("formula", &formula, &doc, true).unwrap().0, want);
-    assert_eq!(run("constant", &constant, &doc, true).unwrap().0, want);
+    let want = run("formula", By::Coupling, &formula, &doc, false)
+        .unwrap()
+        .0;
+    assert_eq!(
+        run("formula", By::Coupling, &formula, &doc, true)
+            .unwrap()
+            .0,
+        want
+    );
+    assert_eq!(
+        run("constant", By::Coupling, &constant, &doc, true)
+            .unwrap()
+            .0,
+        want
+    );
 
     // What the column makes of such an input follows the data where the host
     // reads it.
@@ -643,8 +710,11 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
     inner["variables"]["hot"] = json!({"type": "unknown", "shape": ["lev"]});
     let hot = json!({"lhs": "hot", "rhs": op("*", json!([2.0, "T"]))});
     inner["equations"].as_array_mut().unwrap().push(hot);
-    let (want, _) = run("back", &column, &doc, false).unwrap();
-    assert_eq!(run("back", &column, &doc, true).unwrap().0, want);
+    let (want, _) = run("back", By::Coupling, &column, &doc, false).unwrap();
+    assert_eq!(
+        run("back", By::Coupling, &column, &doc, true).unwrap().0,
+        want
+    );
 }
 
 /// A host whose `ic` equation reads a parameter fed by data that nothing else
