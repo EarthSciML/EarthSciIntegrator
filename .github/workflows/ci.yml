@@ -200,6 +200,8 @@ jobs:
         with:
           workspaces: rust
       # rustfmt and clippy run in lint.yml, on a pinned toolchain.
+      - name: Validate the Rust API examples manifest
+        run: cargo metadata --format-version 1 --no-deps --manifest-path docs/api/examples/rust/Cargo.toml > /dev/null
       - name: Check that the planner and earthsci-ast share jsonschema
         run: |
           cargo tree --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --prefix none |
