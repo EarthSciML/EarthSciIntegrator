@@ -307,9 +307,9 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
                 id="node",
                 operator="quadratic",
                 unknowns=("x",),
-                method=NonlinearMethod(iteration=Newton(inexact=True)),
+                method=NonlinearMethod(iteration=Newton(), anderson=3),
             ),
-            "newton.inexact",
+            "anderson",
         ),
     ],
 )
