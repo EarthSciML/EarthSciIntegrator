@@ -1654,6 +1654,7 @@ fn lifted_direct_uses_each_columns_initial_guesses() {
     rc["esm_integrator"] = json!("0.2.0");
     rc["lifts"] = json!("recorded");
     rc["time"] = json!({"start":0,"duration":1});
+    rc["step"]["dt"] = json!(1);
     std::fs::write(&path, rc.to_string()).unwrap();
     let files = plan(&path, &Options::default(), &AstDiffBands)
         .unwrap()
@@ -1661,6 +1662,7 @@ fn lifted_direct_uses_each_columns_initial_guesses() {
         .unwrap();
     let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
     let mut spec = LiftedSpec::new(plan, Some(&[1.0])).unwrap();
+    assert_eq!(spec.spec.bounds.len(), 2, "one outer step");
     for c in 0..spec.cells() {
         let values = json!({"Salt.E": vec![[0.1 * c as f64; 2]; 8]});
         spec.set(c, values.as_object().unwrap()).unwrap();
@@ -1934,6 +1936,7 @@ fn groups_of_several_columns_share_calls() {
         rc["model"] = json!("host.esm");
         rc["lifts"] = json!("recorded");
         rc["time"] = json!({"start": 0, "duration": 2});
+        rc["step"]["dt"] = json!(1);
         if case == "whole" {
             rc["schedule"] = rc["schedule"]["sequence"][0]["subcycle"].take();
             rc["time"]["duration"] = json!(0.25);
@@ -1955,6 +1958,9 @@ fn groups_of_several_columns_share_calls() {
             load_lifted_plan_files_with_array_inputs::<f64>(&files, &Default::default(), &arrays)
                 .unwrap();
         let mut spec = LiftedSpec::new(loaded, None).unwrap();
+        if case != "whole" {
+            assert_eq!(spec.spec.bounds.len(), 3, "two outer steps");
+        }
         spec.spec.set_min_lockstep_lanes(2);
         spec.spec.set_node_rounds(NodeRounds::Off);
         let bits = |spec: &LiftedSpec<f64>| -> Vec<Vec<u64>> {
@@ -2044,6 +2050,9 @@ fn lanes_of_a_leaf_have_their_own_step_length() {
         let mut model: Value =
             serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
         let salt = &mut model["models"]["Salt"];
+        // Keep every 0.3 / r distinct and below the outer step.
+        let rates: Vec<_> = (4..24).map(f64::from).collect();
+        salt["variables"]["r"]["default"] = json!(rates);
         salt["variables"]["h"] = json!({"type": "parameter", "default": 1.0});
         let equations = salt["equations"].as_array_mut().unwrap();
         // The inflow over a step of its length: implicit in the total.
@@ -2070,6 +2079,7 @@ fn lanes_of_a_leaf_have_their_own_step_length() {
         let dir = scratch(&["nodes", "step", case]);
         let (alone, spec) = try_run_batches(&path, &dir, 1, Some(1), false);
         let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(0.3 / rates[0] < spec.macro_dt);
         let steps: usize = (alone.tape.records.iter())
             .filter_map(|r| match r {
                 TapeRecord::Subcycle { groups, .. } => groups.as_ref(),
