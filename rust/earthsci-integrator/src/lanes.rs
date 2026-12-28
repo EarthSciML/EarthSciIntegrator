@@ -1088,6 +1088,12 @@ pub static MAX_GROUP_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::
 #[doc(hidden)]
 pub static TEST_REFUSE_CELL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// The largest number of cells of a lift whose values for the host one
+/// evaluation has taken in shared calls, over the process: how the tests see
+/// that they do.
+pub static MAX_CELLS_TOGETHER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// How many lane-program calls at a grouped subcycle's cells were served,
 /// and over how many lanes in all, over the process.
 pub static GROUP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1566,6 +1572,31 @@ pub(crate) fn shared_call_fault(what: &str, text: &str) -> String {
     format!(
         "{what} failed in a call shared with other groups ({text}) and succeeded alone: the shared call does not have the bits of the group alone"
     )
+}
+
+/// [`shared_call_fault`] of the document `label` at one of several columns.
+pub(crate) fn shared_columns_fault(label: &str, text: &str) -> String {
+    format!(
+        "the document {label} failed in a call shared with other columns ({text}) and succeeded alone: the two ways of evaluating it disagree"
+    )
+}
+
+thread_local! {
+    static FAIL_TOGETHER: std::cell::Cell<Option<(&'static str, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: makes the shared calls of whole columns on this thread, of the
+/// documents whose names start so, report a failure for the column at this
+/// place in the call.
+#[doc(hidden)]
+pub fn test_fail_together(at: Option<(&'static str, usize)>) {
+    FAIL_TOGETHER.with(|c| c.set(at));
+}
+
+pub(crate) fn fails_together(label: &str, place: usize) -> bool {
+    let at = FAIL_TOGETHER.with(|c| c.get());
+    at.is_some_and(|(name, k)| k == place && label.starts_with(name))
 }
 
 /// Why a lane-program call gave no values.

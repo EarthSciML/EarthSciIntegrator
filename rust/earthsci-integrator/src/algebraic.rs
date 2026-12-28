@@ -37,6 +37,29 @@ pub type Observed = BTreeMap<String, Vec<f64>>;
 /// residual document gives it (D245), the residual `G` at the unknowns.
 pub type ValuesWithResidual = (Vec<Vec<f64>>, Option<Vec<f64>>);
 
+/// The frozen observeds at each of several points.
+pub type PointValues = Vec<Vec<Vec<f64>>>;
+/// Why one of several points has no values.
+pub struct PointFault {
+    /// Its place.
+    pub place: usize,
+    pub text: String,
+    /// Whether it has values alone, and only a call shared with others fails:
+    /// a fault of the evaluation, after which no run goes on.
+    pub disagrees: bool,
+}
+
+impl PointFault {
+    /// The point at `place` has no values, alone as in a shared call.
+    pub fn alone(place: usize, text: String) -> PointFault {
+        PointFault {
+            place,
+            text,
+            disagrees: false,
+        }
+    }
+}
+
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), evaluated
 /// at a model state `x`.
 pub trait FrozenEval: Send + Sync {
@@ -62,6 +85,20 @@ pub trait FrozenEval: Send + Sync {
 
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;
+    /// [`values`](Self::values) at each of `points`, a state and its
+    /// parameters, with the same bits: in shared calls where the evaluator
+    /// has them. An error is that of the first point that has one, with its
+    /// place.
+    fn values_of(
+        &self,
+        points: &[(Vec<f64>, Vec<f64>)],
+        t: f64,
+    ) -> Result<PointValues, PointFault> {
+        let one = |(k, (x, p)): (usize, &(Vec<f64>, Vec<f64>))| {
+            self.values(x, p, t).map_err(|e| PointFault::alone(k, e))
+        };
+        points.iter().enumerate().map(one).collect()
+    }
     /// Whether [`values_by`](Self::values_by) evaluates here at the current
     /// cell scope's cells only (its values elsewhere are not specified).
     fn at_cells(&self) -> bool {

@@ -15,7 +15,7 @@
 use crate::algebraic::FrozenEval;
 use crate::config::{increment_element, increment_range};
 use crate::forcing::{DataOptions, ForcingTimeline};
-use crate::planned::{AtState, Fields, Following, InitialStates};
+use crate::planned::{AtState, Fields, Following, InitialStates, ParamScope};
 use crate::planned::{LiftedFiles, LoadedPlan, LoadedSide};
 use crate::schedule::{check_fixed_parameters, RunSpec};
 use crate::tape::Checkpoint;
@@ -26,7 +26,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// One lift axis and its extent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -89,11 +90,34 @@ struct FollowingEntry {
     steps: Vec<StepEntry>,
     /// The steps that each document of the host needs.
     documents: BTreeMap<String, Vec<usize>>,
+    /// The steps whose values several evaluations take.
+    #[serde(default)]
+    invariant: Vec<InvariantSteps>,
     /// The cell's inputs whose sources read values of the cells.
     inputs: Option<LateInputs>,
     /// Where the schedule evaluates the documents: for the reader of a plan.
     #[allow(dead_code)]
     evaluations: Value,
+}
+
+/// The steps of a document that are evaluated once, and for which of its
+/// evaluations (spec/plan.md §6.13, §7.8).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvariantSteps {
+    document: String,
+    node: String,
+    evaluated: Once,
+    steps: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Once {
+    /// Each time the node runs.
+    Visit,
+    /// Each time the document is evaluated for the states of its operator.
+    States,
 }
 
 /// The inputs a step gives the cells, and the values it takes of them.
@@ -195,15 +219,74 @@ struct Step {
     values: Vec<(String, usize, usize)>,
 }
 
+/// What a step's evaluation gives: the inputs of the cells, and their values
+/// over the whole field, in the step's order.
+struct StepValues {
+    inputs: Option<Vec<Vec<f64>>>,
+    fields: Vec<Arc<[f64]>>,
+}
+
+/// The evaluations on this thread that take one value of what is invariant
+/// among them, and the steps evaluated in them so far, each with the document
+/// that asked where only its own evaluations share it.
+struct Span {
+    /// The node that runs; `None` for the evaluations of an operator's
+    /// documents for its states.
+    node: Option<String>,
+    known: HashMap<(Option<String>, usize), Arc<StepValues>>,
+}
+
+thread_local! {
+    static SPANS: std::cell::RefCell<Vec<Span>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TAKEN_AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times an evaluation on this thread took a step's values that an
+/// earlier one had found: how the tests see that it does.
+#[doc(hidden)]
+pub fn steps_taken_again() -> usize {
+    TAKEN_AGAIN.with(|n| n.get())
+}
+
+/// Ends the span it was given for.
+pub(crate) struct SpanGuard(());
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        SPANS.with(|s| s.borrow_mut().pop());
+    }
+}
+
+/// Begins a run of the node `node`, or (`None`) an evaluation of an operator
+/// for each of its states at one state of the host.
+pub(crate) fn enter_span(node: Option<&str>) -> SpanGuard {
+    let span = Span {
+        node: node.map(str::to_string),
+        known: HashMap::new(),
+    };
+    SPANS.with(|s| s.borrow_mut().push(span));
+    SpanGuard(())
+}
+
 /// The cells while the host runs: what evaluates the values that follow its
 /// state (spec/plan.md §7.8).
 struct CellsAtState<T: Scalar> {
     steps: Vec<Step>,
+    /// By document, its steps that are evaluated once, each with the node and
+    /// for which evaluations.
+    invariant: HashMap<String, Vec<(usize, String, Once)>>,
     /// The steps of each document of the host, by its name in the profile.
     documents: HashMap<String, Vec<usize>>,
     shared: Vec<Shared>,
     /// Whether the cell's parameter vector holds arrays.
     arrays: bool,
+    /// The number of cells whose values are evaluated together
+    /// ([`LiftedSpec::set_chunk`]).
+    chunk: AtomicUsize,
+    /// The first cell that a shared call failed for and that has values alone.
+    /// A node may take a failed evaluation back, by a shorter step; the piece
+    /// of the host ends with this one.
+    disagreed: Mutex<Option<String>>,
     /// The cells, which the run puts here while the host runs.
     cells: RwLock<Vec<Checkpoint<T>>>,
 }
@@ -227,43 +310,131 @@ impl<T: Scalar> AtState for CellsAtState<T> {
         if cells.is_empty() {
             return Err("the cells are advancing".into());
         }
-        let n = cells.len();
         let mut fields = Fields::new();
-        let mut given: Vec<(&Feed, Vec<Vec<f64>>)> = Vec::new();
-        for step in steps.iter().map(|&k| &self.steps[k]) {
-            if let Some(feed) = &step.inputs {
-                KNOWN.with(|k| k.replace(Some(fields.clone())));
-                let values = feed.eval(u, p, t);
-                KNOWN.with(|k| k.replace(None));
-                given.push((feed, values.map_err(|e| e.to_string())?));
-            }
-            let mut out: Vec<Vec<f64>> = step.values.iter().map(|v| vec![0.0; v.2 * n]).collect();
-            for (c, cell) in cells.iter().enumerate() {
-                let mut own_u = numbers(&cell.u);
-                for state in &self.shared {
-                    let from = u[state.host..].iter().skip(c).step_by(n);
-                    for (x, y) in own_u[state.cell.clone()].iter_mut().zip(from) {
-                        *x = *y;
+        let mut given: Vec<(&Feed, Arc<StepValues>)> = Vec::new();
+        for &k in steps {
+            let step = &self.steps[k];
+            let known = self.span_of(label, k);
+            let found = match known.as_ref().and_then(|key| Self::known(key)) {
+                Some(found) => {
+                    TAKEN_AGAIN.with(|n| n.set(n.get() + 1));
+                    found
+                }
+                None => {
+                    let found =
+                        Arc::new(self.evaluate(step, &cells, &fields, &given, (u, p, t))?);
+                    if let Some((at, key)) = known {
+                        SPANS.with(|s| s.borrow_mut()[at].known.insert(key, found.clone()));
                     }
+                    found
                 }
-                let mut own_p = cell.p.clone();
-                for (feed, values) in &given {
-                    feed.scatter(values, c, n, &mut own_p);
+            };
+            let values = step.values.iter().zip(&found.fields);
+            fields.extend(values.map(|((name, ..), field)| (name.clone(), field.clone())));
+            if let Some(feed) = &step.inputs {
+                given.push((feed, found));
+            }
+        }
+        Ok(fields)
+    }
+}
+
+/// A span's place on the thread, and what a step is known by in it.
+type InSpan = (usize, (Option<String>, usize));
+
+impl<T: Scalar> CellsAtState<T> {
+    /// The span whose evaluations share the step `k` of the document `label`,
+    /// when this evaluation is in it: the node that runs, or the evaluation
+    /// for an operator's states within it.
+    fn span_of(&self, label: &str, k: usize) -> Option<InSpan> {
+        let entries = self.invariant.get(label)?.iter().filter(|e| e.0 == k);
+        SPANS.with(|s| {
+            let spans = s.borrow();
+            let node = spans.iter().rposition(|s| s.node.is_some())?;
+            let mut found = None;
+            for (_, id, once) in entries {
+                if spans[node].node.as_deref() != Some(id) {
+                    continue;
                 }
-                let _scope =
-                    crate::planned::ParamScope::enter_with_binding_buffers(&own_p, self.arrays);
-                let own = (step.outputs.values(&own_u, &own_p, t))
-                    .map_err(|e| format!("{} at the cell {c}: {e}", step.document))?;
+                match once {
+                    Once::Visit => return Some((node, (None, k))),
+                    Once::States if node + 1 < spans.len() => {
+                        found = Some((node + 1, (Some(label.to_string()), k)));
+                    }
+                    Once::States => {}
+                }
+            }
+            found
+        })
+    }
+
+    fn known((at, key): &InSpan) -> Option<Arc<StepValues>> {
+        SPANS.with(|s| s.borrow()[*at].known.get(key).cloned())
+    }
+
+    /// Evaluates `step` in every cell at the host's state, parameters and
+    /// time, after the steps that gave `fields` and the inputs `given`.
+    fn evaluate(
+        &self,
+        step: &Step,
+        cells: &[Checkpoint<T>],
+        fields: &Fields,
+        given: &[(&Feed, Arc<StepValues>)],
+        (u, p, t): (&[f64], &[f64], f64),
+    ) -> Result<StepValues, String> {
+        let n = cells.len();
+        let mut inputs = None;
+        if let Some(feed) = &step.inputs {
+            KNOWN.with(|k| k.replace(Some(fields.clone())));
+            let values = feed.eval(u, p, t);
+            KNOWN.with(|k| k.replace(None));
+            inputs = Some(values.map_err(|e| e.to_string())?);
+        }
+        let earlier = given.iter().map(|(feed, of)| (*feed, of.inputs.as_ref()));
+        let own = step.inputs.iter().map(|feed| (feed, inputs.as_ref()));
+        let given: Vec<_> = (earlier.chain(own))
+            .filter_map(|(feed, values)| Some((feed, values?)))
+            .collect();
+        let mut out: Vec<Vec<f64>> = step.values.iter().map(|v| vec![0.0; v.2 * n]).collect();
+        let at = |c: usize| {
+            let mut own_u = numbers(&cells[c].u);
+            for state in &self.shared {
+                let from = u[state.host..].iter().skip(c).step_by(n);
+                for (x, y) in own_u[state.cell.clone()].iter_mut().zip(from) {
+                    *x = *y;
+                }
+            }
+            let mut own_p = cells[c].p.clone();
+            for (feed, values) in &given {
+                feed.scatter(values, c, n, &mut own_p);
+            }
+            (own_u, own_p)
+        };
+        let chunk = self.chunk.load(Ordering::Relaxed);
+        for first in (0..n).step_by(chunk) {
+            let points: Vec<_> = (first..n.min(first + chunk)).map(at).collect();
+            let _scopes: Vec<_> = (points.iter())
+                .map(|(_, p)| ParamScope::enter_with_binding_buffers(p, self.arrays))
+                .collect();
+            let found = step.outputs.values_of(&points, t).map_err(|e| {
+                let cell = first + e.place;
+                let text = format!("{} at the cell {cell}: {}", step.document, e.text);
+                if e.disagrees {
+                    let mut first = self.disagreed.lock().expect("a fault");
+                    first.get_or_insert_with(|| text.clone());
+                }
+                text
+            })?;
+            for (c, own) in (first..).zip(found) {
                 for ((_, k, _), field) in step.values.iter().zip(&mut out) {
                     for (to, x) in field[c..].iter_mut().step_by(n).zip(&own[*k]) {
                         *to = *x;
                     }
                 }
             }
-            let values = step.values.iter().zip(out);
-            fields.extend(values.map(|((name, ..), field)| (name.clone(), field.into())));
         }
-        Ok(fields)
+        let fields = out.into_iter().map(Arc::from).collect();
+        Ok(StepValues { inputs, fields })
     }
 }
 
@@ -443,7 +614,7 @@ fn load<T: Scalar>(
             let lead: Vec<usize> = lift.axes.iter().map(|a| a.size).collect();
             let eval = crossing(host, &inputs.document)?;
             let (u, p) = (&host.plan.problem.u0, &host.plan.problem.p);
-            let _scope = crate::planned::ParamScope::enter_with_binding_buffers(p, true);
+            let _scope = ParamScope::enter_with_binding_buffers(p, true);
             let values = eval
                 .values(u, p, tspan.0)
                 .map_err(|e| cfg(format!("{}: at the initial state: {e}", inputs.document)))?;
@@ -824,12 +995,28 @@ fn join<T: Scalar>(
                     of.clone(),
                 );
             }
+            let mut invariant: HashMap<String, Vec<_>> = HashMap::new();
+            for e in &following.invariant {
+                let of = following.documents.get(&e.document);
+                if let Some(k) = e.steps.iter().find(|k| !of.is_some_and(|o| o.contains(k))) {
+                    return Err(cfg(format!(
+                        "following: invariant gives {} the step {k}, which it does not take",
+                        e.document
+                    )));
+                }
+                let label = crate::planned::profile_name(&within_host(&e.document)?);
+                let steps = e.steps.iter().map(|&k| (k, e.node.clone(), e.evaluated));
+                invariant.entry(label).or_default().extend(steps);
+            }
             let names = &cell.plan.problem.param_names;
             Some(Arc::new(CellsAtState {
                 steps,
+                invariant,
                 documents,
                 shared: shared.clone(),
                 arrays: crate::schedule::has_array_parameters(names),
+                chunk: AtomicUsize::new(DEFAULT_CHUNK),
+                disagreed: Mutex::default(),
                 cells: RwLock::new(Vec::new()),
             }))
         }
@@ -1557,6 +1744,10 @@ impl<T: Scalar> LiftedSpec<T> {
     /// solves and grouped subcycles.
     pub fn set_chunk(&mut self, cells: usize) {
         self.chunk = cells.max(1);
+        let host = self.host.as_ref().and_then(|h| h.cells.as_ref());
+        if let Some(at_state) = host {
+            at_state.chunk.store(self.chunk, Ordering::Relaxed);
+        }
     }
 
     /// The number of cells of the lift.
@@ -2020,10 +2211,19 @@ impl<T: Scalar> LiftedSpec<T> {
         t: f64,
         to: &mut [X],
     ) -> Result<(), Error> {
-        for (c, cell) in now.iter().enumerate() {
-            let _scope = self.spec.param_scope(&cell.p);
-            let own = feed.eval(&numbers(&cell.u), &cell.p, t);
-            feed.gather(&own.map_err(|e| self.at_cell(c, e))?, c, now.len(), to);
+        for (k, cells) in now.chunks(self.chunk).enumerate() {
+            let first = k * self.chunk;
+            let points: Vec<_> = (cells.iter())
+                .map(|cell| (numbers(&cell.u), cell.p.clone()))
+                .collect();
+            let _scopes: Vec<_> = points.iter().map(|x| self.spec.param_scope(&x.1)).collect();
+            let found = feed.eval.values_of(&points, t).map_err(|e| {
+                let text = format!("{} at t = {t}: {}", feed.document, e.text);
+                self.at_cell(first + e.place, Error::Run(text))
+            })?;
+            for (c, own) in (first..).zip(found) {
+                feed.gather(&own, c, now.len(), to);
+            }
         }
         Ok(())
     }
@@ -2177,6 +2377,10 @@ impl<'a, T: Scalar> HostState<'a, T> {
             children,
             &mut self.seen,
         );
+        let cells = self.host.cells.as_ref();
+        if let Some(text) = cells.and_then(|c| c.disagreed.lock().expect("a fault").take()) {
+            return Err(Error::Run(text));
+        }
         let mut step = step.map_err(|(_, e)| e)?;
         Ok(step.pop().expect("the step of the one column"))
     }

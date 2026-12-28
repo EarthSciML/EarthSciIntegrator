@@ -71,6 +71,18 @@ pub(super) struct WideInputs {
     of_column: HashMap<usize, Arc<Inputs>>,
 }
 
+/// The programs of a document whose lanes are the whole model, found at its
+/// first evaluation at several states; `None` inside when it has none.
+#[derive(Default)]
+pub(super) struct WholeLanes(std::sync::OnceLock<Option<Whole>>);
+
+struct Whole {
+    lanes: Arc<CellLanes>,
+    /// Each frozen observed's elements among a lane's results.
+    places: Vec<Vec<usize>>,
+    kept: Mutex<WideInputs>,
+}
+
 /// A document that a node's lanes evaluate.
 pub(crate) struct WideDoc<'a> {
     doc: &'a Document,
@@ -273,6 +285,70 @@ impl PlannedFrozen {
         }
     }
 
+    /// The values at each of `points`, a state and its parameters, in calls
+    /// that take the whole model as a lane, or why a point has none. `None`
+    /// for one point, and where the document has no such program: a rule that
+    /// a lane does not hold, or a value that follows another run.
+    pub(super) fn values_together(
+        &self,
+        points: &[(Vec<f64>, Vec<f64>)],
+        t: f64,
+    ) -> Option<Vec<Result<Vec<Vec<f64>>, String>>> {
+        if points.len() < 2 {
+            return None;
+        }
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let wide = WideDoc {
+            doc,
+            from: Some(&self.fromf),
+            held: None,
+        };
+        let whole = self.whole.0.get_or_init(|| {
+            let lanes = (wide.has_lanes(None))
+                .then(|| CellLanes::new(doc, &[]))
+                .flatten()?;
+            let written = lanes.written(&[]);
+            let place =
+                |slots: &Vec<usize>| slots.iter().map(|s| written.get(s).copied()).collect();
+            let places = self.fslots.iter().map(place).collect::<Option<_>>()?;
+            Some(Whole {
+                lanes,
+                places,
+                kept: Mutex::default(),
+            })
+        });
+        let whole = whole.as_ref()?;
+        let store = Store::default();
+        let lanes: Vec<WidePoint<'_, f64>> = (points.iter().enumerate())
+            .map(|(column, (u, p))| WidePoint {
+                column,
+                group: 0,
+                u,
+                cell: &[],
+                p,
+                t,
+                store: &store,
+                invariants: None,
+                own: &[],
+                step: None,
+            })
+            .collect();
+        let found = wide.evaluate_on(Arc::clone(&whole.lanes), &whole.kept, &lanes, None, None)?;
+        crate::lanes::MAX_CELLS_TOGETHER
+            .fetch_max(points.len(), std::sync::atomic::Ordering::Relaxed);
+        let of_lane = |l: usize| match found.failure(l) {
+            Some(e) => Err(e.to_string()),
+            None if crate::lanes::fails_together(&doc.label, l) => {
+                Err("a failure for a test".into())
+            }
+            None => {
+                let values = |at: &Vec<usize>| at.iter().map(|&k| found.value(l, k)).collect();
+                Ok(whole.places.iter().map(values).collect())
+            }
+        };
+        Some((0..points.len()).map(of_lane).collect())
+    }
+
     /// The document, for [`WideDoc::evaluate`].
     pub(crate) fn wide(&self) -> WideDoc<'_> {
         WideDoc {
@@ -401,17 +477,36 @@ impl WideDoc<'_> {
         held: Option<&WideResults>,
     ) -> Option<WideResults> {
         let doc = self.doc;
-        if doc.remap.is_some()
-            || doc.whole_field().is_err()
-            || !doc.shifts.is_empty()
-            || doc.held.is_some() != self.held.is_some()
-            || held.is_some() != self.held.is_some()
-        {
+        if !self.has_lanes(held) {
             return None;
         }
-        let first = points.first()?;
         let scope = doc.cells_over(sets)?;
-        let mut lanes = doc.cell_lanes(&scope, first.cell)?;
+        let lanes = doc.cell_lanes(&scope, points.first()?.cell)?;
+        self.evaluate_on(lanes, &scope.wide, points, batch, held)
+    }
+
+    /// Whether an evaluation of the document at one point is the program's
+    /// alone, with its held inputs from `held`.
+    fn has_lanes(&self, held: Option<&WideResults>) -> bool {
+        let doc = self.doc;
+        doc.remap.is_none()
+            && doc.whole_field().is_ok()
+            && doc.shifts.is_empty()
+            && doc.held.is_some() == self.held.is_some()
+            && held.is_some() == self.held.is_some()
+    }
+
+    /// [`Self::evaluate`] by `lanes`, whose lanes keep their inputs in `kept`.
+    fn evaluate_on<T: Scalar>(
+        &self,
+        mut lanes: Arc<CellLanes>,
+        kept: &Mutex<WideInputs>,
+        points: &[WidePoint<'_, T>],
+        batch: Option<usize>,
+        held: Option<&WideResults>,
+    ) -> Option<WideResults> {
+        let doc = self.doc;
+        let first = points.first()?;
         if !points.iter().all(|q| lanes.holds(q.cell)) {
             return None;
         }
@@ -431,7 +526,7 @@ impl WideDoc<'_> {
         let width = lanes.n_scattered();
         let mut failed: Vec<Option<String>> = vec![None; points.len()];
         let mut requests: Vec<Option<Request>> = Vec::with_capacity(points.len());
-        let mut kept = scope.wide.lock().expect("wide inputs");
+        let mut kept = kept.lock().expect("wide inputs");
         let kept = &mut *kept;
         for q in points {
             if (kept.groups.get(&q.group)).is_none_or(|g| g.cell != q.cell) {

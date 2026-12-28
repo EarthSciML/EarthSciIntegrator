@@ -256,6 +256,22 @@
                 "propertyNames": {"type": "string", "pattern": "^derived/host\\.[A-Za-z0-9_.-]+\\.esm$"},
                 "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}}
               },
+              "invariant": {
+                "description": "The steps of a document that are evaluated once for several of its evaluations (spec/plan.md §6.13): those of one run of the node (`visit`), or those for the states of an operator held once for several (`states`).",
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["document", "node", "evaluated", "steps"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "document": {"type": "string", "pattern": "^derived/host\\.[A-Za-z0-9_.-]+\\.esm$"},
+                    "node": {"type": "string", "minLength": 1},
+                    "evaluated": {"enum": ["visit", "states"]},
+                    "steps": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}}
+                  }
+                }
+              },
               "inputs": {"$ref": "#/$defs/liftInputs"},
               "evaluations": {
                 "description": "Where the schedule evaluates each of the documents. It changes no run.",

@@ -8905,6 +8905,8 @@ pub(crate) struct PlannedFrozen {
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
+    /// The programs that evaluate the document at several states in one call.
+    whole: wide::WholeLanes,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -9242,6 +9244,7 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
     }
@@ -10268,6 +10271,39 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         });
         *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
         out
+    }
+
+    fn values_of(
+        &self,
+        points: &[(Vec<f64>, Vec<f64>)],
+        t: f64,
+    ) -> Result<crate::algebraic::PointValues, crate::algebraic::PointFault> {
+        let one = |k: usize| {
+            let (x, p) = &points[k];
+            (self.values(x, p, t)).map_err(|e| crate::algebraic::PointFault::alone(k, e))
+        };
+        let Some(together) = self.values_together(points, t) else {
+            return (0..points.len()).map(one).collect();
+        };
+        let mut out = Vec::with_capacity(points.len());
+        for (k, found) in together.into_iter().enumerate() {
+            out.push(match found {
+                Ok(values) => values,
+                // It is evaluated alone for its own message only: values
+                // alone are never a result, but the fault that the two ways
+                // of evaluating it disagree.
+                Err(text) => {
+                    one(k)?;
+                    let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+                    return Err(crate::algebraic::PointFault {
+                        place: k,
+                        text: crate::lanes::shared_columns_fault(&doc.label, &text),
+                        disagrees: true,
+                    });
+                }
+            });
+        }
+        Ok(out)
     }
 
     fn gives_residual(&self) -> bool {
