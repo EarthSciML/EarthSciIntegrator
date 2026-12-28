@@ -7,16 +7,21 @@ Iterations and evaluations are compared exactly.
 
 from dataclasses import replace
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import plain_solve as plain
+from earthsci_integrator.kernels import line_search
+from earthsci_integrator.kernels.algebraic import Blocks, Box
 from earthsci_integrator.operators.interface import (
     BlockDiagonalLayout,
+    ok,
 )
 from earthsci_integrator.operators.toy import toy_problem
 from earthsci_integrator.operators.toy_algebraic import ToyObserveds
+from earthsci_integrator.parse_schedule import parse_node
 from earthsci_integrator.schedule import (
     Converged,
     Newton,
@@ -113,7 +118,7 @@ def _starting_at(problem, u0):
 @pytest.mark.parametrize(
     "options",
     [
-        {"dt0": 1.0},
+        {"dt0": 1},
         {"dt0": 0.1, "growth": "uncapped"},
         {"dt0": 0.01, "growth": 4.0, "dt_min": 0.1},
     ],
@@ -121,10 +126,11 @@ def _starting_at(problem, u0):
 )
 def test_pseudo_time_takes_the_iterates_of_the_specification(options, scope, linsolve):
     toy = toy_problem("cubic_roots")
-    result = solve(toy, iteration=PseudoTransient(**options), linsolve=linsolve, step_scope=scope)
+    node = parse_node({"solve": "g", "unknowns": ["z"], "method": {"ptc": options}})
+    result = solve(toy, iteration=node.method.iteration, linsolve=linsolve, step_scope=scope)
     growth = options.get("growth", 2.0)
     step = plain.pseudo_time(
-        dt0=options["dt0"],
+        dt0=float(options["dt0"]),
         growth=INF if growth == "uncapped" else growth,
         dt_min=options.get("dt_min", 0.0),
     )
@@ -210,6 +216,31 @@ def test_a_block_that_has_converged_keeps_its_iterate():
     assert together.solves.iterations == alone.solves.iterations
 
 
+def test_full_step_skips_bound_lengths(monkeypatch):
+    z = jnp.zeros(2)
+    step = jnp.ones(2)
+    problem = line_search.Search(
+        residual=lambda at: ok(step - at),
+        box=Box(-step, step),
+        scale=step,
+        groups=Blocks.whole(2),
+        separable=True,
+        z=z,
+        g=step,
+        moving=step.astype(bool),
+        held=z.astype(bool),
+    )
+
+    def unexpected(*args):
+        pytest.fail("computed breakpoints before the ladder failed")
+
+    monkeypatch.setattr(line_search, "_next_bound", unexpected)
+    with jax.disable_jit():
+        found = line_search.search(problem, step, None, bounded=True)
+    assert found.evaluations == 1
+    np.testing.assert_array_equal(found.z, step)
+
+
 def valley():
     """Two unknowns whose rates depend almost only on 0.3 a + b, with the root at a = 0.
 
@@ -272,9 +303,9 @@ def _frozen_step(omega=None):
     def relaxed(e, state):
         z, nu = state["z"], 1.0 + state["z"] ** 2
         bar = nu if "bar" not in kept else omega * nu + (1.0 - omega) * kept["bar"]
+        e.counts["jacobians"] += 2 if "bar" in kept else 1
         kept["bar"] = bar
         g = state["g"] + (nu - bar) * z
-        e.counts["jacobians"] += 2
         s = e.solve(np.diag(bar), np.zeros(4, bool), g, [True] * len(e.blocks))
         state["z"] = z + s
         state["g"] = e.g(state["z"])

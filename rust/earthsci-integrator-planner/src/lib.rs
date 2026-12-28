@@ -28,6 +28,7 @@
 //! - Native builds expose the plan cache (§11) through `plan_into`.
 //! - [`jcs`]: RFC 8785 canonical JSON (§2.1).
 
+pub mod abstol;
 pub mod algebraic;
 pub mod astdiff;
 pub mod axes;
@@ -56,6 +57,7 @@ pub mod plan;
 pub mod runconfig;
 pub mod schedule;
 pub mod settings;
+pub mod sides;
 pub mod strategy;
 pub mod structure;
 pub mod sumcheck;

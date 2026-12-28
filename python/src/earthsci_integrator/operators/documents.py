@@ -133,10 +133,16 @@ def _initial_names(document: Mapping[str, Any]) -> frozenset[str]:
     that these name."""
     read: dict[str, set[str]] = {}
     pending: set[str] = set()
-    for model in document.get("models", {}).values():
+    models = list(document.get("models", {}).values())
+    while models:
+        model = models.pop()
+        models.extend(model.get("subsystems", {}).values())
         for equation in model.get("equations", ()):
-            match equation["lhs"]:
-                case str(name):
+            lhs = equation["lhs"]
+            while isinstance(lhs, dict) and lhs.get("op") == "faq":
+                lhs = lhs["expr"]
+            match lhs:
+                case str(name) | {"op": "index", "args": [str(name), *_]}:
                     read.setdefault(name, set()).update(_strings(equation["rhs"]))
                 case {"op": "ic"}:
                     pending.update(_strings(equation["rhs"]))

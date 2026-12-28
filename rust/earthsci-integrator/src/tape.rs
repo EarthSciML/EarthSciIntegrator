@@ -475,19 +475,24 @@ impl Tape {
 
     /// Accepted and rejected step counts over all leaf invocations.
     pub fn step_counts(&self) -> (u64, u64) {
-        let mut a = 0;
-        let mut r = 0;
-        for rec in &self.records {
-            if let TapeRecord::Leaf {
-                accepted, rejected, ..
-            } = rec
-            {
-                a += accepted;
-                r += rejected;
-            }
-        }
-        (a, r)
+        step_counts(&self.records)
     }
+}
+
+/// [`Tape::step_counts`] of the records of one macro step.
+pub(crate) fn step_counts(records: &[TapeRecord]) -> (u64, u64) {
+    let mut a = 0;
+    let mut r = 0;
+    for rec in records {
+        if let TapeRecord::Leaf {
+            accepted, rejected, ..
+        } = rec
+        {
+            a += accepted;
+            r += rejected;
+        }
+    }
+    (a, r)
 }
 
 /// Per-cell counts of a `dt_scope: cell` leaf invocation

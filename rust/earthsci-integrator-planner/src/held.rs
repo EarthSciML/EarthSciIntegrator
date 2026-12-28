@@ -636,7 +636,7 @@ pub(crate) fn held_input_policies(
     // A held observed must not start a state: every document builds the
     // same initial state from its `ic` equations (§6.1.2).
     let mut ic_names = BTreeSet::new();
-    for (_, e) in &info.flat.field_ics {
+    for e in crate::model::start_expressions(&info.flat) {
         ic_names.extend(info.names_in(e));
     }
     let ic_reach = closure(info, &defs, ic_names);

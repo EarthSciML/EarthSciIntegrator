@@ -225,7 +225,7 @@ end
 
 """Freeze an additive tendency while preserving the fast leaf's Jacobian structure."""
 function split_fast_step(leaf, y, p, a, h, tendency)
-    bound = with_background(leaf, y)
+    bound = with_tolerances(with_background(leaf, y), y, p, a)
     dofs = split_dofs(bound, length(y))
     x = y[dofs]
     if bound.method isa ThetaMethod
@@ -248,6 +248,7 @@ function split_after_step!(entry, fast, y, base, r, p, a, b, macro_dt)
     dofs = split_dofs(leaf, length(y))
     h = b - a
     pp = apply_bindings(p, leaf.bindings, h, h, macro_dt)
+    leaf = with_tolerances(leaf, y, pp, a)
     step = method_step(leaf, nothing, pp, y[dofs], a, h, nothing, false)
     nf = split_implicit_result!("implicit_after operator $(only(leaf.opnames))", step, y, dofs, a)
     isempty(entry.reform) && return nf

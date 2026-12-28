@@ -51,13 +51,15 @@ class IncompleteLU:
 
             def eliminate(x: jax.Array, step: _Steps) -> tuple[jax.Array, None]:
                 target, left, right, pivot = step
-                return x.at[target].add(-(x[left] / x[pivot] * x[right]), mode="drop"), None
+                return x.at[target].add(-(x[left] * (1.0 / x[pivot]) * x[right]), mode="drop"), None
 
             entries, _ = lax.scan(eliminate, entries, self._elimination)
         pivots = entries[self._diagonal]
         usable = jnp.all(jnp.isfinite(pivots) & (pivots != 0))
         rows, columns = self.layout.rows, self.layout.columns
-        divided = entries / pivots[np.minimum(rows, columns)]
+        divided = jnp.where(
+            rows > columns, entries * (1.0 / pivots[columns]), entries / pivots[rows]
+        )
         return IncompleteFactors(divided, pivots), usable
 
     def solve(self, factors: IncompleteFactors, b: jax.Array) -> jax.Array:
@@ -75,7 +77,7 @@ class IncompleteLU:
 
     @cached_property
     def _elimination(self) -> _Steps | None:
-        """The operations `entry (i, j) -= entry (i, k) / pivot k * entry (k, j)`."""
+        """The operations `entry (i, j) -= entry (i, k) * (1 / pivot k) * entry (k, j)`."""
         rows, columns = self.layout.rows.tolist(), self.layout.columns.tolist()
         by_row: list[dict[int, int]] = [{} for _ in range(self.layout.block_size)]
         for entry in np.lexsort((columns, rows)).tolist():
@@ -89,8 +91,8 @@ class IncompleteLU:
                 pivot = by_row[k][k]
                 for j, right in by_row[k].items():
                     if j > k and (target := row.get(j)) is not None:
-                        step = max(final[left], final[right], final[pivot])
-                        final[target] = max(final[target], step + 1)
+                        step = max(final[target], final[left], final[right], final[pivot])
+                        final[target] = step + 1
                         operations.append((step, target, left, right, pivot))
         return _in_steps(operations, len(rows))
 
@@ -131,6 +133,9 @@ def _in_steps(operations: Sequence[Iterable[int]], size: int) -> _Steps | None:
     order = np.argsort(step, kind="stable")
     counts = np.bincount(step)
     width = -(-step.size // counts.size)
+    # Keep whole steps when padding them still fits the same space bound.
+    if counts.max() * counts.size <= 2 * step.size:
+        width = int(counts.max())
     # The number of each operation in its step, and of the first part of each step.
     within = np.arange(step.size) - np.repeat(np.cumsum(counts) - counts, counts)
     parts = -(-counts // width)

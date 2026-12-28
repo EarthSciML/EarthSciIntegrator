@@ -80,6 +80,7 @@ from .schedule import (
     Underrelax,
     UnderrelaxFrozen,
     children,
+    names_a_value,
     walk,
 )
 from .tableau import tableau
@@ -256,6 +257,16 @@ class _Reader:
     def strang(self, raw: Json, path: str, node_id: str) -> StrangNode:
         return StrangNode(id=node_id, children=self.nodes(raw["strang"], path))
 
+    def tolerance(self, raw: Json, path: str) -> SubcycleTolerance:
+        given: dict[str, Any] = {
+            key: tuple(value) if isinstance(value, list) else value
+            for key, value in raw.items()
+            if key != "abstol_dims"  # Where a named abstol repeats; `abstol` still names it.
+        }
+        if "first_step" in raw:
+            given["first_step"] = self.seconds(raw, "first_step", path)
+        return SubcycleTolerance(**given)
+
     def subcycle(self, raw: Json, path: str, node_id: str) -> SubcycleNode:
         child = self.node(raw["subcycle"], f"{path}.subcycle")
         limits = self.limits(raw, path)
@@ -275,7 +286,7 @@ class _Reader:
             after=raw.get("after"),
             group=tuple(raw.get("group", ())),
             group_dims=_tuples(raw.get("group_dims", {})),
-            tolerance=_tolerance(raw["tolerance"]) if "tolerance" in raw else None,
+            tolerance=self.tolerance(raw["tolerance"], path) if "tolerance" in raw else None,
         )
 
     def every(self, raw: Json, path: str, node_id: str) -> EveryNode:
@@ -587,13 +598,6 @@ def _domain(raw: Json) -> Domain:
     return Domain(**given)
 
 
-def _tolerance(raw: Json) -> SubcycleTolerance:
-    given: dict[str, Any] = {
-        key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
-    }
-    return SubcycleTolerance(**given)
-
-
 def _partition(raw: Json) -> LeafPartition:
     shards, reshard = raw.get("shards", "auto"), raw.get("reshard", "none")
     return LeafPartition(
@@ -724,15 +728,18 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
     for node in walk(root):
         if not isinstance(node, StepOptions | SplitExplicitNode):
             continue
+        sources = dict.fromkeys(raw.get("default", {}), "default")
         by_operator: dict[str, str] = {}
         for name in node.operators:
             for role, kind in raw.get(name, {}).items():
+                sources[role] = name
                 if by_operator.setdefault(role, kind) != kind:
                     raise _refusal(
                         "precision_conflict",
                         f"/precision/{name}",
                         f"the operators of node {node.id!r} disagree on {role}",
                     )
+        sources.update(dict.fromkeys(raw.get(node.id, {}), node.id))
         roles = {**raw.get("default", {}), **by_operator, **raw.get(node.id, {})}
         state = roles.get("state", "f64")
         rhs = roles.get("rhs", state)
@@ -752,13 +759,14 @@ def _precision(raw: Json, root: ScheduleNode, known: Iterable[str]) -> dict[str,
             isinstance(node, StepOptions)
             and tableau(node.alg).family == "rosenbrock"
             and node.alg != "Rosenbrock23"
-            and any(_BITS[role] < _BITS[rhs] for role in (own.jacobian, own.factors))
         ):
-            raise _refusal(
-                "precision_low_with_classical_rosenbrock",
-                "/precision",
-                f"node {node.id!r} takes {node.alg} with a matrix or factors below {rhs}",
-            )
+            for role in ("jacobian", "factors"):
+                if _BITS[getattr(own, role)] < _BITS[rhs]:
+                    raise _refusal(
+                        "precision_low_with_classical_rosenbrock",
+                        f"/precision/{sources[role]}",
+                        f"node {node.id!r} takes {node.alg} with {role} below {rhs}",
+                    )
     return resolved
 
 
@@ -998,6 +1006,11 @@ _NOT_SUPPORTED: tuple[
         "a subcycle with tolerance.reuse_jacobian 'trial'",
         lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
     ),
+    (
+        SubcycleNode,
+        "an abstol that names a model value",
+        lambda node, _: node.tolerance is not None and names_a_value(node.tolerance.abstol),
+    ),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
     *((SolveNode, construct, _applies(test)) for construct, test in UNSUPPORTED_OPTIONS),
@@ -1018,6 +1031,11 @@ _NOT_SUPPORTED: tuple[
         LeafNode,
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
         lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
+    ),
+    (
+        LeafNode,
+        "an abstol that names a model value",
+        lambda leaf, _: names_a_value(leaf.control.abstol),
     ),
     (
         LeafNode,

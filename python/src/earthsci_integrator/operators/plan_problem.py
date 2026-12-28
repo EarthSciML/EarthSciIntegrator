@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..errors import ConfigError, UnsupportedError
+from ..errors import ConfigError, ForcingReadError, UnsupportedError
 from ..forcing import DataBuffer
 from ..problem import Problem, StateLayout
 from ..schedule import (
@@ -565,12 +565,17 @@ def _as_read(data: DataBuffer, documents: Iterable[BoundDocument]) -> DataBuffer
     What none of them reads is data for initial values alone. It is taken at the start of the
     run, and when it changes later is of no concern.
     """
-    from earthsci_ast import forcing_from_sample
-
     slots = (slot for document in documents for slot in document.program.forcing_slots)
     slot = next((slot for slot in slots if slot.name == data.name), None)
     if slot is None:
         return DataBuffer.constant(data.name, data.value(0), data.source)
+    if data.times.size > 1:
+        try:
+            data.value(data.times.size - 1)
+        except ForcingReadError as error:
+            raise ConfigError(str(error)) from error
+    from earthsci_ast import forcing_from_sample
+
     return replace(
         data,
         read=lambda number: forcing_from_sample(data.read(number), slot),

@@ -45,7 +45,11 @@ struct ToyProblem
     # A plan's initial-condition products (spec/plan.md §6.15, D287): its
     # `InitialProducts` (initial_condition.jl), or `nothing`.
     initial::Any
+    # A plan's named absolute tolerances (spec/plan.md §6.8): each `abstol`
+    # document's evaluator, by the value's name.
+    abstols::Dict{String, Any}
 end
+ToyProblem(args::Vararg{Any, 18}) = ToyProblem(args..., Dict{String, Any}())
 ToyProblem(args::Vararg{Any, 17}) = ToyProblem(args..., nothing)
 const _NoDims = Dict{String, Vector{Pair{String, Int}}}
 ToyProblem(args::Vararg{Any, 12}) = ToyProblem(args..., Dict{String, Any}(), Dict{String, Any}(), Dict{String, Any}(), _NoDims())

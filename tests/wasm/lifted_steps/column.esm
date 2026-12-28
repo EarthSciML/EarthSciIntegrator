@@ -1,0 +1,92 @@
+{
+  "esm": "2.6.0",
+  "metadata": {"name": "Column"},
+  "index_sets": {"lev": {"kind": "interval", "size": 3}},
+  "models": {
+    "Column": {
+      "variables": {
+        "T": {"type": "unknown", "shape": ["lev"], "default": 1.0},
+        "q": {"type": "unknown", "shape": ["lev"], "default": 0.5},
+        "w": {"type": "unknown", "shape": ["lev"], "default": 1.0},
+        "rate": {"type": "parameter", "default": 2.0},
+        "flux": {"type": "parameter", "default": 0.25},
+        "start": {"type": "parameter", "default": 0.5},
+        "profile": {"type": "parameter", "shape": ["lev"], "default": [0.1, 0.2, 0.3]},
+        "mix": {"type": "parameter", "default": 0.125},
+        "scaled": {"type": "unknown", "shape": ["lev"]}
+      },
+      "equations": [
+        {"lhs": "scaled", "rhs": {"op": "*", "args": [{"op": "exp", "args": ["rate"]}, "profile"]}},
+        {
+          "lhs": {"op": "D", "args": ["T"], "wrt": "t"},
+          "rhs": {
+            "op": "+",
+            "args": [{"op": "*", "args": [{"op": "-", "args": ["scaled"]}, "T", "T"]}, "flux", "w"]
+          }
+        },
+        {
+          "lhs": {"op": "D", "args": ["q"], "wrt": "t"},
+          "rhs": {
+            "op": "+",
+            "args": [
+              {
+                "op": "faq",
+                "args": ["q"],
+                "output_idx": ["k"],
+                "ranges": {"k": {"from": "lev"}},
+                "expr": {
+                  "op": "*",
+                  "args": [
+                    "mix",
+                    {
+                      "op": "-",
+                      "args": [
+                        {
+                          "op": "ifelse",
+                          "args": [
+                            {"op": "==", "args": ["k", 1]},
+                            {"op": "index", "args": ["q", "k"]},
+                            {
+                              "op": "index",
+                              "args": ["q", {"op": "max", "args": [{"op": "-", "args": ["k", 1]}, 1]}]
+                            }
+                          ]
+                        },
+                        {"op": "index", "args": ["q", "k"]}
+                      ]
+                    }
+                  ]
+                }
+              },
+              "profile"
+            ]
+          }
+        },
+        {
+          "lhs": 0.0,
+          "rhs": {
+            "op": "faq",
+            "args": ["w"],
+            "output_idx": ["k"],
+            "ranges": {"k": {"from": "lev"}},
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "*",
+                  "args": [
+                    {"op": "index", "args": ["w", "k"]},
+                    {"op": "index", "args": ["w", "k"]},
+                    {"op": "index", "args": ["w", "k"]}
+                  ]
+                },
+                {"op": "+", "args": ["rate", "flux"]}
+              ]
+            }
+          }
+        },
+        {"lhs": {"op": "ic", "args": ["q"]}, "rhs": {"op": "*", "args": ["start", "profile"]}}
+      ]
+    }
+  }
+}

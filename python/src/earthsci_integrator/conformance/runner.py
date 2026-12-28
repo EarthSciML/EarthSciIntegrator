@@ -199,6 +199,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             command.add_argument("--planner", type=Path, required=True, metavar="PROGRAM")
         else:
             command.add_argument("--out", type=Path, required=True, metavar="DIR")
+        if name == "run":
+            command.add_argument(
+                "--with-gradient", action="store_true", help="deprecated, gradients are automatic"
+            )
         command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
     options = parser.parse_args(arguments)
     suite = Suite.find(options.suite)

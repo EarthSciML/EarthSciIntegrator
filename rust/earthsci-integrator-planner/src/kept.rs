@@ -40,13 +40,14 @@ pub const SWITCH: &str = "/passes/kept_observeds";
 /// Parameter products differentiate with respect to the parameters and are
 /// not eligible (the pass does not run with `adjoint`); state documents
 /// are evaluated once.
-pub const ELIGIBLE: [&str; 15] = [
+pub const ELIGIBLE: [&str; 16] = [
     "handed",
     "rhs",
     "residual",
     "frozen_residual",
     "map",
     "limit",
+    "abstol",
     "held",
     "lagged",
     "averaged",
@@ -183,7 +184,7 @@ pub fn parameter_observeds(info: &ModelInfo, changeable: &BTreeSet<String>) -> B
     // The observeds the `ic` equations reach.
     let mut ic = BTreeSet::new();
     let mut todo = BTreeSet::new();
-    for (_, e) in &flat.field_ics {
+    for e in crate::model::start_expressions(flat) {
         read_strings(e, &mut todo);
     }
     let mut todo: Vec<String> = todo.into_iter().collect();
