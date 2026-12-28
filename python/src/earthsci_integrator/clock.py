@@ -829,14 +829,18 @@ def fixed_step_rhs_calls(clock: RunClock, context: BuildContext, last: int, firs
         calls = FixedStepCalls.of(node, context)
         if calls is None or not counted_by_host(node, context):
             continue
-        _, steps = leaf.within(first, last)
+        visits, steps = leaf.within(first, last)
         computed, h = leaf.computed[steps], leaf.h[steps]
         total += calls.each * int(np.count_nonzero(computed))
         if calls.reuses:
-            follows = np.ones(leaf.t.size, bool)
-            follows[leaf.first_step[:-1][leaf.steps > 0]] = False
-            follows[np.isin(leaf.t, clock.changes)] = False
-            reused = follows[steps][1:] & computed[1:] & computed[:-1]
+            follows = np.ones(computed.size, bool)
+            starts = leaf.first_step[visits][leaf.steps[visits] > 0]
+            follows[starts - steps.start] = False
+            if clock.changes.size:
+                times = leaf.t[steps]
+                indices = np.searchsorted(clock.changes, times)
+                follows &= times != clock.changes.take(indices, mode="clip")
+            reused = follows[1:] & computed[1:] & computed[:-1]
             if calls.same_size:
                 reused &= h[1:] == h[:-1]
             total -= int(np.count_nonzero(reused))

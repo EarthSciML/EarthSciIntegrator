@@ -61,7 +61,7 @@ from .checkpoints import (
 )
 from .forcing import DeviceForcing
 from .restart import Counts
-from .results import Checkpoint, Failure, ForwardRun, Recovery, SolveCounts
+from .results import Checkpoint, Failure, ForwardRun, Recovery
 from .run_files import RunFiles
 from .tape import Recorded, make_tape
 from .walk import walk_of
@@ -158,23 +158,17 @@ class Stepper:
         self._segment = build_program(context)
         self._program: Program | None = None
 
-    def work(self, counts: Any, first: int, last: int) -> Counts:
-        """Return the work of macro steps `first` to `last - 1`, of which `counts` is the
-        carry's part.
-
-        The host counts the steps from tables, and the program the steps it chooses.
-        """
-        clock, context, work = self.clock, self.context, counts.work
+    def work(self, first: int, last: int) -> Counts:
+        """Return the work counted by the host for macro steps first through last - 1."""
+        clock, context = self.clock, self.context
         factored = fixed_step_factorizations(clock, context, last, first)
         rhs_calls = fixed_step_rhs_calls(clock, context, last, first)
         steps = [leaf.within(first, last)[1] for leaf in clock.leaves]
         return Counts(
-            accepted=int(sum(s.stop - s.start for s in steps) + np.sum(counts.accepted)),
-            rejected=int(np.sum(counts.rejected)),
-            rhs_calls=int(rhs_calls + np.sum(work.rhs)),
-            jacobians=int(factored + np.sum(work.jacobians)),
-            factorizations=int(factored + np.sum(work.factorizations)),
-            solves=SolveCounts(*(int(np.sum(count)) for count in jax.device_get(counts.solves))),
+            accepted=int(sum(s.stop - s.start for s in steps)),
+            rhs_calls=rhs_calls,
+            jacobians=factored,
+            factorizations=factored,
         )
 
     def run(
@@ -209,7 +203,7 @@ class Stepper:
             failure=failure,
             final_time=end.t,
             final_state=end.u,
-            **vars(self.work(carry.counts, first, done)),
+            **vars(self.work(first, done) + Counts.from_carry(jax.device_get(carry.counts))),
             tape=(
                 make_tape(clock, context, recorded, start, done) if spec.options.history else None
             ),
