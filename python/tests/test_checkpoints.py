@@ -145,13 +145,13 @@ def test_the_history_of_many_steps_takes_few_calls():
     np.testing.assert_array_equal(rest.states[-1], whole.states[-1])
 
 
-def test_short_spans_reuse_the_tape_index(monkeypatch):
-    from earthsci_integrator.host import tape
+def test_short_spans_visit_their_own_macro_steps_only(monkeypatch):
+    from earthsci_integrator import clock
 
     spec = recorded_spec("strang, subcycle and map")
     whole = run(spec)
     spans = Spans(spec, whole.tape)
-    monkeypatch.setattr(tape, "schedule_visits", lambda *_: pytest.fail("rebuilt visits"))
+    monkeypatch.setattr(clock, "schedule_visits", lambda *_: pytest.fail("rebuilt visits"))
     for i in (1, 2):
         part = spans.run(whole.checkpoints[i], 1)
         assert part.tape.records == tuple(

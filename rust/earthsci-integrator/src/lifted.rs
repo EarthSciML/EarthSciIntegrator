@@ -1,9 +1,10 @@
 //! Runs of a lifted plan (spec/plan.md §7.8): the plan describes one cell of
 //! the lift, and the run holds one such cell for every combination of indices
-//! on the lift axes. The cell's documents are built once. Each macro step then
-//! runs the whole schedule for one cell after another, each cell with its own
-//! state, parameters and solver memory (what a checkpoint of the cell alone
-//! holds), so a cell has the bits of the plan run for it alone.
+//! on the lift axes. The cell's documents are built once. Each macro step
+//! takes the cells through the schedule in chunks ([`LiftedSpec::set_chunk`]),
+//! each cell with its own state, parameters and solver memory (what a
+//! checkpoint of the cell alone holds), so a cell has the bits of the plan run
+//! for it alone.
 
 use crate::config::{increment_element, increment_range};
 use crate::forcing::{DataOptions, ForcingTimeline};
@@ -14,6 +15,7 @@ use crate::{Error, Scalar};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -311,7 +313,7 @@ fn initial_states<T: Scalar>(
 
 /// Column-major values as a document writes a `default`: nested arrays, the
 /// first index outermost.
-fn nested(x: &[f64], shape: &[usize], at: usize, stride: usize) -> Value {
+pub(crate) fn nested(x: &[f64], shape: &[usize], at: usize, stride: usize) -> Value {
     match shape {
         [] => Value::from(x[at]),
         [n, rest @ ..] => (0..*n)
@@ -333,15 +335,100 @@ pub struct LiftedSpec<T: Scalar> {
     cells: Vec<Cell<T>>,
     initial: Option<InitialStates>,
     timeline: Arc<ForcingTimeline>,
+    chunk: usize,
+}
+
+/// Parameters every cell is given before each macro step
+/// ([`LiftedSpec::step_inputs`]).
+#[derive(Debug, Clone)]
+pub struct StepInputs {
+    places: Vec<Range<usize>>,
+    width: usize,
+}
+
+impl StepInputs {
+    /// The number of values a cell takes at a step: every parameter's, one
+    /// parameter after another as they were named, an array column-major.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Each parameter's number of values, as they were named.
+    pub fn lens(&self) -> impl Iterator<Item = usize> + '_ {
+        self.places.iter().map(Range::len)
+    }
+
+    fn set(&self, mut row: &[f64], p: &mut [f64]) {
+        for place in &self.places {
+            let (values, rest) = row.split_at(place.len());
+            p[place.clone()].copy_from_slice(values);
+            row = rest;
+        }
+    }
+}
+
+/// Writes the values of the cells it is asked for
+/// ([`LiftedSpec::step_values`]).
+pub type StepFill<'s> = Box<dyn FnMut(&StepCells, &mut [f64]) -> Result<(), String> + 's>;
+
+/// Writes one cell's states as JSON ([`LiftedSpec::cell_states`]).
+#[derive(Debug, Clone)]
+pub struct CellStates {
+    states: Vec<(String, Range<usize>)>,
+    axes: Vec<Axis>,
+}
+
+impl CellStates {
+    /// The state `u` of the cell `c` at the time `t`: `{"t": t, "cell": [its
+    /// index on each lift axis, from 1], "states": {name: [...], ...}}`, each
+    /// state column-major.
+    pub fn json(&self, t: f64, c: usize, u: &[f64]) -> Value {
+        let states = self.states.iter();
+        let states: Map<String, Value> = states
+            .map(|(name, at)| (name.clone(), Value::from(&u[at.clone()])))
+            .collect();
+        serde_json::json!({"t": t, "cell": indices(&self.axes, c), "states": states})
+    }
+}
+
+/// The index of the cell `c` on each lift axis, from 1.
+fn indices(axes: &[Axis], c: usize) -> Vec<usize> {
+    let index = |rest: &mut usize, a: &Axis| {
+        let i = *rest % a.size + 1;
+        *rest /= a.size;
+        Some(i)
+    };
+    axes.iter().scan(c, index).collect()
+}
+
+/// The cells whose inputs [`LiftedSpec::forward_with`] asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepCells {
+    /// The macro step, counted from zero, and the time it starts at.
+    pub step: usize,
+    pub t: f64,
+    pub cells: Range<usize>,
 }
 
 /// What a cell starts from.
 struct Cell<T> {
-    u0: Vec<T>,
-    p: Vec<f64>,
-    /// The plan's, which [`LiftedSpec::set`] starts from.
+    /// The plan's state and parameters, which cells that have the same share.
     plan: Arc<(Vec<f64>, Vec<f64>)>,
+    /// Those [`LiftedSpec::set`] gave it in their place.
+    set: Option<Start<T>>,
     ic: Map<String, Value>,
+}
+
+/// A cell's initial state and its parameters.
+type Start<T> = (Vec<T>, Vec<f64>);
+
+impl<T: Scalar> Cell<T> {
+    fn start(&self) -> Start<T> {
+        match &self.set {
+            Some(set) => set.clone(),
+            None => (scalars(&self.plan.0), self.plan.1.clone()),
+        }
+    }
 }
 
 /// The result of a run of a lifted plan.
@@ -381,18 +468,17 @@ impl<T: Scalar> LiftedSpec<T> {
                 )));
             }
         }
-        let cells = plan
-            .u0
-            .into_iter()
-            .zip(plan.p)
-            .zip(plan.ic)
-            .map(|((u, p), ic)| Cell {
-                u0: scalars(&u),
-                p: p.clone(),
-                plan: Arc::new((u, p)),
-                ic,
-            })
-            .collect();
+        let mut cells: Vec<Cell<T>> = Vec::with_capacity(plan.p.len());
+        let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        for ((u, p), ic) in plan.u0.into_iter().zip(plan.p).zip(plan.ic) {
+            let last = cells.last().map(|c| &c.plan);
+            let plan = match last.filter(|l| same(&l.0, &u) && same(&l.1, &p)) {
+                Some(last) => Arc::clone(last),
+                None => Arc::new((u, p)),
+            };
+            let set = None;
+            cells.push(Cell { plan, set, ic });
+        }
         let out = LiftedSpec {
             spec,
             axes: plan.axes,
@@ -400,9 +486,11 @@ impl<T: Scalar> LiftedSpec<T> {
             cells,
             initial: cell.initial,
             timeline: cell.timeline,
+            chunk: 1,
         };
         for (c, cell) in out.cells.iter().enumerate() {
-            check_fixed_parameters(&out.spec.problem, &cell.p).map_err(|e| out.at_cell(c, e))?;
+            let (_, p) = cell.start();
+            check_fixed_parameters(&out.spec.problem, &p).map_err(|e| out.at_cell(c, e))?;
         }
         Ok(out)
     }
@@ -427,6 +515,13 @@ impl<T: Scalar> LiftedSpec<T> {
         Ok(())
     }
 
+    #[cfg(all(feature = "esio", not(target_arch = "wasm32")))]
+    pub(crate) fn clear_starts(&mut self) {
+        for cell in &mut self.cells {
+            cell.set = None;
+        }
+    }
+
     /// Starts the cell `c` (the first lift axis fastest) from the plan with
     /// `values` as its variables' defaults: states, scalar parameters, and
     /// the array parameters named at the load, each a number or nested arrays
@@ -434,8 +529,7 @@ impl<T: Scalar> LiftedSpec<T> {
     /// gives them. Values of an earlier call are not kept.
     pub fn set(&mut self, c: usize, values: &Map<String, Value>) -> Result<(), Error> {
         let (u, p) = self.start(c, values).map_err(|e| self.at_cell(c, e))?;
-        let cell = &mut self.cells[c];
-        (cell.u0, cell.p) = (u, p);
+        self.cells[c].set = Some((u, p));
         Ok(())
     }
 
@@ -487,9 +581,93 @@ impl<T: Scalar> LiftedSpec<T> {
         Ok((u, p))
     }
 
+    /// The parameters `steps` holds for each macro step, for
+    /// [`forward_with`](Self::forward_with) and [`run_with`](Self::run_with):
+    /// for each step an array with one object of parameters for each cell,
+    /// every object with the names of the first, as [`set_all`](Self::set_all)
+    /// takes them. `null` gives none.
+    pub fn step_values<'s>(&self, steps: &'s Value) -> Result<(StepInputs, StepFill<'s>), Error> {
+        if steps.is_null() {
+            return Ok((self.step_inputs(&[])?, Box::new(|_, _| Ok(()))));
+        }
+        let given = steps.as_array().map_or(0, Vec::len);
+        if given != self.steps() {
+            return Err(Error::Config(format!(
+                "inputs for {given} steps, and the run has {}",
+                self.steps()
+            )));
+        }
+        let first = steps[0][0].as_object();
+        let names: Vec<String> = first.into_iter().flat_map(|v| v.keys().cloned()).collect();
+        if names.is_empty() {
+            // No fill calls will be made for zero-width inputs.
+            for k in 0..given {
+                let valid = steps[k].as_array().is_some_and(|row| {
+                    row.len() == self.cells()
+                        && row.iter().all(|v| v.as_object().is_some_and(Map::is_empty))
+                });
+                if !valid {
+                    return Err(Error::Config(format!(
+                        "step {k}: expected an empty object for each cell"
+                    )));
+                }
+            }
+        }
+        let inputs = self.step_inputs(&names)?;
+        let (cells, places) = (self.cells(), inputs.clone());
+        let fill = move |at: &StepCells, rows: &mut [f64]| {
+            let given = steps[at.step].as_array().map_or(0, Vec::len);
+            if given != cells {
+                return Err(format!("{given} cells, and the lift has {cells}"));
+            }
+            for (c, mut row) in at.cells.clone().zip(rows.chunks_exact_mut(places.width())) {
+                let values = steps[at.step][c].as_object();
+                if values.map_or(0, Map::len) != names.len() {
+                    return Err(format!("cell {c}: not the parameters of the first cell"));
+                }
+                for (name, n) in names.iter().zip(places.lens()) {
+                    let bad = |m: String| format!("cell {c}: {name}: {m}");
+                    let x = crate::serve::flatten(&steps[at.step][c][name]).map_err(bad)?;
+                    if x.len() != n {
+                        return Err(bad(format!("{} values for {n} elements", x.len())));
+                    }
+                    let (to, rest) = row.split_at_mut(n);
+                    to.copy_from_slice(&x);
+                    row = rest;
+                }
+            }
+            Ok(())
+        };
+        Ok((inputs, Box::new(fill)))
+    }
+
+    /// [`forward_with`](Self::forward_with) the values of `steps`
+    /// ([`step_values`](Self::step_values)).
+    pub fn forward_steps(&self, steps: &Value) -> Result<LiftedRun<T>, Error> {
+        let (inputs, fill) = self.step_values(steps)?;
+        self.forward_with(&inputs, fill)
+    }
+
+    /// The number of cells a macro step takes through the schedule together
+    /// (at least one). It changes no result. The cells of a chunk meet at its
+    /// solves and grouped subcycles.
+    pub fn set_chunk(&mut self, cells: usize) {
+        self.chunk = cells.max(1);
+    }
+
     /// The number of cells of the lift.
     pub fn cells(&self) -> usize {
         self.cells.len()
+    }
+
+    /// The lift axes, the first one fastest.
+    pub fn axes(&self) -> &[Axis] {
+        &self.axes
+    }
+
+    /// The number of macro steps of a run.
+    pub fn steps(&self) -> usize {
+        self.spec.bounds.len() - 1
     }
 
     /// Every state at every output time of a run, each the whole field, in the
@@ -500,6 +678,17 @@ impl<T: Scalar> LiftedSpec<T> {
             .filter_map(|v| Some((v.clone(), self.field(v)?.0.collect())))
             .collect();
         crate::serve::states_json(&dofs, outputs)
+    }
+
+    /// What writes the states [`run_with`](Self::run_with) hands over.
+    pub fn cell_states(&self) -> CellStates {
+        let extents = self.spec.problem.extents.iter();
+        CellStates {
+            states: extents
+                .map(|(v, (start, own))| (v.clone(), *start..start + own.iter().product::<usize>()))
+                .collect(),
+            axes: self.axes.clone(),
+        }
     }
 
     /// The elements of the state `name` in a run's whole field, and its
@@ -513,15 +702,9 @@ impl<T: Scalar> LiftedSpec<T> {
 
     /// `e`, saying in which cell it arose (indices from 1).
     fn at_cell(&self, c: usize, e: Error) -> Error {
-        let mut rest = c;
-        let at: Vec<String> = self
-            .axes
-            .iter()
-            .map(|a| {
-                let i = rest % a.size;
-                rest /= a.size;
-                format!("{} = {}", a.index_set, i + 1)
-            })
+        let axes = self.axes.iter().zip(indices(&self.axes, c));
+        let at: Vec<String> = axes
+            .map(|(a, i)| format!("{} = {i}", a.index_set))
             .collect();
         let at = format!("{} at {}", self.components.join(", "), at.join(", "));
         match e {
@@ -531,26 +714,148 @@ impl<T: Scalar> LiftedSpec<T> {
         }
     }
 
+    /// The parameters `names`, to be given to every cell before each macro
+    /// step ([`forward_with`](Self::forward_with)): scalar parameters, and
+    /// array parameters named at the load.
+    pub fn step_inputs(&self, names: &[String]) -> Result<StepInputs, Error> {
+        let params = &self.spec.problem.param_names;
+        let mut places: Vec<Range<usize>> = Vec::with_capacity(names.len());
+        for name in names {
+            let bad = |m: &str| Err(Error::Config(format!("{name}: {m}")));
+            let first = increment_element(name, 0);
+            let place = if let Some(i) = params.iter().position(|n| n == name) {
+                i..i + 1
+            } else if let Some(start) = params.iter().position(|n| *n == first) {
+                if let Some(why) = self.timeline.fixed(name) {
+                    return bad(&format!("{why} reads its default when the plan is loaded"));
+                }
+                let elements = params[start..].iter().enumerate();
+                let len = elements
+                    .take_while(|(i, n)| **n == increment_element(name, *i))
+                    .count();
+                start..start + len
+            } else {
+                return bad(
+                    "no scalar parameter or array parameter named at the load has this name",
+                );
+            };
+            if places.contains(&place) {
+                return bad("named twice");
+            }
+            places.push(place);
+        }
+        let width = places.iter().map(Range::len).sum();
+        Ok(StepInputs { places, width })
+    }
+
     /// Runs every cell forward from its initial state.
     pub fn forward(&self) -> Result<LiftedRun<T>, Error> {
-        let (spec, cells) = (&self.spec, self.cells());
-        for (c, cell) in self.cells.iter().enumerate() {
-            spec.check_initial_state(&cell.u0)
+        let none = StepInputs {
+            places: Vec::new(),
+            width: 0,
+        };
+        self.forward_with(&none, |_, _| Ok(()))
+    }
+
+    /// [`forward`](Self::forward) with other values of `inputs` at each macro
+    /// step. `fill` is asked for them chunk by chunk, just before the chunk
+    /// takes the step, and nothing is kept for the cells outside it: it writes
+    /// one row of [`StepInputs::width`] values for each cell of
+    /// [`StepCells::cells`], in their order. The values hold for the whole
+    /// step.
+    pub fn forward_with<F>(&self, inputs: &StepInputs, fill: F) -> Result<LiftedRun<T>, Error>
+    where
+        F: FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
+    {
+        let start = self.cells.iter().map(Cell::start).collect();
+        let cells = self.cells();
+        let mut outputs: Vec<(f64, Vec<T>)> = Vec::new();
+        let mut run = self.advance(start, inputs, fill, |t, c, u| {
+            // The cells reach a time one after another; its field is there
+            // once the first has.
+            let i = match outputs.binary_search_by(|(x, _)| x.total_cmp(&t)) {
+                Ok(i) => i,
+                Err(i) => {
+                    let field = vec![T::from_f64(f64::NAN); u.len() * cells];
+                    outputs.insert(i, (t, field));
+                    i
+                }
+            };
+            for (d, x) in u.iter().enumerate() {
+                outputs[i].1[d * cells + c] = *x;
+            }
+            Ok(())
+        })?;
+        run.outputs = outputs;
+        Ok(run)
+    }
+
+    /// [`forward_with`](Self::forward_with) for a long run of many cells: the
+    /// cells' start becomes the state that is advanced, and `save` takes the
+    /// state of each cell at each output time, as `(t, cell, state)` in the
+    /// cell's canonical order, as soon as the cell's chunk has taken the step.
+    /// The run returned holds no outputs, and the cells start from the plan's
+    /// values again until others are set.
+    pub fn run_with<F, S>(
+        &mut self,
+        inputs: &StepInputs,
+        fill: F,
+        save: S,
+    ) -> Result<LiftedRun<T>, Error>
+    where
+        F: FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
+        S: FnMut(f64, usize, &[T]) -> Result<(), String>,
+    {
+        let cells = self.cells.iter_mut();
+        let start = cells.map(|cell| cell.set.take().unwrap_or_else(|| cell.start()));
+        let start = start.collect();
+        self.advance(start, inputs, fill, save)
+    }
+
+    fn advance<F, S>(
+        &self,
+        start: Vec<Start<T>>,
+        inputs: &StepInputs,
+        mut fill: F,
+        mut save: S,
+    ) -> Result<LiftedRun<T>, Error>
+    where
+        F: FnMut(&StepCells, &mut [f64]) -> Result<(), String>,
+        S: FnMut(f64, usize, &[T]) -> Result<(), String>,
+    {
+        let spec = &self.spec;
+        // Resolve once against the running plan, since StepInputs can be
+        // reused across runs. Only supplied slots can change here.
+        let fixed: Vec<_> = if inputs.width == 0 {
+            vec![]
+        } else {
+            crate::schedule::fixed_parameters(&spec.problem)
+                .flat_map(|(_, slots)| slots)
+                .filter(|(i, _, _)| inputs.places.iter().any(|r| r.contains(i)))
+                .map(|(i, built, _)| (*i, built.to_bits()))
+                .collect()
+        };
+        let mut rows = vec![0.0; inputs.width * self.chunk.min(start.len())];
+        for (c, (u, _)) in start.iter().enumerate() {
+            spec.check_initial_state(u)
                 .map_err(|e| self.at_cell(c, e))?;
         }
         let profiled = crate::profile::run(false);
         let nodes = || crate::profile::register_nodes(spec.schedule.profile_nodes());
         let _profile = crate::profile::enter(profiled.as_ref().map(|_| nodes()));
         let t0 = spec.tspan.0;
-        let mut now: Vec<Checkpoint<T>> = self
-            .cells
-            .iter()
-            .map(|cell| Checkpoint {
+        // Of its start a cell keeps what its solves take their guesses from.
+        let (unknowns, places) = spec.schedule.unknowns(spec.problem.n);
+        let guesses = |u: &[T]| -> Vec<T> { unknowns.iter().map(|&j| u[j]).collect() };
+        let initial: Vec<Vec<T>> = start.iter().map(|(u, _)| guesses(u)).collect();
+        let mut now: Vec<Checkpoint<T>> = start
+            .into_iter()
+            .map(|(u, p)| Checkpoint {
                 macro_index: 0,
                 t: t0,
-                u: cell.u0.clone(),
+                u,
                 leaves: spec.schedule.initial_persist(),
-                p: cell.p.clone(),
+                p,
                 every: HashMap::new(),
             })
             .collect();
@@ -561,22 +866,11 @@ impl<T: Scalar> LiftedSpec<T> {
             rhs_calls: 0,
         };
         let mut save = |t: f64, c: usize, u: &[T]| {
-            // The cells reach a time one after another; its field is there
-            // once the first has.
-            let i = match out.outputs.binary_search_by(|(x, _)| x.total_cmp(&t)) {
-                Ok(i) => i,
-                Err(i) => {
-                    let field = vec![T::from_f64(f64::NAN); u.len() * cells];
-                    out.outputs.insert(i, (t, field));
-                    i
-                }
-            };
-            for (d, x) in u.iter().enumerate() {
-                out.outputs[i].1[d * cells + c] = *x;
-            }
+            let failed = |m| Error::Run(format!("its output at t = {t}: {m}"));
+            save(t, c, u).map_err(|m| self.at_cell(c, failed(m)))
         };
-        for (c, cell) in self.cells.iter().enumerate() {
-            save(t0, c, &cell.u0);
+        for (c, cell) in now.iter().enumerate() {
+            save(t0, c, &cell.u)?;
         }
         for (k, ends) in spec.bounds.windows(2).enumerate() {
             let (ta, tb) = (ends[0], ends[1]);
@@ -584,40 +878,51 @@ impl<T: Scalar> LiftedSpec<T> {
                 .output_times
                 .binary_search_by(|x| x.total_cmp(&tb))
                 .is_ok();
-            for (c, cell) in now.iter_mut().enumerate() {
-                let step = spec
-                    .macro_step_with(
-                        k,
-                        &mut cell.u,
-                        &mut cell.leaves,
-                        &cell.p,
-                        (ta, tb, tb - ta),
-                        None,
-                        None,
-                        false,
-                        Some(&mut cell.every),
-                        None,
-                        None,
-                        // The cell's own guesses, as in a run of it alone.
-                        Some(&self.cells[c].u0),
-                    )
-                    .map_err(|e| self.at_cell(c, e))?;
-                if let Some(p) = step.p {
-                    cell.p = p;
+            for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
+                let first = i * self.chunk;
+                if inputs.width > 0 {
+                    let rows = &mut rows[..inputs.width * chunk.len()];
+                    let asked = StepCells {
+                        step: k,
+                        t: ta,
+                        cells: first..first + chunk.len(),
+                    };
+                    fill(&asked, rows).map_err(|m| {
+                        Error::Run(format!("the inputs of the step at t = {ta}: {m}"))
+                    })?;
+                    let rows = rows.chunks_exact(inputs.width);
+                    for (c, (cell, row)) in (first..).zip(chunk.iter_mut().zip(rows)) {
+                        inputs.set(row, &mut cell.p);
+                        if fixed.iter().any(|&(i, bits)| cell.p[i].to_bits() != bits) {
+                            // Use the full check for its document-specific diagnostic.
+                            check_fixed_parameters(&spec.problem, &cell.p)
+                                .map_err(|e| self.at_cell(c, e))?;
+                        }
+                    }
                 }
-                let (accepted, rejected) = Tape {
-                    records: step.records,
-                    epochs: Vec::new(),
-                }
-                .step_counts();
-                out.accepted += accepted;
-                out.rejected += rejected;
-                out.rhs_calls += step.rhs_calls;
-                for (t, u) in &step.stop_states {
-                    save(*t, c, u);
-                }
-                if wanted {
-                    save(tb, c, &cell.u);
+                // Each cell's own guesses, as in a run of it alone.
+                let initial = (&places[..], &initial[first..first + chunk.len()]);
+                let steps = spec
+                    .macro_step_columns(k, chunk, initial, (ta, tb, tb - ta))
+                    .map_err(|(c, e)| self.at_cell(first + c, e))?;
+                for (c, (cell, step)) in (first..).zip(chunk.iter_mut().zip(steps)) {
+                    if let Some(p) = step.p {
+                        cell.p = p;
+                    }
+                    let (accepted, rejected) = Tape {
+                        records: step.records,
+                        epochs: Vec::new(),
+                    }
+                    .step_counts();
+                    out.accepted += accepted;
+                    out.rejected += rejected;
+                    out.rhs_calls += step.rhs_calls;
+                    for (t, u) in &step.stop_states {
+                        save(*t, c, u)?;
+                    }
+                    if wanted {
+                        save(tb, c, &cell.u)?;
+                    }
                 }
             }
         }

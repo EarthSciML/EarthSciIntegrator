@@ -1075,19 +1075,42 @@ impl PartialEq for LiveParams {
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct ParamContext(Vec<LiveParams>);
 
+/// A column keeps its forcing sets between visits without keeping its
+/// parameters live on the thread while other columns run.
+pub(crate) struct ParamCache<'p> {
+    p: &'p [f64],
+    shared: Arc<ScopeShared>,
+}
+
+impl<'p> ParamCache<'p> {
+    pub(crate) fn new(p: &'p [f64], arrays: bool) -> Self {
+        Self {
+            p,
+            shared: Arc::new(ScopeShared {
+                buffers: arrays.then(BindingBuffers::default),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub(crate) fn enter(&self) -> ParamScope<'p> {
+        ParamScope::activate(self.p, Arc::clone(&self.shared))
+    }
+}
+
 impl<'p> ParamScope<'p> {
     /// The scope of the parameters `p`, with thread-local binding buffers.
     #[cfg(test)]
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
-        Self::enter_sharing(p, Some(ScopeShared::default()))
+        Self::activate(p, Arc::default())
     }
 
     /// The scope of a held vector's values, for a reverse pass over steps
     /// recorded at it: its fields are those the forward steps read.
     pub(crate) fn enter_held(held: &'p Arc<HeldParams>) -> ParamScope<'p> {
-        Self::enter_sharing(
+        Self::activate(
             held.as_slice(),
-            Some(ScopeShared {
+            Arc::new(ScopeShared {
                 held: Arc::clone(held),
                 ..Default::default()
             }),
@@ -1117,23 +1140,17 @@ impl<'p> ParamScope<'p> {
     /// has no field and the scope's forcing sets are not used; an adjoint's
     /// tape still holds the vector once for the scope's steps.
     pub(crate) fn enter_with_binding_buffers(p: &'p [f64], arrays: bool) -> ParamScope<'p> {
-        Self::enter_sharing(
-            p,
-            Some(ScopeShared {
-                buffers: arrays.then(BindingBuffers::default),
-                ..Default::default()
-            }),
-        )
+        Self::activate(p, ParamCache::new(p, arrays).shared)
     }
 
-    fn enter_sharing(p: &'p [f64], shared: Option<ScopeShared>) -> ParamScope<'p> {
+    fn activate(p: &'p [f64], shared: Arc<ScopeShared>) -> ParamScope<'p> {
         #[cfg(debug_assertions)]
         let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
         ParamScope::push(
             vec![LiveParams {
                 at: (p.as_ptr() as usize, p.len()),
                 id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                shared: shared.map(Arc::new),
+                shared: Some(shared),
                 #[cfg(debug_assertions)]
                 origin: Arc::clone(&origin),
             }],
@@ -1166,6 +1183,11 @@ impl<'p> ParamScope<'p> {
 }
 
 impl ParamContext {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Enters, on a thread started inside a [`std::thread::scope`] of the
     /// thread that took it, that thread's scopes. Sound only there: the
     /// scoped thread ends before the scopes copied (and the borrows of
@@ -11072,7 +11094,8 @@ mod tests {
         // One program each for the residual, frozen observeds, and combined document.
         assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
 
-        // Resuming the kernel's completed passes must not resolve slots again.
+        // Each group's node resolves its slots once, for every run of it, and
+        // resuming the kernel's completed passes does not resolve them again.
         use crate::algebraic::RELAX_SLOT_BUILDS;
         use crate::schedule::NodeRounds;
         spec.set_threads(1);
@@ -11085,11 +11108,12 @@ mod tests {
                 .unwrap();
             RELAX_SLOT_BUILDS.get()
         };
-        let alone = builds(NodeRounds::Off);
-        assert!(alone > 0);
+        let parts = 4 * groups.len();
+        assert_eq!(builds(NodeRounds::Off), parts);
+        assert_eq!(builds(NodeRounds::Off), 0);
         use std::sync::atomic::Ordering::Relaxed;
         let before = crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
-        assert_eq!(builds(NodeRounds::Direct), alone);
+        assert_eq!(builds(NodeRounds::Direct), 0);
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 

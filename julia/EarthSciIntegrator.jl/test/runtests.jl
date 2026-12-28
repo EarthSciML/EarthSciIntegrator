@@ -494,8 +494,8 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
         @test_throws Mismatch replay(run; tape = r3.tape)
     end
 
-    # The planner suite writes only its own temporary files. In CI, overlap
-    # it with the oracle and runtime tests in an isolated Julia process so
+    # The planner and grouped runtime tests use private temporary files. Overlap
+    # them in CI with the remaining tests in an isolated Julia process so
     # global test state and allocation measurements stay process-local.
     # @sync waits for it and propagates a nonzero exit from run.
     @sync for file in (
@@ -533,15 +533,6 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "algebraic_runtime.jl",
             "column_runtime.jl",
             "cell_block_runtime.jl",
-            "map_limit_runtime.jl",
-            "subcycle_groups_runtime.jl",
-            "held_outside_group_runtime.jl",
-            "tolerance_trials_runtime.jl",
-            "group_lanes_runtime.jl",
-            "kept_chord_runtime.jl",
-            "group_state_scaling_runtime.jl",
-            "profile_runtime.jl",
-            "pure_outputs_runtime.jl",
             "m2.jl",
             "m2_data.jl",
             "m3.jl",
