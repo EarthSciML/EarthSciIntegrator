@@ -64,6 +64,20 @@
     end
     @test close(u, [T, q])
 
+    # The fixture `held_switching_start`: x starts exactly on `x > 1`, and the
+    # rate that decides its side is a held input. From the side the comparison
+    # takes as written the first step would be a crossing located within
+    # rounding of the start.
+    @testset "a start on a switching surface, $case (§5.4.1)" for case in ("rodas4", "tsit5")
+        run, pp = EarthSciIntegrator.build_plan_run(joinpath(PFIX, "held_switching_start", "$case.golden"))
+        @test pp.plan["operators"]["m"]["held"] == ["Rad.heat"]
+        forward!(run; history = true)
+        @test run.retcode == "Success"
+        records = [r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord]
+        @test records[1].steps[1][2] > 1.0e-6
+        state = Dict(zip(("M.x", "Rad.y", "S.c"), run.outputs[end][2]))
+        @test close([state["M.x"], state["Rad.y"], state["S.c"]], [1.5, 0.5, 2.0])
+    end
 
     # D187: the fixture `held_lifted_observed`, whose leaf `transfer` holds
     # Mtc.kg, an observed declared without a shape that its couplings lift

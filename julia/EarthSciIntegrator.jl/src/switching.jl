@@ -928,9 +928,12 @@ function _free_rates!(c::_FreeRates, s::SwitchState, u, p, t)
     return c.r
 end
 
+"""Whether surface `i`'s rates are found without the leaf's right-hand side (§16.4, D266)."""
+_state_free_rates(s::SwitchState, i::Int) = s.state_free[i] && _STATE_FREE_RATES[]
+
 """The decision of §16.4 for surface `i`, reached at `(u, t)`: `0` to slide, else the side."""
 function _reached(s::SwitchState, mode::SwMode, i::Int, side::Int8, u, p, t, free::_FreeRates)
-    dm, dp = if s.state_free[i] && _STATE_FREE_RATES[]
+    dm, dp = if _state_free_rates(s, i)
         d = _free_rates!(free, s, u, p, t)[i]
         d, d
     else
@@ -995,6 +998,10 @@ function sw_start!(s::SwitchState, u, p, t)
     # outgoing mode. Validate sliding only once those decisions agree.
     seen = Set{Tuple{Vector{Int8}, Vector{Int}}}()
     free = _FreeRates()
+    # The rates of a surface that reads the state are those of the leaf's
+    # right-hand side, evaluated before its first step: its held inputs are
+    # evaluated here for that (spec/plan.md §5.4.1).
+    all(i -> _state_free_rates(s, i), at_zero) || hold!(s.ops, u, p, t)
     while true
         before = (copy(mode.side), copy(mode.sliding))
         for i in at_zero

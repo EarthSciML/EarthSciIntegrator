@@ -740,10 +740,11 @@ function freeze!(f::FrozenTendency, u, p, t, h)
 end
 holds(f::FrozenTendency) = any(holds, f.inner.ops)
 hold!(f::FrozenTendency, u, p, t) = (foreach(op -> hold!(op, u, p, t), f.inner.ops); nothing)
+hold!(s::OperatorSum, u, p, t) = (foreach(op -> hold!(op, u, p, t), s.ops); nothing)
 function freeze!(s::OperatorSum, u, p, t, h)
     # §5.4.1 (D165): the held inputs of the leaf's operators, and of its
     # frozen ones, at the step's start state, before the frozen sums.
-    foreach(op -> hold!(op, u, p, t), s.ops)
+    hold!(s, u, p, t)
     foreach(op -> op isa FrozenTendency && freeze!(op, u, p, t, h), s.ops)
     return nothing
 end

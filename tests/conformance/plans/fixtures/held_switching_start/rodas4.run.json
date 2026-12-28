@@ -1,0 +1,49 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "An adaptive Rodas4 leaf of an operator with a held input and one with a switching surface, from a state exactly on the surface.",
+  "model": "model.esm",
+  "operators": {
+    "rad": {
+      "select": {
+        "components": "Rad"
+      }
+    },
+    "m": {
+      "select": {
+        "components": "M"
+      }
+    },
+    "s": {
+      "select": {
+        "components": "S"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "adaptive",
+        "leaf": [
+          "m",
+          "s"
+        ],
+        "alg": "Rodas4",
+        "control": {
+          "reltol": 1e-06,
+          "abstol": 1e-10,
+          "dt_scope": "global"
+        },
+        "jacobian": "symbolic",
+        "linsolve": "dense_lu"
+      },
+      {
+        "leaf": "rad",
+        "alg": "ForwardEuler",
+        "dt": "step"
+      }
+    ]
+  }
+}
