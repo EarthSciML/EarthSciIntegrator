@@ -851,7 +851,10 @@ fn read_loaded(
 
 /// Loads the document `text` of the file `path`, keeping the lifts of its
 /// mounts recorded instead of written into the components' equations.
-fn load_recording(text: &str, path: &Path) -> std::result::Result<EsmFile, earthsci_ast::EsmError> {
+pub fn load_recording(
+    text: &str,
+    path: &Path,
+) -> std::result::Result<EsmFile, earthsci_ast::EsmError> {
     let json = earthsci_ast::document_json_text(text, path)?;
     let document: Value = serde_json::from_str(&json)?;
     earthsci_ast::load_document_recording_lifts(

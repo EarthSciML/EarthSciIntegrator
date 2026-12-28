@@ -211,7 +211,7 @@ jobs:
           EARTHSCI_RESULTS_DIR: ${{ github.workspace }}/rust-results
           EARTHSCI_M2_RESULTS_DIR: ${{ github.workspace }}/rust-m2-results
       - name: Planned Zarr streams
-        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output --test lifted_host_runtime
       - name: Planned Zarr streams require the native feature
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
       # D248: plans with grouped subcycles (one in lock-step batches) run

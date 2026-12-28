@@ -919,7 +919,7 @@ Present exactly when the run config has `adjoint`: `{"kind": "all", "macro_steps
 
 ### 7.8 Recorded lifts (D304)
 
-With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model with its lifts recorded and plans **one cell of the lift**: the lifted components as their files write them, with the couplings among them. The plan is `0.2.0` and has the entry `lifts`, a list with exactly one entry:
+With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model with its lifts recorded and plans **one cell of the lift**: the lifted components as their files write them, with the couplings among them. The plan is `0.2.0` and has the entry `lifts`, a list with exactly one entry. Without a state in a component that is not lifted, it is:
 
 ```json
 "lifts": [{
@@ -938,9 +938,9 @@ With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model
 
 - `axes`: the lift axes $H$ in the order of `lift_over`, with their extents. A run holds one cell for every combination of indices on them.
 - `components`: the lifted components, in document order.
-- `inputs`: present exactly when another component supplies a parameter of the cell. `document` is the inputs document, and `parameters` gives, for each such parameter in code-point order, the state of that document that holds its value: one value per cell when `per_cell` is true, one value for every cell otherwise. `evaluated` says when: `"start"`, once, before the initial state. A reader refuses a value of `evaluated` it does not know.
+- `inputs`: present exactly when another component supplies a parameter of the cell. `document` is the inputs document, and `parameters` gives, for each such parameter in code-point order, the state of that document that holds its value: one value per cell when `per_cell` is true, one value for every cell otherwise. `evaluated` says when: `"start"`, once, before the initial state; `"piece"`, beside a host, below. A reader refuses a value of `evaluated` it does not know.
 
-**Everything else in the plan is one cell's.** No other entry, and no derived document but the inputs document, names a lift axis or an extent of one; a count of degrees of freedom counts one cell. A plan made with one, eight or sixty-four cells differs only in `lifts` and in the inputs document (and in the hashes that `inputs` and `derived` record of the files that differ). The derived documents are byte for byte those of the same components mounted without a lift.
+**Everything else in the plan is one cell's.** No other entry but `output`, and no derived document but the inputs document and those of a host, names a lift axis or an extent of one; a count of degrees of freedom counts one cell. A plan made with one, eight or sixty-four cells differs only in `lifts` and in the inputs document (and in the hashes that `inputs` and `derived` record of the files that differ). The derived documents are byte for byte those of the same components mounted without a lift.
 
 **Meaning.** The run gives every cell the result of this plan run for that cell alone, with that cell's parameters.
 - An adaptive leaf of a lifted component controls its error per cell of the lift, and each cell takes its own steps. The same holds of everything else the plan decides from values: the iterations of a solve, the substeps of a subcycle, a method's rejected steps.
@@ -949,6 +949,29 @@ With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model
 **Layout of the whole field.** A variable of a cell with shape $S$ has, over the whole field, the shape $H$ followed by $S$, and its elements in column-major order, the first lift axis fastest. This is the shape and the order the written form gives the same variable (esm-spec §4.7, §4 of this chapter). It is the layout of what leaves the lifted components: outputs, restart files, and what a document of another component reads. It is not a rule for how a runtime stores its state.
 
 **The inputs document** `derived/lift.1.inputs.esm`, kind `lift_inputs`, belongs to no operator. It is §6.8's map document over the rest of the model, that is every component that is not lifted: `FrozenEval.frozen_m` holds the $m$-th entry of `parameters`, declared with the parameter's own shape $S$, after $H$ when `per_cell` is true, and `default` 0.0. Its right-hand side is the parameter's source: a source that is a name is read cell by cell, as §6.8 reads an observed; any other source is written as the coupling gives it. No optimization pass rewrites it. The planner itself reads an input at the parameter's `default`, as it reads every parameter a caller may override.
+
+**A host.** The components that are not lifted are the **host** when they have a state. The run then has two states, the host's over the whole field and one per cell, and the entry has three more keys:
+
+```json
+"outputs": {"document": "derived/lift.1.outputs.esm", "variables": {"Column.a": "FrozenEval.frozen_1"}},
+"pieces": [
+  {"of": "host", "children": [0, 1]},
+  {"map": "in", "from": "host", "to": 0, "document": "derived/host.in.crossing.esm", "states": {"Column.a": "FrozenEval.frozen_1"}},
+  {"of": 0, "children": [0, 1]}
+],
+"host": {}
+```
+
+- `host` is the plan of the host, whole: a `0.1.0` plan, of the run config's operators and nodes that are the host's. The document it names `derived/X.esm` is the file `derived/host.X.esm`.
+- `pieces` is the run config's root `sequence`, in order. Each child belongs to one side, and `children` is a half-open range, from 0, of the children of that side's own root sequence. A child that is a map whose target is on one side and whose sources are all on the other is a piece of its own: `document` evaluates the sources on the side `from`, at the time the macro step starts, and `states` gives the state of the document that each target takes. A side is `"host"`, or the place in `lifts` of the lift, from 0.
+- `outputs` is present exactly when the host reads a variable of the cell: `document`, of kind `lift_outputs`, evaluates them in one cell. The host's plan holds each as a parameter with the shape $H$ followed by its own.
+- The inputs document is a document of the host, and `evaluated` is `"piece"`.
+
+A macro step runs the pieces in order. Before a piece reads a value of the other side, by `inputs`, by `outputs` or by a map, the value is evaluated in the state the other side then has and at the time the macro step starts, and it holds until the other side changes. So a node sees what it would see in the written form, except within a node: there the values of the other side stay as they were when its piece began. Both sides take the same macro steps. At the start, a cell's initial value that reads an input reads it in the host's initial state.
+
+The host is planned and run once, over the whole field: a run holds its state and its derived arrays once, however many cells it advances together. The cell's plan and documents are those it has without a host.
+
+**Output.** `output` (§7.3) describes streams of the whole field. A sink selects states of any component, lifted or not, by the rules of spec/run-config.md §7.3 on the states of the whole model: a state of a lifted component has the shape $H$ followed by its own there. The streams are those of the written form. The host's own plan has no `output`; the macro steps of both sides land on every output time, and on the times at which the host's data changes.
 
 **Parameters given at each macro step.** A caller may give every cell other values of named parameters at each macro step: scalar parameters, and array parameters named when the plan is loaded.
 - The values given for a step replace the cell's own from the start of that macro step on, and hold for the whole of it. Nothing is interpolated in time. A run with them is, for each cell, the plan run for that cell alone with these parameters set at the same step boundaries.
@@ -966,19 +989,24 @@ With `lifts` `"recorded"` (spec/run-config.md §7.7) the planner reads the model
 
 | Construct | Pointer | Removed by |
 |---|---|---|
-| A coupling across the lift other than a `variable_map`, or a term over the whole field (transport) | `/model` | L7 (#378) |
+| A coupling across the lift other than a `variable_map`, or a term over the whole field (transport) in the equation of a lifted variable | `/model` | L7 (#378) |
+| Beside a host: a `schedule` that is not a `sequence` | `/schedule` | L7 (#378) |
+| Beside a host: a node of the root sequence that uses both sides, and is not a map from one side to the other | `/schedule/sequence/<i>` | L7 (#378) |
+| Beside a host: `uses_increment` of a node on the other side of a piece of the other side | `/schedule/sequence/<i>/uses_increment` | L7 (#378) |
+| Beside a host: `bind_dt` of a map from one side to the other | `/operators/<name>/bind_dt` | L7 (#378) |
+| Beside a host: an operator with components of both sides, or a map whose targets, or whose sources, are on both sides | `/operators/<name>` | L7 (#378) |
+| A variable of the cell that the host reads and whose value follows a state of the host, the time or data; an initial value of the host that reads a variable of the cell | `/model` | L7 (#378) |
 | `step.limits`: the smallest limit over the whole field, a quantity of the whole field | `/step/limits` | L7 (#378) |
-| A state in a component that is not lifted | `/model` | L7 (#378) |
 | A lifted parameter fed by data, or an input whose value reads one | `/model` | L4 (#375), forcing per column |
 | An input whose value reads the time, or a variable of a lifted component | `/model` | L4 (#375), host documents |
 | An input that a node of the schedule sets as well (`bind_dt`, `uses_increment`, a map's target) | `/model` | L4 (#375), host documents |
-| `output`; `restart` | `/output`; `/restart` | L4 (#375), outputs and restart |
+| `restart` | `/restart` | L4 (#375), outputs and restart |
 | Components lifted over different lists of axes | `/model` | no unit yet |
 | `backend` `"xla_step"` | `/backend` | a later unit |
 | `adjoint` | `/adjoint` | no unit yet |
 | Any recorded lift, in the Julia planner and runtime | `/lifts` | L6 (#377) |
 
-A model that mounts no component with `lift_over` has no lift to record and is refused with the same code, at `/lifts`. The run-config pointers are checked before the model is loaded, in the order `/adjoint`, `/backend`, `/output`, `/restart`, `/step/limits`.
+A model that mounts no component with `lift_over` has no lift to record and is refused with the same code, at `/lifts`. The run-config pointers are checked before the model is loaded, in the order `/adjoint`, `/backend`, `/restart`, `/step/limits`.
 
 ## 8. Pass 8: validation
 

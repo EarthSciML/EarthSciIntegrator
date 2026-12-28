@@ -2057,6 +2057,45 @@ impl<T: Scalar> Schedule<T> {
         })
     }
 
+    /// The number of children of the root the walk over columns can take
+    /// separately ([`RunSpec::macro_step_columns`]).
+    pub(crate) fn root_children(&self) -> usize {
+        self.root.children()
+    }
+
+    /// Whether the root's children before `cut` and those from it on can run
+    /// with other work in between that changes parameters or states: no span
+    /// of handed-on values holds children on both sides, and no child reads
+    /// the increment of one on the other side.
+    pub(crate) fn check_cut(&self, cut: usize) -> Result<(), Error> {
+        for r in &self.handed.runs {
+            let s = &r.spec;
+            if s.node == self.root.id() && s.from < cut && cut <= s.to {
+                return Err(Error::Config(format!(
+                    "plan.json: handed: the span of {} over the children {} to {} of {} crosses the start of the child {cut}, before which the other side of a lift runs",
+                    s.document, s.from, s.to, s.node
+                )));
+            }
+        }
+        if let SNode::Sequence {
+            children,
+            increments: Some(increments),
+            ..
+        } = &self.root
+        {
+            for (i, read) in increments.read.iter().enumerate().skip(cut) {
+                if let Some((_, source, _)) = read.iter().find(|(_, source, _)| *source < cut) {
+                    return Err(Error::Config(format!(
+                        "node {}: uses_increment reads the increment of {}, which is not kept while the other side of a lift runs between them",
+                        children[i].id(),
+                        children[*source].id()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The elements of a state of `n` that some solve determines, ascending,
     /// and per element of the state its place among them
     /// ([`InitialGuesses::At`]).
@@ -2086,6 +2125,15 @@ impl<T: Scalar> Schedule<T> {
 }
 
 impl SNode {
+    /// The number of children a sequence has; 1 for any other node, which is
+    /// taken whole.
+    fn children(&self) -> usize {
+        match self {
+            SNode::Sequence { children, .. } => children.len(),
+            _ => 1,
+        }
+    }
+
     /// The node's id.
     pub fn id(&self) -> &str {
         match self {
@@ -4735,7 +4783,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             params: (!inc.read[i].is_empty()).then(|| {
                 let mut p = self.p.to_vec();
                 for &(param, source, slot) in &inc.read[i] {
-                    p[param] = history[source][slot];
+                    // History ends just before i and starts at the piece boundary.
+                    let start = i - history.len();
+                    p[param] = history[source - start][slot];
                 }
                 p
             }),
@@ -8075,18 +8125,18 @@ impl<T: Scalar> RunSpec<T> {
         // The identity of the run's start, which its restart files carry.
         let start_sha256 = restart.map(|_| crate::restart::start_sha256(u0, p));
         let outputs = output.filter(|_| tape.is_none());
-        let names = &self.problem.variables;
+        let places = crate::output::places(&self.problem.variables);
         let resume = |s: Start<T>| -> Result<_, crate::output::ResumeError> {
             self.check_start(&s.cp)?;
             check_fixed_parameters(&self.problem, &s.cp.p)?;
             self.check_initial_state(&s.cp.u)?;
             let streams =
-                crate::output::Streams::resume(outputs, names, s.cp.t, s.sinks.as_deref())?;
+                crate::output::Streams::resume(outputs, &places, s.cp.t, s.sinks.as_deref())?;
             Ok((s.cp, s.counts, streams))
         };
         let fresh = |overwrite: bool| -> Result<_, Error> {
             self.check_initial_state(u0)?;
-            let mut streams = crate::output::Streams::open(outputs, names, t0, overwrite)?;
+            let mut streams = crate::output::Streams::open(outputs, &places, t0, overwrite)?;
             streams.sample(t0, u0)?;
             let cp = Checkpoint {
                 macro_index: 0,
@@ -8566,7 +8616,7 @@ impl<T: Scalar> RunSpec<T> {
 
     /// The scope of a macro step's parameters: the documents' forcing sets at
     /// `p` are built once per step (D260).
-    fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
+    pub(crate) fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
         let arrays = has_array_parameters(&self.problem.param_names);
         crate::planned::ParamScope::enter_with_binding_buffers(p, arrays)
     }
@@ -8598,11 +8648,11 @@ impl<T: Scalar> RunSpec<T> {
             no_reuse: self.refresh_times.clone(),
             stop_states: Vec::new(),
             sample: None,
+            started: None,
             rhs_calls: 0,
             integral: 0.0,
             occ: HashMap::new(),
             invocation_failure: None,
-            started: None,
             tight_newton: false,
             every_last: every.cloned().unwrap_or_default(),
             t_start: self.tspan.0,
@@ -8645,21 +8695,29 @@ impl<T: Scalar> RunSpec<T> {
     /// every column has reached it, and the next node when it has run for all
     /// of them. A column has the values of a macro step of its own. An error
     /// comes with its column.
+    ///
+    /// Of a root sequence only the children in `children` run
+    /// ([`Schedule::root_children`] is all of them), so that a macro step can
+    /// be taken in pieces. `seen` holds, for each column, how often each node
+    /// has run in the pieces of this macro step before.
     pub(crate) fn macro_step_columns(
         &self,
         k: usize,
         columns: &mut [Checkpoint<T>],
         initial: (&[u32], &[Vec<T>]),
         (t0, t1, delta): (f64, f64, f64),
+        children: std::ops::Range<usize>,
+        seen: &mut [HashMap<String, usize>],
     ) -> Result<Vec<MacroOut<T>>, (usize, Error)> {
-        if crate::profile::active() {
+        assert_eq!(seen.len(), columns.len(), "occurrence counts per column");
+        if children.start == 0 && crate::profile::active() {
             crate::profile::macro_steps(columns.len());
         }
         let arrays = has_array_parameters(&self.problem.param_names);
         let mut lanes = Vec::with_capacity(columns.len());
         let mut every = Vec::with_capacity(columns.len());
-        for (c, guesses) in columns.iter_mut().zip(initial.1) {
-            let ex = self.macro_exec(
+        for ((c, guesses), seen) in columns.iter_mut().zip(initial.1).zip(&mut *seen) {
+            let mut ex = self.macro_exec(
                 k,
                 &mut c.leaves,
                 &c.p,
@@ -8667,6 +8725,7 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&c.every),
                 Some(InitialGuesses::At(initial.0, guesses)),
             );
+            ex.occ = std::mem::take(seen);
             lanes.push(ColumnLane {
                 params: crate::planned::ParamCache::new(&c.p, arrays),
                 ex,
@@ -8675,11 +8734,13 @@ impl<T: Scalar> RunSpec<T> {
             });
             every.push(&mut c.every);
         }
-        walk_columns(&self.schedule.root, &mut lanes, t0, t1)?;
+        walk_columns(&self.schedule.root, children, &mut lanes, t0, t1)?;
         Ok(lanes
             .into_iter()
             .zip(every)
-            .map(|(mut lane, every)| {
+            .zip(seen)
+            .map(|((mut lane, every), seen)| {
+                *seen = std::mem::take(&mut lane.ex.occ);
                 *every = std::mem::take(&mut lane.ex.every_last);
                 self.macro_out(lane.ex, None)
             })
@@ -8696,9 +8757,11 @@ struct ColumnLane<'a, T: Scalar> {
     handed: crate::handed::Store,
 }
 
-/// Runs `node` over `[t0, t1]` for every lane ([`RunSpec::macro_step_columns`]).
+/// Runs `node` over `[t0, t1]` for every lane ([`RunSpec::macro_step_columns`]);
+/// of a sequence, its children in `range`.
 fn walk_columns<T: Scalar>(
     node: &SNode,
+    range: std::ops::Range<usize>,
     lanes: &mut [ColumnLane<'_, T>],
     t0: f64,
     t1: f64,
@@ -8713,8 +8776,10 @@ fn walk_columns<T: Scalar>(
     };
     let _profiled = crate::profile::node(node.id());
     let increments = increments.as_ref();
-    let mut histories = vec![Vec::new(); lanes.len()];
-    let mut next = 0;
+    // Only sequences with increments retain entries for the children in this piece.
+    let mut histories = vec![Vec::new(); if increments.is_some() { lanes.len() } else { 0 }];
+    let children = &children[..range.end];
+    let mut next = range.start;
     while next < children.len() {
         let i = next;
         let child = &children[i];
@@ -8722,23 +8787,27 @@ fn walk_columns<T: Scalar>(
         if alone > 0 || !matches!(child, SNode::Sequence { .. }) {
             next += alone.max(1);
             each_lane(lanes, |c, ex, u| {
-                (i..next).try_for_each(|i| {
-                    ex.exec_child(children, increments, i, &mut histories[c], u, t0, t1)
-                })
+                let mut empty = Vec::new();
+                let history = histories.get_mut(c).unwrap_or(&mut empty);
+                (i..next)
+                    .try_for_each(|i| ex.exec_child(children, increments, i, history, u, t0, t1))
             })?;
             continue;
         }
         next += 1;
         let mut entries = Vec::with_capacity(lanes.len());
         each_lane(lanes, |c, ex, u| {
-            entries.push(ex.enter_child(children, increments, i, &histories[c], u, t0)?);
+            let history = histories.get(c).map_or(&[][..], Vec::as_slice);
+            entries.push(ex.enter_child(children, increments, i, history, u, t0)?);
             Ok(())
         })?;
-        walk_columns(child, lanes, t0, t1)?;
+        walk_columns(child, 0..child.children(), lanes, t0, t1)?;
         let mut entries = entries.into_iter();
         each_lane(lanes, |c, ex, u| {
             let entry = entries.next().expect("an entry per lane");
-            ex.leave_child(children, increments, i, &mut histories[c], u, entry, Ok(()))
+            let mut empty = Vec::new();
+            let history = histories.get_mut(c).unwrap_or(&mut empty);
+            ex.leave_child(children, increments, i, history, u, entry, Ok(()))
         })?;
     }
     Ok(())
@@ -8999,8 +9068,15 @@ mod tests {
                     every: HashMap::new(),
                 };
                 let mut columns = vec![column; size];
-                spec.macro_step_columns(0, &mut columns, (&[], &vec![vec![]; size]), (0., 2., 2.))
-                    .unwrap();
+                spec.macro_step_columns(
+                    0,
+                    &mut columns,
+                    (&[], &vec![vec![]; size]),
+                    (0., 2., 2.),
+                    0..spec.schedule.root_children(),
+                    &mut vec![HashMap::new(); size],
+                )
+                .unwrap();
             }
             for threads in [1, 2] {
                 spec.set_threads(threads);
