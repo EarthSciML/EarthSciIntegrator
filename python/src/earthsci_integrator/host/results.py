@@ -1,10 +1,11 @@
 """What a run returns, and its result file."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -38,6 +39,22 @@ class Recovery:
     t: float
     iterations: int
     actions: tuple[str, ...]
+
+
+class SolveCounts(NamedTuple):
+    """The work of all `solve` nodes, by the rules of spec/methods.md §15.10.
+
+    An evaluation counts once, whether for the whole domain or for the blocks that need it.
+    """
+
+    attempts: int = 0
+    iterations: int = 0
+    """Those of all attempts, the failed ones included."""
+    residuals: int = 0
+    observeds: int = 0
+    """Evaluations of the documents that give the observeds a solve reads."""
+    jacobians: int = 0
+    factorizations: int = 0
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -97,9 +114,11 @@ class ForwardRun:
     checkpoints: Sequence[Checkpoint]
     """The first and last macro-step boundary, or all of them with `history`."""
     recoveries: tuple[Recovery, ...]
+    """The solves that recovered, in execution order. A replay solves nothing and has none."""
     integral: float | None
     """The functional over `time` from the start of the run to `final_time`, if the run
     configuration's `adjoint` has one."""
+    solves: SolveCounts
     compilations: int
     """The segment programs compiled. More than one means a record buffer had to grow."""
 
@@ -108,15 +127,22 @@ class ForwardRun:
         return self.retcode == "Success"
 
 
-def write_result(run: ForwardRun, case: str, path: str | PathLike[str]) -> None:
+def write_result(
+    run: ForwardRun,
+    case: str,
+    path: str | PathLike[str],
+    *,
+    derivative: tuple[float, Mapping[str, np.ndarray | None]] | None = None,
+) -> None:
     """Write a successful run as a result file (spec/toy-problems.md §3).
 
-    `case` is the conformance case's id. The producer is `"python"`. Raises `RunError` for
+    `case` is the conformance case's id. The producer is `"python"`. `derivative` holds the
+    run's functional and its gradient with respect to `u0` and `p`, if it has them. Raises `RunError` for
     a run that failed.
     """
     if not run.succeeded:
         raise RunError(f"case {case!r} ended with {run.retcode}, so it has no result file")
-    result = {
+    result: dict[str, Any] = {
         "case": case,
         "producer": "python",
         "t": run.times.tolist(),
@@ -127,4 +153,8 @@ def write_result(run: ForwardRun, case: str, path: str | PathLike[str]) -> None:
             "rhs_calls": run.rhs_calls,
         },
     }
+    if derivative is not None:
+        functional, gradient = derivative
+        result["functional"] = functional
+        result["gradient"] = {k: v.tolist() for k, v in gradient.items() if v is not None}
     Path(path).write_text(json.dumps(result, allow_nan=False) + "\n", encoding="utf-8")

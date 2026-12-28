@@ -109,7 +109,7 @@ class _Implicit:
         )
         return cls(
             build_linearization(leaf, context, operator.writes),
-            newton_options(tolerances_of(leaf, operator.writes, context), adaptive=False),
+            newton_options(tolerances_of(leaf.control, operator.writes, context), adaptive=False),
         )
 
 
@@ -276,7 +276,7 @@ class _SplitExplicit:
     ) -> tuple[Carry, Local]:
         if inputs.forcing.current:
             raise UnsupportedError("operators that read data", self.node.id)
-        step = _Step(self, carry, interval, inputs.forcing.current)
+        step = _Step(self, carry, interval, inputs.buffers)
         u, held, tally = step.take()
         usable = tally.goes_on
         number = self.context.leaf_numbers[self.node.id]

@@ -36,7 +36,11 @@ mutable struct PlanServer
     # a data-fed parameter.
     ic_names::Set{String}
     ic_forcing::Bool
+    # The `ic` equations as a program (`initial_program`), made when a run
+    # first needs it: `missing` before, `nothing` when it could not be built.
+    ic_program::Any
     array_defaults::Dict{String, Any}
+    flat_array_defaults::Dict{String, Vector{Float64}}
     initial_seconds::Float64   # the last run's time to make its initial state
     # The array parameters the host named (D265), or `nothing`: every one.
     named::Union{Nothing, Set{String}}
@@ -104,8 +108,8 @@ function PlanServer(
     # In named mode, array elements in p can only be set by their array's name.
     pindex = Dict{String, Int}(x => i for (i, x) in enumerate(pp.prob.pnames) if named === nothing || !occursin('[', x))
     return PlanServer(
-        run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, input, projection_fired, unset_initial, ic_names, ic_forcing,
-        Dict{String, Any}(), 0.0, named
+        run, pp, copy(run.u0), copy(run.p), dofs, pindex, path, flat, nothing, input, projection_fired, unset_initial, ic_names, ic_forcing, missing,
+        Dict{String, Any}(), Dict{String, Vector{Float64}}(), 0.0, named
     )
 end
 
@@ -154,6 +158,121 @@ function build_served_initial_problem(s::PlanServer, file; p = Dict{String, Any}
     )
 end
 
+"""
+    InitialProgram
+
+The `ic` equations of a served plan's initial document as one program, which
+a run evaluates at its own parameters: the right-hand side of the state in
+slot `from[i]` is the initial value of the element `at[i]` of the layout.
+`fixed` holds the scalar parameters the build folded, at their values there.
+"""
+struct InitialProgram{P, W}
+    prog::P
+    ws::W
+    aux::Vector{Float64}
+    names::Vector{String}
+    p::Vector{Float64}
+    fixed::Dict{String, Float64}
+    from::Vector{Int}
+    at::Vector{Int}
+end
+
+"""
+    initial_program(s::PlanServer) -> Union{Nothing, InitialProgram}
+
+Each `ic` equation of the initial document as the derivative of its state,
+with the definitions it reads and nothing else, built once for the plan. A
+program computes with a parameter what a build computes with it folded in, bit
+for bit, so its right-hand side is the initial state a build with the run's
+values would give. `nothing` when a separate initialization system also sets
+the initial state.
+"""
+function initial_program(s::PlanServer)
+    flat = s.initial_input isa EarthSciAST.PreparedRun ? s.initial_input.flat : s.initial_input
+    (flat isa EarthSciAST.FlattenedSystem && isempty(flat.initialization_equations)) || return nothing
+    targets = Set{String}(first.(flat.field_ics))
+    length(targets) == length(flat.field_ics) || return nothing
+    defined = Set{String}(n for n in (defined_name(eq.lhs) for eq in flat.equations) if n !== nothing)
+    all(n -> haskey(flat.state_variables, n) && haskey(s.dofs, n) && !(n in defined), targets) || return nothing
+    equations = EarthSciAST.Equation[eq for eq in flat.equations if defined_name(eq.lhs) !== nothing]
+    for (n, rhs) in flat.field_ics
+        # A partial faq leaves the other cells at their seeds. A derivative
+        # writes the whole state, so let the initialization build handle it.
+        if rhs isa EarthSciAST.OpExpr && rhs.op == "faq"
+            rhs.filter === nothing || return nothing
+            ranges = EarthSciAST._ranges_dict(rhs)
+            for (idx, extent) in zip(EarthSciAST._output_idx_strings(rhs), s.pp.layout.extents[n])
+                r = get(ranges, idx, nothing)
+                r isa AbstractVector && !(r == [1, extent] || r == [1, 1, extent]) && return nothing
+            end
+        end
+        lhs = EarthSciAST.expression_from_json(Dict{String, Any}("op" => "D", "args" => Any[n], "wrt" => "t"))
+        push!(equations, EarthSciAST.Equation(lhs, rhs))
+    end
+    system = live_definitions_flat(
+        EarthSciAST.FlattenedSystem(
+            flat; equations, field_ics = empty(flat.field_ics),
+            state_variables = filter(kv -> first(kv) in targets || first(kv) in defined, flat.state_variables)
+        )
+    )
+    prob = build_problem(
+        s.pp.builds, system, s.run.tspan; fill = 0.0, compiler = :native, program_build = true,
+        projection_prepared = true, runtime_array_parameters = runtime_arrays_for(s.pp.array_slots, system, nothing),
+        note = false
+    )
+    from, at = Int[], Int[]
+    for n in sort!(collect(targets))
+        elements = s.pp.layout.names[s.dofs[n]]
+        all(x -> haskey(prob.var_map, x), elements) || return nothing
+        append!(from, (Int(prob.var_map[x]) for x in elements))
+        append!(at, s.dofs[n])
+    end
+    length(from) == length(prob.u0) || return nothing
+    prog = EarthSciAST.rhs_program(prob)
+    names = String[x.name for x in EarthSciAST.parameters(prog)]
+    p = EarthSciAST.parameter_vector(prog)
+    classes = EarthSciAST.parameter_classes(prob)
+    fixed = Dict{String, Float64}(n => p[i] for (i, n) in enumerate(names) if get(classes, n, :numeric) !== :numeric)
+    records = problem_records(prob)
+    s.projection_fired === nothing || (records = with_projection_record(records, s.projection_fired))
+    note_build!(s.pp.builds, "initial state", records)
+    return InitialProgram(
+        prog, EarthSciAST.rhs_workspace(prog), zeros(EarthSciAST.tile_layout(prog).n_aux), names, p, fixed, from, at
+    )
+end
+
+"""
+    evaluate_initial(I::InitialProgram, buffers, ic_names, u0, t) -> Union{Nothing, Vector{Float64}}
+
+The plan's initial state `u0` with its `ic` equations evaluated at the run's
+`buffers` of flat values and start `t`; `nothing` when a value the equations read is one the
+program does not take at a call.
+"""
+function evaluate_initial(I::InitialProgram, buffers, ic_names, u0, t)
+    p = copy(I.p)
+    fs = EarthSciAST.default_forcing_set(I.prog)
+    bufs = collect(fs.bufs)
+    slots = Dict{String, Int}(x.name => i for (i, x) in enumerate(EarthSciAST.forcing_slots(I.prog)))
+    index = Dict{String, Int}(n => i for (i, n) in enumerate(I.names))
+    for (n, x) in buffers
+        n in ic_names || continue
+        if haskey(slots, n)
+            length(x) == length(bufs[slots[n]]) || return nothing
+            bufs[slots[n]] = x
+        elseif haskey(index, n) && length(x) == 1
+            x[1] === get(I.fixed, n, x[1]) || return nothing
+            p[index[n]] = x[1]
+        else
+            return nothing
+        end
+    end
+    du = zeros(length(I.from))
+    EarthSciAST.rhs!(du, I.prog, I.ws, zeros(length(du)), I.aux, p, t, EarthSciAST.forcing_set(I.prog, bufs))
+    u = copy(u0)
+    u[I.at] = du[I.from]
+    return u
+end
+
 # The initial document with `defaults` as its variables' defaults, loaded again.
 function edited_initial_file(s::PlanServer, defaults::AbstractDict)
     s.initial_json === nothing && (s.initial_json = JSON.parsefile(s.initial_path))
@@ -176,12 +295,20 @@ end
 The initial state of a run with `defaults` (variable name => value, as a
 document writes it), before the request's states in `given` are applied
 (spec/operator-interface.md §8.2). When no IC dependency changes, copy the
-loaded state. Otherwise, rebuild from the cached document with parameter
-overrides. IC equations can read parameters but cannot read states. When
-an IC equation reads data, rebuild from the edited document with providers.
+loaded state. Otherwise, evaluate the IC equations at the run's parameters
+with the program built for them once ([`initial_program`](@ref)). When it does
+not take a value the equations read, such as a parameter that sizes an index
+set, rebuild from the cached document with parameter overrides. A program that
+fails ends the run: with the error of a rebuild, which names the equation, or
+with one that names both outcomes if the rebuild succeeds. IC equations
+can read parameters but cannot read states. When an IC equation reads data,
+rebuild from the edited document with providers.
 The IC dependencies are found when the plan is loaded.
 """
-function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
+function initial_with_defaults(
+        s::PlanServer, defaults::AbstractDict, given,
+        buffers = Dict(n => last(flatten_default(v)) for (n, v) in defaults if n in s.ic_names)
+    )
     if isempty(defaults) || !any(in(s.ic_names), keys(defaults))
         u = copy(s.u0)
         validate_serve_initial!(s, u, given)
@@ -193,6 +320,26 @@ function initial_with_defaults(s::PlanServer, defaults::AbstractDict, given)
         validate_serve_initial!(s, u, given)
         return u
     end
+    u = try
+        s.ic_program === missing && (s.ic_program = initial_program(s))
+        s.ic_program === nothing ? nothing : evaluate_initial(s.ic_program, buffers, s.ic_names, s.u0, s.run.tspan[1])
+    catch e
+        e isa InterruptException && rethrow()
+        rebuild_initial(s, defaults, given)
+        throw(
+            ConfigError(
+                "initial state: the program of the `ic` equations failed (" * sprint(showerror, e) *
+                    "), but a build of $(basename(s.initial_path)) with the run's values gave a state; the run does not take it"
+            )
+        )
+    end
+    u === nothing && return rebuild_initial(s, defaults, given)
+    validate_serve_initial!(s, u, given)
+    return u
+end
+
+# The initial state of a build of the cached document with `defaults` as overrides.
+function rebuild_initial(s::PlanServer, defaults::AbstractDict, given)
     p = Dict{String, Any}(String(n) => v for (n, v) in defaults if haskey(s.initial_flat.parameters, String(n)))
     # Seed uninitialized states before the build can refuse them. The
     # request's states are applied by serve_run! after the IC evaluation.
@@ -244,6 +391,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     arrays = Dict{String, Tuple{UnitRange{Int}, Vector{Float64}, Any}}()
     stored = Dict{String, Tuple{Vector{Float64}, Any}}()
     given = Dict{String, Vector{Float64}}()
+    buffers = copy(s.flat_array_defaults)
     for (name, value) in values
         name = String(name)
         shape, x = try
@@ -252,6 +400,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
             e isa ConfigError || rethrow()
             throw(ConfigError("$name: $(e.msg)"))
         end
+        buffers[name] = x
         if haskey(s.dofs, name)
             length(x) == length(s.dofs[name]) ||
                 throw(ConfigError("$name: $(length(x)) values for $(length(s.dofs[name])) elements"))
@@ -296,7 +445,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
     t0 = time()
-    u = initial_with_defaults(s, defaults, given)
+    u = initial_with_defaults(s, defaults, given, buffers)
     s.initial_seconds = time() - t0
     for (name, x) in given
         u[s.dofs[name]] = x
@@ -335,9 +484,11 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     for (name, (r, x, value)) in arrays
         s.p[r] = x
         s.array_defaults[name] = value
+        s.flat_array_defaults[name] = x
     end
     for (name, (_, value)) in stored
         s.array_defaults[name] = value
+        s.flat_array_defaults[name] = s.pp.arrays[name].values
     end
     run.u0 = u
     run.p = p

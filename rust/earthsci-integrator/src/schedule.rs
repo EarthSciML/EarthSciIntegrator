@@ -221,6 +221,9 @@ pub struct GroupTolerance {
     /// Whether the child's Rosenbrock leaves reuse Jacobians in grouped trials.
     pub reuse_jacobian: bool,
     trial_jacobian: bool,
+    /// The size of an invocation's first pair (`tolerance.first_step`,
+    /// spec/methods.md §18.3), in seconds; `None` estimates it.
+    pub first_step: Option<f64>,
 }
 
 impl GroupTolerance {
@@ -1103,7 +1106,7 @@ fn after_count<T: Scalar>(
         .ok_or_else(|| Error::Config(format!("{what}: {id} is not a child of the sequence")))?;
     for c in &children[..=j] {
         let leading = match c {
-            SNode::Solve { .. } | SNode::GroupedSubcycle { .. } => true,
+            SNode::Solve { .. } => true,
             SNode::Map { idx, .. } => maps[*idx].binds.is_empty(),
             _ => false,
         };
@@ -1750,6 +1753,13 @@ impl<T: Scalar> Schedule<T> {
                         )))
                     }
                 };
+                let first_step = (tol.get("first_step"))
+                    .map(|v| {
+                        v.as_f64().filter(|h| *h > 0.0).ok_or_else(|| {
+                            Error::Config(format!("subcycle {id}: tolerance.first_step {v}"))
+                        })
+                    })
+                    .transpose()?;
                 let located = names("locate")?;
                 let locate = if located.is_empty() {
                     None
@@ -1782,7 +1792,7 @@ impl<T: Scalar> Schedule<T> {
                     variable_dofs(pb, n)?;
                 }
                 (
-                    Some((reltol, hold, locate, reuse_jacobian)),
+                    Some((reltol, hold, locate, reuse_jacobian, first_step)),
                     abstol,
                     uncontrolled,
                 )
@@ -1851,7 +1861,7 @@ impl<T: Scalar> Schedule<T> {
         };
         // D219: a Jacobian reused over a trial's start point keeps the
         // order of a W-method only.
-        if let Some((.., reuse)) = &reltol {
+        if let Some((.., reuse, _)) = &reltol {
             let reused = *reuse != crate::leaf::JacobianReuse::Off;
             for &k in &groups[0].leaves {
                 if let LeafMethod::Ros(m, _) = &self.leaves[k].method {
@@ -1867,11 +1877,12 @@ impl<T: Scalar> Schedule<T> {
             }
         }
         let tolerance = reltol.map(
-            |(reltol, hold, locate, reuse_jacobian): (
+            |(reltol, hold, locate, reuse_jacobian, first_step): (
                 _,
                 Vec<String>,
                 Option<GroupLocate>,
                 crate::leaf::JacobianReuse,
+                Option<f64>,
             )| {
                 let order = self.child_order(child, &groups[0].child, after, &hold);
                 let hold: Arc<[String]> = Arc::from(hold);
@@ -1883,6 +1894,7 @@ impl<T: Scalar> Schedule<T> {
                     locate,
                     reuse_jacobian: reuse_jacobian != crate::leaf::JacobianReuse::Off,
                     trial_jacobian: reuse_jacobian == crate::leaf::JacobianReuse::Trial,
+                    first_step,
                     order,
                 }
             },
@@ -2050,6 +2062,39 @@ impl<T: Scalar> Schedule<T> {
     /// separately ([`RunSpec::macro_step_columns`]).
     pub(crate) fn root_children(&self) -> usize {
         self.root.children()
+    }
+
+    /// Whether the root's children before `cut` and those from it on can run
+    /// with other work in between that changes parameters or states: no span
+    /// of handed-on values holds children on both sides, and no child reads
+    /// the increment of one on the other side.
+    pub(crate) fn check_cut(&self, cut: usize) -> Result<(), Error> {
+        for r in &self.handed.runs {
+            let s = &r.spec;
+            if s.node == self.root.id() && s.from < cut && cut <= s.to {
+                return Err(Error::Config(format!(
+                    "plan.json: handed: the span of {} over the children {} to {} of {} crosses the start of the child {cut}, before which the other side of a lift runs",
+                    s.document, s.from, s.to, s.node
+                )));
+            }
+        }
+        if let SNode::Sequence {
+            children,
+            increments: Some(increments),
+            ..
+        } = &self.root
+        {
+            for (i, read) in increments.read.iter().enumerate().skip(cut) {
+                if let Some((_, source, _)) = read.iter().find(|(_, source, _)| *source < cut) {
+                    return Err(Error::Config(format!(
+                        "node {}: uses_increment reads the increment of {}, which is not kept while the other side of a lift runs between them",
+                        children[i].id(),
+                        children[*source].id()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The elements of a state of `n` that some solve determines, ascending,
@@ -4386,12 +4431,10 @@ fn run_pooled_group_batch(
     })
 }
 
-/// Refuse changes to the immutable values baked into a document's build.
-pub(crate) fn check_fixed_parameters<T: Scalar>(
+pub(crate) fn fixed_parameters<T: Scalar>(
     problem: &ToyProblem<T>,
-    p: &[f64],
-) -> Result<(), Error> {
-    let fixed = problem
+) -> impl Iterator<Item = (&str, &[(usize, f64, String)])> {
+    problem
         .operators
         .iter()
         .map(|op| (op.name(), op.fixed_parameters()))
@@ -4406,8 +4449,15 @@ pub(crate) fn check_fixed_parameters<T: Scalar>(
                 .limits
                 .iter()
                 .map(|(name, limit)| (name.as_str(), limit.fixed_parameters())),
-        );
-    for (operator, parameters) in fixed {
+        )
+}
+
+/// Refuse changes to the immutable values baked into a document's build.
+pub(crate) fn check_fixed_parameters<T: Scalar>(
+    problem: &ToyProblem<T>,
+    p: &[f64],
+) -> Result<(), Error> {
+    for (operator, parameters) in fixed_parameters(problem) {
         for (i, built, why) in parameters {
             let name = &problem.param_names[*i];
             let Some(&given) = p.get(*i) else {
@@ -4733,7 +4783,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             params: (!inc.read[i].is_empty()).then(|| {
                 let mut p = self.p.to_vec();
                 for &(param, source, slot) in &inc.read[i] {
-                    p[param] = history[source][slot];
+                    // History ends just before i and starts at the piece boundary.
+                    let start = i - history.len();
+                    p[param] = history[source - start][slot];
                 }
                 p
             }),
@@ -5053,11 +5105,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 this.p = params.clone();
                 chords.discard();
             };
-            // D211: the first pair's size is estimated from the child's
-            // leaves at the state the leading nodes leave.
+            // Estimate the first pair after the leading nodes unless configured.
             let first = proposal.is_nan();
             if first {
-                proposal = self.first_pair(gr, u, a, lim.min(t1 - a), reltol, tol.order);
+                let most = lim.min(t1 - a);
+                proposal = match tol.first_step {
+                    Some(h) => first_pair_size(a, h.min(most), most),
+                    None => self.first_pair(gr, u, a, most, reltol, tol.order),
+                };
             }
             let mut h = proposal.min(lim).min(t1 - a);
             // D212: every leaf holds the located regimes at their values
@@ -8100,18 +8155,18 @@ impl<T: Scalar> RunSpec<T> {
         // The identity of the run's start, which its restart files carry.
         let start_sha256 = restart.map(|_| crate::restart::start_sha256(u0, p));
         let outputs = output.filter(|_| tape.is_none());
-        let names = &self.problem.variables;
+        let places = crate::output::places(&self.problem.variables);
         let resume = |s: Start<T>| -> Result<_, crate::output::ResumeError> {
             self.check_start(&s.cp)?;
             check_fixed_parameters(&self.problem, &s.cp.p)?;
             self.check_initial_state(&s.cp.u)?;
             let streams =
-                crate::output::Streams::resume(outputs, names, s.cp.t, s.sinks.as_deref())?;
+                crate::output::Streams::resume(outputs, &places, s.cp.t, s.sinks.as_deref())?;
             Ok((s.cp, s.counts, streams))
         };
         let fresh = |overwrite: bool| -> Result<_, Error> {
             self.check_initial_state(u0)?;
-            let mut streams = crate::output::Streams::open(outputs, names, t0, overwrite)?;
+            let mut streams = crate::output::Streams::open(outputs, &places, t0, overwrite)?;
             streams.sample(t0, u0)?;
             let cp = Checkpoint {
                 macro_index: 0,
@@ -8591,7 +8646,7 @@ impl<T: Scalar> RunSpec<T> {
 
     /// The scope of a macro step's parameters: the documents' forcing sets at
     /// `p` are built once per step (D260).
-    fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
+    pub(crate) fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
         let arrays = has_array_parameters(&self.problem.param_names);
         crate::planned::ParamScope::enter_with_binding_buffers(p, arrays)
     }
@@ -8688,11 +8743,10 @@ impl<T: Scalar> RunSpec<T> {
         if children.start == 0 && crate::profile::active() {
             crate::profile::macro_steps(columns.len());
         }
-        let mut scopes = Vec::with_capacity(columns.len());
+        let arrays = has_array_parameters(&self.problem.param_names);
         let mut lanes = Vec::with_capacity(columns.len());
         let mut every = Vec::with_capacity(columns.len());
         for ((c, guesses), seen) in columns.iter_mut().zip(initial.1).zip(&mut *seen) {
-            scopes.push(self.param_scope(&c.p));
             let mut ex = self.macro_exec(
                 k,
                 &mut c.leaves,
@@ -8703,6 +8757,7 @@ impl<T: Scalar> RunSpec<T> {
             );
             ex.occ = std::mem::take(seen);
             lanes.push(ColumnLane {
+                params: crate::planned::ParamCache::new(&c.p, arrays),
                 ex,
                 u: &mut c.u,
                 handed: Default::default(),
@@ -8725,6 +8780,7 @@ impl<T: Scalar> RunSpec<T> {
 
 /// A column of a chunk in the walk of a macro step.
 struct ColumnLane<'a, T: Scalar> {
+    params: crate::planned::ParamCache<'a>,
     ex: Exec<'a, 'a, T>,
     u: &'a mut [T],
     /// Its open spans of handed-on values (spec/plan.md §6.14).
@@ -8750,8 +8806,8 @@ fn walk_columns<T: Scalar>(
     };
     let _profiled = crate::profile::node(node.id());
     let increments = increments.as_ref();
-    // A history holds one entry per child, those before the range empty.
-    let mut histories = vec![vec![Vec::new(); range.start]; lanes.len()];
+    // Only sequences with increments retain entries for the children in this piece.
+    let mut histories = vec![Vec::new(); if increments.is_some() { lanes.len() } else { 0 }];
     let children = &children[..range.end];
     let mut next = range.start;
     while next < children.len() {
@@ -8761,9 +8817,10 @@ fn walk_columns<T: Scalar>(
         if alone > 0 {
             next += alone;
             each_lane(lanes, |c, ex, u| {
-                (i..next).try_for_each(|i| {
-                    ex.exec_child(children, increments, i, &mut histories[c], u, t0, t1)
-                })
+                let mut empty = Vec::new();
+                let history = histories.get_mut(c).unwrap_or(&mut empty);
+                (i..next)
+                    .try_for_each(|i| ex.exec_child(children, increments, i, history, u, t0, t1))
             })?;
             continue;
         }
@@ -8777,7 +8834,8 @@ fn walk_columns<T: Scalar>(
         }
         let mut entries = Vec::with_capacity(lanes.len());
         each_lane(lanes, |c, ex, u| {
-            entries.push(ex.enter_child(children, increments, i, &histories[c], u, t0)?);
+            let history = histories.get(c).map_or(&[][..], Vec::as_slice);
+            entries.push(ex.enter_child(children, increments, i, history, u, t0)?);
             Ok(())
         })?;
         match (child, together) {
@@ -8790,7 +8848,9 @@ fn walk_columns<T: Scalar>(
         let mut entries = entries.into_iter();
         each_lane(lanes, |c, ex, u| {
             let entry = entries.next().expect("an entry per lane");
-            ex.leave_child(children, increments, i, &mut histories[c], u, entry, Ok(()))
+            let mut empty = Vec::new();
+            let history = histories.get_mut(c).unwrap_or(&mut empty);
+            ex.leave_child(children, increments, i, history, u, entry, Ok(()))
         })?;
     }
     Ok(())
@@ -8986,6 +9046,7 @@ fn each_lane<'a, T: Scalar>(
     mut f: impl FnMut(usize, &mut Exec<'a, 'a, T>, &mut [T]) -> Result<(), Error>,
 ) -> Result<(), (usize, Error)> {
     for (c, lane) in lanes.iter_mut().enumerate() {
+        let _params = lane.params.enter();
         let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
         f(c, &mut lane.ex, lane.u).map_err(|e| (c, e))?;
     }
@@ -9048,9 +9109,31 @@ mod tests {
     use super::*;
 
     use crate::planned::ParamScope;
+
+    #[test]
+    fn grouped_subcycle_cannot_precede_step_sizing() {
+        let seq = SNode::Sequence {
+            id: "root".into(),
+            increments: None,
+            children: vec![SNode::GroupedSubcycle {
+                id: "advance".into(),
+                sets: Arc::from([]),
+                groups: vec![],
+                limits: None,
+                after: 0,
+                tolerance: None,
+            }],
+        };
+        assert!(meets(&seq));
+        assert!(after_count::<f64>(&seq, "advance", "step.after", &[]).is_err());
+    }
+
     struct ScopedLimit(usize);
     impl crate::algebraic::FrozenEval for ScopedLimit {
         fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            // Only the column and its map-updated parameters can be live,
+            // independent of the number of columns in the chunk.
+            assert!(ParamScope::context().len() <= 2);
             assert_eq!(p[self.0], 0.25, "the map's parameter value");
             assert!(
                 ParamScope::has_binding_buffers(p),
@@ -9188,6 +9271,27 @@ mod tests {
                 "probe".into(),
                 Arc::new(ScopedLimit(k)),
             )];
+            // Exercise the scope bound above with a full-grid chunk.
+            for size in [1, 256] {
+                let column = Checkpoint {
+                    macro_index: 0,
+                    t: 0.,
+                    u: spec.u0(),
+                    p: spec.problem.p.clone(),
+                    leaves: spec.schedule.initial_persist(),
+                    every: HashMap::new(),
+                };
+                let mut columns = vec![column; size];
+                spec.macro_step_columns(
+                    0,
+                    &mut columns,
+                    (&[], &vec![vec![]; size]),
+                    (0., 2., 2.),
+                    0..spec.schedule.root_children(),
+                    &mut vec![HashMap::new(); size],
+                )
+                .unwrap();
+            }
             for threads in [1, 2] {
                 spec.set_threads(threads);
                 let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();

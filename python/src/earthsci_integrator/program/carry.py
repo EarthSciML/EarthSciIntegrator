@@ -4,13 +4,15 @@ A segment is one call of the compiled program. It takes macro steps until it has
 many as it was asked for, a record does not fit, or a fault occurs.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..kernels.algebraic import SolveWork
+from ..kernels.algebraic import no_work as no_solve_work
 from ..kernels.controllers import Controller, ControllerState
 from ..kernels.linearized import Work
 from ..operators.interface import Forcing
@@ -46,27 +48,44 @@ class LeafCarry(NamedTuple):
     """The cells of each shard, under a `dt_scope` of `shard` only."""
 
 
-COUNTED_BY_HOST = ("explicit_rk", "rosenbrock")
-"""The families of methods whose work at fixed steps follows from the steps alone. The program
-counts that of the others, whose Newton iterations depend on the state."""
-
-
 class Counts(NamedTuple):
-    """The work done, per leaf. Each is int64[leaves], indexed by `leaf_numbers`.
+    """The work done, per leaf and per `solve` node. All but `solves` are int64[leaves], indexed
+    by `leaf_numbers`.
 
     A leaf that reads its steps from a table counts no steps here, because the host counts
-    them, and its work only if the host cannot tell it from the table (`COUNTED_BY_HOST`).
+    them, and its work only if the host cannot tell it from the table (`step_counts.counted_by_host`).
     """
 
     accepted: jax.Array
     rejected: jax.Array
     work: Work
+    solves: SolveWork
+    """Each field is int64[solve nodes], indexed by `solve_numbers`."""
+
+    def with_solve(self, solve: int, work: SolveWork) -> "Counts":
+        """Return the counts with the work of an invocation of a `solve` node added."""
+        return self._replace(
+            solves=jax.tree.map(lambda total, more: total.at[solve].add(more), self.solves, work)
+        )
 
     def with_work(self, leaf: int, work: Work) -> "Counts":
         """Return the counts with the work of some step attempts of a leaf added."""
         return self._replace(
             work=jax.tree.map(lambda total, more: total.at[leaf].add(more), self.work, work)
         )
+
+
+class TrialHolds(NamedTuple):
+    """The observeds that leaves hold over a trial of step doubling, indexed by the order of
+    `BuildContext.trial_observeds`."""
+
+    values: tuple[jax.Array, ...]
+    known: tuple[jax.Array, ...]
+    """bool: whether the leaf has evaluated each in this trial. If not, its value means nothing."""
+
+    def forgotten(self) -> "TrialHolds":
+        """Return this as it is at the start of a trial."""
+        return self._replace(known=tuple(jnp.bool_(False) for _ in self.known))
 
 
 class Carry(NamedTuple):
@@ -85,14 +104,20 @@ class Carry(NamedTuple):
     held: tuple[jax.Array, ...]
     """The held tendency of each frozen operator with a period, indexed by `held_numbers`. It
     is NaN before the first."""
+    trial: TrialHolds
+    """No trial goes beyond a macro step, so a checkpoint has none of it."""
     fired: jax.Array
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
-    """The initial unknowns of each `solve` node that starts from them."""
+    """f64: the model's initial value of the unknowns of each `solve` node, indexed by
+    `solve_numbers`. A node with `warm_start: "initial"` starts from them, and so does a
+    recovery that reverts to them."""
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
     cursors: jax.Array
-    """int32[tables, 2]: for each step table, the next invocation and the next row."""
+    """int32[tables + maps + solves, 2]: for each step table, the next invocation and the next
+    row, for each of `BuildContext.map_numbers` the next invocation, and in a replay for each
+    `solve` node the next invocation."""
     invocations: jax.Array
     """int32[leaves]: the invocations of each adaptive leaf in this call, indexed by
     `leaf_numbers`."""
@@ -151,6 +176,18 @@ class StepTable(NamedTuple):
     """uint8[C, bytes]: the states that a step clipped, as in `ClipRecords.states`."""
 
 
+class SolutionTable(NamedTuple):
+    """The solutions that one `solve` node takes from a tape in one segment of a replay.
+
+    There is one row for each invocation, in execution order, and padding after them.
+    """
+
+    z: jax.Array
+    """f64[I, unknowns]."""
+    last_pass: jax.Array
+    """f64[I, elements]: the values of the states that `last_pass` sets."""
+
+
 class ForcingEpochs(NamedTuple):
     """The forcing of a segment's epoch and of the epoch that starts at its end.
 
@@ -176,15 +213,14 @@ class SegmentInputs(NamedTuple):
     macro_count: jax.Array
     """int32: the macro steps to take, at most M."""
     macro_t0: jax.Array
-    """f64[M]: the start of each macro step. Read only under a fixed macro step."""
+    """f64[M]: the start of each macro step. Read only if the host has them."""
     macro_t1: jax.Array
     """f64[M]: its end."""
     tables: tuple[StepTable, ...]
     """Those of the leaves, indexed by `table_numbers`, then those of `subcycle_numbers`."""
-    fires: jax.Array
-    """bool[M, `every` nodes]: whether each fires. Read only under a fixed macro step."""
     stops: jax.Array
-    """f64[K + 1]: the stops in the segment, ascending, for steps the program computes. A
+    """f64[K + 1]: the stops in the segment, ascending, for steps the program computes. If
+    limits choose the macro steps, they are those after the segment's start. A
     stop on a macro-step boundary is that boundary, bit for bit. At least one entry of
     padding follows them, no less than the end of the segment."""
     stop_count: jax.Array
@@ -196,9 +232,20 @@ class SegmentInputs(NamedTuple):
     initial_floor: jax.Array
     """f64: the smallest step at the start of the run, `eps(t0)` as the host computes
     it. A program may flush it to zero when `t0` is 0."""
+    until: jax.Array | None = None
+    """f64: the stop at which the call ends. `None` unless limits choose the macro steps."""
     checkpoint_slot: jax.Array | None = None
     """int32[M]: the slot of `Records.checkpoints` for the end of each macro step, or -1.
     `None` for a program that keeps no checkpoints."""
+    kept: Forcing = ()
+    """The value of each kept observed, which the run's parameters alone determine."""
+    solutions: tuple[SolutionTable, ...] = ()
+    """In a replay, those of each `solve` node, indexed by `solve_numbers`."""
+
+    @property
+    def buffers(self) -> Forcing:
+        """What operators read besides the state, the parameters and the time."""
+        return self.forcing.current + self.kept
 
 
 class Interval(NamedTuple):
@@ -217,14 +264,19 @@ class Local(NamedTuple):
 
     increments: tuple[jax.Array, ...] = ()
     """The increments that a later child of a `sequence` reads."""
-    handed: tuple[jax.Array, ...] = ()
-    """Observed values computed by one node for another."""
-    regime: tuple[jax.Array, ...] = ()
-    """The regimes and observeds held over a trial substep."""
+    handed: Mapping[str, jax.Array] = {}
+    """The observeds that a `sequence` hands on to the map of the child it runs, by the names
+    that the map has for them."""
+    not_before: jax.Array | float = -jnp.inf
+    """f64: the earliest time at which a map is evaluated, the start of the interval in which
+    an `every` node around it fires."""
 
 
 type NodeFunction = Callable[[Carry, Local, Interval, SegmentInputs], tuple[Carry, Local]]
 """Advances the model over an interval. Every schedule node becomes one."""
+
+type MacroStepFunction = Callable[[Carry, SegmentInputs], tuple[Carry, Interval]]
+"""Takes one macro step from where the clock stands, and returns the interval it chose."""
 
 type SegmentProgram = Callable[[Carry, SegmentInputs], Carry]
 """Takes up to `macro_count` macro steps."""
@@ -243,10 +295,7 @@ def initial_carry(
     t0: float,
     **rows: Any,
 ) -> Carry:
-    """Return the carry at the start of a run, with the buffers of `record_buffers`.
-
-    `warm` is empty: no construct that uses it is implemented.
-    """
+    """Return the carry at the start of a run, with the buffers of `record_buffers`."""
     # Copies, because a program may reuse the memory of the carry it is given.
     u = jnp.array(u0, copy=True)
     leaves = len(context.leaf_numbers)
@@ -263,22 +312,36 @@ def initial_carry(
             jnp.full(context.problem.operators[operator].writes.size, jnp.nan, u.dtype)
             for _, operator in context.held_numbers
         ),
-        fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
-        warm=(),
-        integrals=jnp.zeros(0 if context.integrand is None else 1, jnp.float64),
-        cursors=jnp.zeros(
-            (len(context.table_numbers) + len(context.subcycle_numbers), 2), jnp.int32
+        trial=TrialHolds(
+            tuple(jnp.zeros(each.shape, each.dtype) for each in context.trial_observeds.values()),
+            tuple(jnp.bool_(False) for _ in context.trial_observeds),
         ),
+        fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
+        warm=tuple(
+            jnp.asarray(context.problem.u0[context.positions(node)], jnp.float64)
+            for node in context.solves
+        ),
+        integrals=jnp.zeros(0 if context.integrand is None else 1, jnp.float64),
+        cursors=initial_cursors(context),
         invocations=jnp.zeros(leaves, jnp.int32),
         counts=Counts(
             accepted=jnp.zeros(leaves, jnp.int64),
             rejected=jnp.zeros(leaves, jnp.int64),
             work=Work(*(jnp.zeros(leaves, jnp.int64) for _ in Work._fields)),
+            solves=jax.tree.map(
+                lambda _: jnp.zeros(len(context.solves), jnp.int64), no_solve_work()
+            ),
         ),
         records=empty_records(steps=0, recoveries=0, samples=0, state_size=u.size, dtype=u.dtype),
         status=no_fault(),
     )
     return carry._replace(records=record_buffers(context, carry, **rows))
+
+
+def initial_cursors(context: BuildContext) -> jax.Array:
+    """Return `Carry.cursors` before the first invocation."""
+    solves = len(context.solves) if context.replayed else 0
+    return jnp.zeros((context.solve_cursors + solves, 2), jnp.int32)
 
 
 def record_buffers(
@@ -289,12 +352,15 @@ def record_buffers(
     recoveries: int = 0,
     samples: int = 0,
     clips: int = 0,
+    intervals: int = 0,
     masks: tuple[int, ...] | None = None,
+    solutions: tuple[int, ...] | None = None,
     checkpoints: int = 0,
 ) -> Records:
     """Return empty record buffers for a run, with the given number of rows in each.
 
-    `masks` has one number for each map that takes decisions.
+    `masks` has one number for each map that takes decisions, and `solutions` one for each
+    `solve` node.
     """
     widths = context.decisions.values()
     return empty_records(
@@ -304,7 +370,14 @@ def record_buffers(
         state_size=carry.u.size,
         dtype=carry.u.dtype,
         clips=(clips, context.clip_bytes),
+        intervals=intervals,
         masks=tuple(zip(masks or [0] * len(widths), widths, strict=True)),
+        solutions=tuple(
+            (rows, *of_node)
+            for rows, of_node in zip(
+                solutions or [0] * len(context.solves), context.solve_widths, strict=True
+            )
+        ),
         checkpoints=jax.tree.map(
             lambda x: jnp.zeros((checkpoints, *x.shape), x.dtype), Boundary.of(carry)
         ),

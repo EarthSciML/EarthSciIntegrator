@@ -21,12 +21,14 @@ from referencing import Registry, Resource
 
 from .durations import parse_duration
 from .errors import ConfigError, UnsupportedError
+from .kernels.linear import DIRECT_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
 from .program.linearization import automatic_linsolve
+from .program.solve_attempts import UNSUPPORTED_OPTIONS
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
     Adjoint,
@@ -254,6 +256,14 @@ class _Reader:
     def strang(self, raw: Json, path: str, node_id: str) -> StrangNode:
         return StrangNode(id=node_id, children=self.nodes(raw["strang"], path))
 
+    def tolerance(self, raw: Json, path: str) -> SubcycleTolerance:
+        given: dict[str, Any] = {
+            key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
+        }
+        if "first_step" in raw:
+            given["first_step"] = self.seconds(raw, "first_step", path)
+        return SubcycleTolerance(**given)
+
     def subcycle(self, raw: Json, path: str, node_id: str) -> SubcycleNode:
         child = self.node(raw["subcycle"], f"{path}.subcycle")
         limits = self.limits(raw, path)
@@ -273,7 +283,7 @@ class _Reader:
             after=raw.get("after"),
             group=tuple(raw.get("group", ())),
             group_dims=_tuples(raw.get("group_dims", {})),
-            tolerance=_tolerance(raw["tolerance"]) if "tolerance" in raw else None,
+            tolerance=self.tolerance(raw["tolerance"], path) if "tolerance" in raw else None,
         )
 
     def every(self, raw: Json, path: str, node_id: str) -> EveryNode:
@@ -585,13 +595,6 @@ def _domain(raw: Json) -> Domain:
     return Domain(**given)
 
 
-def _tolerance(raw: Json) -> SubcycleTolerance:
-    given: dict[str, Any] = {
-        key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
-    }
-    return SubcycleTolerance(**given)
-
-
 def _partition(raw: Json) -> LeafPartition:
     shards, reshard = raw.get("shards", "auto"), raw.get("reshard", "none")
     return LeafPartition(
@@ -829,13 +832,16 @@ def _check_names(root: ScheduleNode, problem: Problem) -> None:
     for node in walk(root):
         if isinstance(node, SplitExplicitNode):
             check_operators(node, problem)
-        if not isinstance(node, StepOptions | MapNode):
+        if not isinstance(node, StepOptions | MapNode | SolveNode):
             continue
         where = f"schedule node {node.id!r}"
         parameters = {*node.bind_dt, *(name for use in node.uses_increment for name in use.states)}
         named_states = {name for use in node.uses_increment for name in use.states.values()}
         if isinstance(node, MapNode):
             operators, known = {node.operator}, problem.maps.keys()
+        elif isinstance(node, SolveNode):
+            operators, known = {node.operator}, problem.algebraic.keys()
+            named_states.update(node.unknowns, (state for state, _ in node.last_pass))
         else:
             operators, known = {*node.operators}, problem.operators.keys()
             operators.update(entry.operator for entry in node.frozen)
@@ -936,25 +942,39 @@ def _output(raw: Json) -> Output:
 
 
 def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> bool:
+    operators = node.evaluated if isinstance(node, LeafNode) else node.operators
     return any(
         config.precision.get(name, PrecisionRoles()) != PrecisionRoles()
-        for name in ("default", node.id, *node.operators)
+        for name in ("default", node.id, *operators)
     )
 
 
 type _Item = Any
 """A node of the schedule, or the whole `RunConfig`."""
 
+
+def _applies(test: Callable[[SolveNode], bool]) -> Callable[[_Item, RunConfig], bool]:
+    return lambda node, _: test(node)
+
+
 _NOT_SUPPORTED: tuple[
     tuple[type | tuple[type, ...], str, Callable[[_Item, RunConfig], bool]], ...
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
     (CoupledNode, "the coupled node", lambda node, _: True),
-    (SubcycleNode, "a subcycle with limits", lambda node, _: bool(node.limits)),
-    (SubcycleNode, "a subcycle with tolerance", lambda node, _: node.tolerance is not None),
+    (
+        SubcycleNode,
+        "a subcycle with tolerance.locate",
+        lambda node, _: node.tolerance is not None and bool(node.tolerance.locate),
+    ),
+    (
+        SubcycleNode,
+        "a subcycle with tolerance.reuse_jacobian 'trial'",
+        lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
+    ),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
-    (EveryNode, "the every node", lambda node, _: True),
-    (SolveNode, "the solve node", lambda node, _: True),
+    (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
+    *((SolveNode, construct, _applies(test)) for construct, test in UNSUPPORTED_OPTIONS),
     (
         LeafNode,
         "jacobian {0.jacobian!r}",
@@ -963,17 +983,13 @@ _NOT_SUPPORTED: tuple[
     (
         LeafNode,
         "linsolve {0.linsolve.kind!r}",
-        lambda leaf, _: (
-            leaf.linsolve is not None and leaf.linsolve.kind not in ("dense_lu", "block_lu")
-        ),
+        lambda leaf, _: leaf.linsolve is not None and leaf.linsolve.kind not in DIRECT_SOLVERS,
     ),
     (
         LeafNode,
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
         lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
     ),
-    (LeafNode, "the leaf option frozen", lambda leaf, _: bool(leaf.frozen)),
-    (LeafNode, "the leaf option freeze", lambda leaf, _: bool(leaf.freeze)),
     (
         LeafNode,
         "domain.check_stages of a method that is not a Rosenbrock method",
@@ -981,15 +997,6 @@ _NOT_SUPPORTED: tuple[
             bool(leaf.domain.nonnegative)
             and leaf.domain.check_stages
             and tableau(leaf.alg).family != "rosenbrock"
-        ),
-    ),
-    (
-        LeafNode,
-        "clipping to the domain at a fixed step",
-        lambda leaf, _: (
-            bool(leaf.domain.nonnegative)
-            and leaf.domain.on_violation == "clip"
-            and not leaf.is_adaptive
         ),
     ),
     ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
@@ -1001,7 +1008,6 @@ _NOT_SUPPORTED: tuple[
         )
         for construct, present in UNSUPPORTED_INTEGRALS
     ),
-    (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),
     (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
 )

@@ -3,13 +3,20 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 import numpy as np
 
 from .errors import ConfigError
-from .operators.interface import MapOperator, Operator
+from .operators.interface import (
+    AlgebraicEquations,
+    HandedObserveds,
+    KeptObserveds,
+    MapOperator,
+    Operator,
+    StepLimitValue,
+)
 from .schedule import RunConfig
 
 
@@ -78,11 +85,26 @@ class Problem:
     p: np.ndarray
     tspan: tuple[float, float]
     operators: Mapping[str, Operator]
+    """The term operators, and the residuals of the algebraic ones."""
+    algebraic: Mapping[str, AlgebraicEquations] = field(default_factory=dict)
+    """What a `solve` node needs besides, for each algebraic operator."""
     maps: Mapping[str, MapOperator] = field(default_factory=dict)
+    limits: Mapping[str, StepLimitValue] = field(default_factory=dict)
+    """The step limits that `limits` entries name, by observed or by the entry's own name."""
     invariants: tuple[np.ndarray, ...] | Callable[[np.ndarray], np.ndarray] = ()
     """Weight vectors or a function evaluating conserved quantities along the last axis."""
     documents: tuple[str, ...] = ()
     """The name of each document, indexed by the number a `DocumentFault` carries."""
+    explain_check: Callable[[int, int, np.ndarray], str] | None = None
+    """From the document, check and details of a `DocumentFault` to its message."""
+    fixed_parameters: Mapping[str, float] = field(default_factory=dict)
+    """The parameters whose values the operators hold as constants. A run cannot change them."""
+    forcing: tuple[np.ndarray, ...] = ()
+    """The buffer of each data-fed parameter, for data that is the same during the whole run."""
+    kept: KeptObserveds | None = None
+    """What the operators read of the observeds that depend on the parameters alone."""
+    handed: tuple[HandedObserveds, ...] = ()
+    """What `sequence` nodes evaluate for the maps of several of their children."""
 
     def invariant_values(self, u: np.ndarray) -> np.ndarray:
         """Evaluate the invariants of one state or a batch of states."""
@@ -117,6 +139,9 @@ class Capacities:
     """Macro steps one program call can take."""
     accepted_steps: int | None = None
     """Step records one program call can keep."""
+    intervals: int | None = None
+    """Records of macro steps and substeps, those that limits or a tolerance choose, that one
+    program call can keep."""
     recoveries: int | None = None
     """Records of recovered solves one program call can keep."""
     checkpoints: int | None = None
@@ -146,6 +171,9 @@ class RunOptions:
     """Whether repeated parts of a schedule are written out or compiled as loops."""
     disable_jit: bool = False
     """Run the same functions without compiling them, for debugging."""
+    correct_stages: Callable[..., Any] | None = None
+    """A `kernels.newton.StageCorrection` for every implicit stage. It is for the checks of a
+    gradient, and a run has none."""
 
 
 @dataclass(frozen=True, kw_only=True)

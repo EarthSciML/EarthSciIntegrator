@@ -1,0 +1,152 @@
+"""What the adjoint of every one-step method is made of (spec/adjoint.md §3)."""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from itertools import compress
+from typing import Any, NamedTuple, Protocol
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ..kernels.explicit import first_failed
+from ..numerics import call_operator
+from ..operators.interface import (
+    AdjointOperator,
+    DocumentFault,
+    Evaluation,
+    Forcing,
+    no_document_fault,
+)
+
+
+class Cotangents(NamedTuple):
+    """The derivatives of the functional with respect to the state and to the parameters."""
+
+    u: jax.Array
+    """f64: for a leaf's states, or for the model state."""
+    p: jax.Array
+    """f64: for every parameter. A step returns what it adds to them."""
+    fault: DocumentFault
+    singular: jax.Array | bool = False
+    """bool: whether a transposed system had a matrix that cannot be factored. The derivatives
+    then mean nothing."""
+
+
+@dataclass(frozen=True, eq=False)
+class AdjointEquations:
+    """The transposed derivatives of a leaf's equations, over the leaf's own states."""
+
+    operators: tuple[AdjointOperator, ...]
+    parts: tuple[slice | np.ndarray, ...]
+    """For each operator, the places among the leaf's states that it writes."""
+    states: slice | np.ndarray
+    """The leaf's states in the model state."""
+    model: jax.Array
+    """A model state. No operator reads what it holds outside the leaf's states."""
+    p: jax.Array
+    """The parameters of the run."""
+    forcing: Forcing
+    wants_p: bool
+    """Whether the derivative with respect to the parameters is asked for. If not, it is
+    zero."""
+    integrand: jax.Array | None = None
+    """The gradient, over the leaf's states, of the functional that the leaf integrates."""
+
+    def place(self, u: jax.Array) -> jax.Array:
+        """Return a model state with the leaf's states `u` in it."""
+        return self.model.at[self.states].set(u)
+
+    def only(self, chosen: Sequence[bool]) -> "AdjointEquations":
+        """Return the equations with those operators for which `chosen` holds, in order."""
+        return replace(
+            self,
+            operators=tuple(compress(self.operators, chosen)),
+            parts=tuple(compress(self.parts, chosen)),
+        )
+
+    def vjp(self, u: jax.Array, t: jax.Array, w: jax.Array, *, of_state: bool = True) -> Cotangents:
+        """Return the products of the leaf's right-hand side at the leaf's states `u` with `w`.
+
+        Without `of_state` the one with respect to the state is not formed, and is zero.
+        """
+        arguments = self.place(u), self.p, t, self.forcing
+        return self._sum(
+            lambda op, part: call_operator(op.vjp_u, *arguments, w[part]) if of_state else None,
+            lambda op, part: call_operator(op.vjp_p, *arguments, w[part]),
+        )
+
+    def of_jacobian(self, u: jax.Array, t: jax.Array, mu: jax.Array, v: jax.Array) -> Cotangents:
+        """Return the gradient of the sum over i of mu[i]ᵀ J v[i], where J is the Jacobian.
+
+        Each row of `mu` and of `v` covers the leaf's states, `u` among them.
+        """
+        arguments = self.place(u), self.p, t, self.forcing
+        whole = jnp.zeros((v.shape[0], self.model.size), v.dtype).at[:, self.states].set(v)
+        return self._sum(
+            lambda op, part: (
+                None if op.linear_in_u else call_operator(op.hess_u, *arguments, mu[:, part], whole)
+            ),
+            lambda op, part: call_operator(op.hess_p, *arguments, mu[:, part], whole),
+        )
+
+    def of_time_derivative(self, u: jax.Array, t: jax.Array, w: jax.Array) -> Cotangents:
+        """Return the gradient of the product of `w` with the partial time derivative."""
+        arguments = self.place(u), self.p, t, self.forcing
+        return self._sum(
+            lambda op, part: (
+                call_operator(op.ft_vjp_u, *arguments, w[part]) if op.depends_on_t else None
+            ),
+            lambda op, part: (
+                call_operator(op.ft_vjp_p, *arguments, w[part]) if op.depends_on_t else None
+            ),
+        )
+
+    def _sum(self, of_state: "_Product", of_parameters: "_Product") -> Cotangents:
+        """Return the sums of two products over the operators. `None` stands for zero."""
+        by_u, by_p = jnp.zeros(self.model.size), jnp.zeros_like(self.p)
+        fault = no_document_fault()
+        for operator, part in zip(self.operators, self.parts, strict=True):
+            made = of_state(operator, part)
+            if made is not None:
+                by_u, fault = by_u + made.value, first_failed(fault, made.fault)
+            made = of_parameters(operator, part) if self.wants_p else None
+            if made is not None:
+                by_p, fault = by_p + made.value, first_failed(fault, made.fault)
+        return Cotangents(by_u[self.states], by_p, fault)
+
+
+type _Product = Callable[[AdjointOperator, slice | np.ndarray], Evaluation | None]
+
+
+class AdjointMethod(Protocol):
+    """The transposed steps of a one-step method."""
+
+    def kept(self, u: jax.ShapeDtypeStruct) -> Any:
+        """Return the shapes of the `StepResult.kept` of a step from states like `u`."""
+
+    def step(
+        self, equations: AdjointEquations, kept: Any, t: jax.Array, h: jax.Array, w: jax.Array
+    ) -> Cotangents:
+        """Return the cotangent of the state before a step from that of the state after it.
+
+        `kept` is what the step of size `h` from `t` returned as `StepResult.kept`, and `w` the
+        cotangent of the leaf's states. The result's `p` is the step's part alone. The
+        integral's cotangent is 1 in every step.
+        """
+
+
+def state_shapes(count: int, u: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
+    """Return the shape of `count` states like `u`."""
+    return jax.ShapeDtypeStruct((count, *u.shape), u.dtype)
+
+
+def combined(parts: Sequence[Cotangents], *others: jax.Array) -> Cotangents:
+    """Return the sum of `others` and of cotangents, and the first fault among those."""
+    fault = no_document_fault()
+    by_u, by_p = sum(others, start=jnp.zeros_like(parts[0].u)), jnp.zeros_like(parts[0].p)
+    singular: jax.Array | bool = False
+    for part in parts:
+        by_u, by_p = by_u + part.u, by_p + part.p
+        fault, singular = first_failed(fault, part.fault), singular | part.singular
+    return Cotangents(by_u, by_p, fault, singular)

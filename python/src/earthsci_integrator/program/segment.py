@@ -1,5 +1,7 @@
 """The segment program: a loop over macro steps."""
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -9,6 +11,7 @@ from .carry import (
     Carry,
     Interval,
     Local,
+    MacroStepFunction,
     NodeFunction,
     SegmentInputs,
     SegmentProgram,
@@ -75,24 +78,42 @@ def commit(old: Carry, new: Carry) -> Carry:
     return kept._replace(records=new.records._replace(fill=fill))
 
 
-def build_segment(root: NodeFunction) -> SegmentProgram:
-    """Return the function that repeats the root node, not compiled.
+def with_host_bounds(root: NodeFunction) -> MacroStepFunction:
+    """Return the function that runs the root node over the macro steps the host gives."""
 
-    It stops after `inputs.macro_count` macro steps, at a fault, or when a record does not
-    fit. The host tests them in the order fault, full record buffer, all steps done.
+    def advance(carry: Carry, inputs: SegmentInputs) -> tuple[Carry, Interval]:
+        interval = macro_interval(carry, inputs)
+        carry, _ = root(carry, Local(), interval, inputs)
+        return carry, interval
+
+    return advance
+
+
+def build_segment(root: NodeFunction) -> SegmentProgram:
+    """Return the function that repeats the root node over the macro steps the host gives."""
+    return repeat_macro_step(with_host_bounds(root))
+
+
+def repeat_macro_step(take: MacroStepFunction) -> SegmentProgram:
+    """Return the function that repeats a macro step, not compiled.
+
+    It stops after `inputs.macro_count` macro steps, at the time `inputs.until`, at a fault, or
+    when a record does not fit. The host tests them in the order fault, full record buffer, all
+    steps done.
     """
 
     def segment(carry: Carry, inputs: SegmentInputs) -> Carry:
         def keep_going(carry: Carry) -> jax.Array:
-            return (
+            more = (
                 (carry.clock.done_in_segment < inputs.macro_count)
                 & (carry.status.code == ReturnCode.Success)
                 & ~carry.records.full
             )
+            # The time is that of a stop, bit for bit, when it reaches one.
+            return more if inputs.until is None else more & (carry.clock.t < inputs.until)
 
         def macro_step(carry: Carry) -> Carry:
-            interval = macro_interval(carry, inputs)
-            attempted, _ = root(carry, Local(), interval, inputs)
+            attempted, interval = take(carry, inputs)
             after = commit(carry, end_macro(attempted, interval))
             if inputs.checkpoint_slot is None:
                 return after
@@ -113,15 +134,15 @@ rounded, depends on what else the loop does. Without the pass a step is the same
 in a run and in its replay."""
 
 
-def compile_segment(
-    segment: SegmentProgram,
-    carry: Carry,
-    inputs: SegmentInputs,
+def compile_segment[C, I](
+    segment: Callable[[C, I], C],
+    carry: C,
+    inputs: I,
     *,
     device: jax.Device | None = None,
     disable_jit: bool = False,
-) -> SegmentProgram:
-    """Compile a segment for arguments of these shapes.
+) -> Callable[[C, I], C]:
+    """Compile a segment, of a run or of an adjoint, for arguments of these shapes.
 
     `device` is where the arguments of its calls must be. By default it is JAX's default
     device. The compiled program reuses the memory of the carry it is given, which the
@@ -130,7 +151,7 @@ def compile_segment(
     """
     if disable_jit:
 
-        def uncompiled(carry: Carry, inputs: SegmentInputs) -> Carry:
+        def uncompiled(carry: C, inputs: I) -> C:
             with jax.disable_jit():
                 return segment(carry, inputs)
 

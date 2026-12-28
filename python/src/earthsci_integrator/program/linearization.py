@@ -5,9 +5,9 @@ matrix is over the leaf's states, in the storage that the leaf's `linsolve` fact
 every operator's Jacobian is added into it.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -26,17 +26,33 @@ from ..kernels.linearized import Linearized
 from ..numerics import call_operator
 from ..operators.interface import (
     BlockDiagonalLayout,
+    CellBlockLayout,
+    ColumnLayout,
+    DecoupledLayout,
     DenseLayout,
     Evaluation,
     Forcing,
+    HoldingOperator,
     MatrixLayout,
     Operator,
     SparseBlockLayout,
     no_document_fault,
+    places_among,
 )
-from ..schedule import LinsolveSpec, StepOptions
+from ..schedule import LinsolveSpec, SolveNode, StepOptions
 from .bindings import as_index
 from .context import BuildContext
+from .storage import (
+    elimination_order,
+    entries_among,
+    in_cells,
+    in_columns,
+    sparse_blocks,
+    state_places,
+    stored_entries,
+    unique_indices,
+    with_decoupled,
+)
 
 
 class _Entry(NamedTuple):
@@ -81,20 +97,42 @@ class Linearization:
 
     def of(self, operator: Operator) -> "Linearization":
         """Return the same for another form of the one operator, with the same layout."""
-        ((_, add),) = self.entries
+        ((before, add),) = self.entries
+        if before.layout is self.layout:
+            operator = _stored_as(operator, self.layout)
         return replace(self, entries=(_Entry(operator, add),))
 
+    def given(self, values: Mapping[str, Mapping[str, jax.Array]]) -> "Linearization":
+        """Return the same for operators that are given the values of observeds, by operator."""
+        if not values:
+            return self
+        return replace(
+            self,
+            entries=tuple(
+                entry._replace(operator=cast(HoldingOperator, operator).given(own))
+                if (own := values.get((operator := entry.operator).name))
+                else entry
+                for entry in self.entries
+            ),
+        )
+
     def at_step(
-        self, place: Callable[[jax.Array], jax.Array], p: jax.Array, forcing: Forcing
+        self,
+        place: Callable[[jax.Array], jax.Array],
+        p: jax.Array,
+        forcing: Forcing,
+        given: Mapping[str, Mapping[str, jax.Array]] = {},
     ) -> Linearized:
         """Return what a step's kernel takes, as functions of the leaf's states.
 
-        `place` returns the model state with the leaf's states in it.
+        `place` returns the model state with the leaf's states in it, and `given` holds the
+        observeds that the operators are given during the step.
         """
+        own = self.given(given)
         depends_on_t = any(operator.depends_on_t for operator, _ in self.entries)
         return Linearized(
-            jac=lambda u, t: self.jacobian(place(u), p, t, forcing),
-            ft=(lambda u, t: self.time_derivative(place(u), p, t, forcing))
+            jac=lambda u, t: own.jacobian(place(u), p, t, forcing),
+            ft=(lambda u, t: own.time_derivative(place(u), p, t, forcing))
             if depends_on_t
             else None,
             layout=self.layout,
@@ -111,7 +149,7 @@ def automatic_linsolve(operators: Sequence[Operator]) -> LinsolveSpec:
     dense = LinsolveSpec(kind="dense_lu", automatic=True)
     if not operators:
         return dense
-    positions = np.unique(np.concatenate([operator.writes for operator in operators]))
+    positions = unique_indices(np.concatenate([operator.writes for operator in operators]))
     try:
         layout = _block_layout(positions, operators, "")
         for operator in operators:
@@ -132,11 +170,15 @@ def build_linearization(
     `operators` names those whose Jacobian the method forms, by default all of the leaf's.
 
     The leaf's `linsolve` decides the storage. `dense_lu` factors one matrix over all the
-    states, whatever the operators' storage. `block_lu` factors one block per cell, which
-    needs every operator to be block-diagonal over the same cells, with whole rows of
-    cells in the leaf's order; otherwise this raises `ConfigError`. For a theta method with
-    one operator, a solver that nobody named gives way to one for the independent blocks
-    of the operator's nonzero entries, when these are known.
+    states, whatever the operators' storage. `block_lu`, `sparse_block_lu` and
+    `static_block_lu` factor one block per cell, which needs every operator to be
+    block-diagonal over the same cells, with whole rows of cells in the leaf's order. The first
+    two also take operators of a plan that join only the elements inside a cell of the same
+    axes. `banded` factors one matrix per column of a grid, which needs operators of a plan
+    that join only the elements of a column. What does not fit raises `ConfigError`.
+
+    For a theta method with one operator, a solver that nobody named gives way to one for the
+    independent blocks of the operator's nonzero entries, when these are known.
     """
     if node.linsolve is None:
         raise ConfigError(f"schedule node {node.id!r}: alg {node.alg!r} needs a linsolve")
@@ -147,20 +189,111 @@ def build_linearization(
     for operator in chosen:
         if operator.layout.structure not in ("dense", "block_diagonal", "sparse_block"):
             raise UnsupportedError(f"a Jacobian in {operator.layout.structure!r} storage", node.id)
-    if node.linsolve.automatic and node.alg == "Theta" and len(chosen) == 1:
+    # The states that only a frozen operator advances have no entries in their rows.
+    advanced = [context.problem.operators[name].writes for name in node.operators]
+    coupled = unique_indices(np.concatenate(advanced)) if advanced else positions
+    if coupled.size == positions.size:
+        coupled = positions
+    if (
+        node.linsolve.automatic
+        and node.alg == "Theta"
+        and len(chosen) == 1
+        and coupled is positions
+    ):
         independent = _by_independent_blocks(chosen[0], positions, node.id)
         if independent is not None:
             return independent
-    layout: DenseLayout | BlockDiagonalLayout = DenseLayout(positions)
-    if node.linsolve.kind == "block_lu":
-        layout = _block_layout(positions, chosen, node.id)
+    kind = node.linsolve.kind
+    if kind == "dense_lu":
+        coupled = positions
+    layout, elimination = _leaf_layout(node, kind, context, coupled, chosen)
+    if coupled is not positions:
+        layout = with_decoupled(cast(Any, layout), positions, chosen)
     return Linearization(
         layout=layout,
-        solver=make_solver(node.linsolve, layout, node.id),
-        entries=tuple(
-            _Entry(operator, _adding_at(_index(operator, layout, node.id))) for operator in chosen
-        ),
+        solver=make_solver(node.linsolve, layout, node.id, elimination),
+        entries=tuple(_entry(operator, layout, node.id) for operator in chosen),
     )
+
+
+def build_solve_linearization(
+    node: SolveNode, linsolve: LinsolveSpec, context: BuildContext, operator: Operator
+) -> Linearization:
+    """Return the linearization of a `solve` node over the unknowns of `operator`.
+
+    The storage follows from `linsolve` as it does for a leaf.
+    """
+    assert linsolve.kind in SOLVE_LINSOLVES
+    couplings = getattr(operator, "couplings", None)
+    if isinstance(operator.layout, DenseLayout) and couplings and couplings.cell_axes == ():
+        linsolve = LinsolveSpec(kind="dense_lu")  # The states have one cell.
+    layout, _ = _leaf_layout(node, linsolve.kind, context, operator.writes, [operator])
+    solver = make_solver(linsolve, layout, node.id)
+    return Linearization(layout, solver, (_entry(operator, layout, node.id),))
+
+
+SOLVE_LINSOLVES = ("dense_lu", "block_lu", "sparse_block_lu")
+"""The kinds of `linsolve` that a `solve` node can have."""
+
+
+def _leaf_layout(
+    node: StepOptions | SolveNode,
+    kind: str,
+    context: BuildContext,
+    positions: np.ndarray,
+    chosen: Sequence[Operator],
+) -> tuple[MatrixLayout, list[int] | None]:
+    """Return the storage that a linear solver of this kind factors, over the states at
+    `positions`, and the order of `static_block_lu`'s elimination."""
+    if kind == "banded":
+        every = [context.problem.operators[name] for name in node.operators]
+        return in_columns(context.problem.layout, positions, every, chosen, node.id), None
+    if kind not in ("block_lu", "sparse_block_lu", "static_block_lu"):
+        return DenseLayout(positions), None
+    blocks: BlockDiagonalLayout | CellBlockLayout
+    try:
+        blocks = _block_layout(positions, chosen, node.id, kind)
+        for operator in chosen:
+            _index(operator, blocks, node.id)
+    except ConfigError:
+        if kind == "static_block_lu" or not any(hasattr(each, "couplings") for each in chosen):
+            raise
+        blocks = in_cells(context.problem.layout, positions, chosen, node.id, kind)
+    if kind == "block_lu":
+        return blocks, None
+    if kind == "sparse_block_lu":
+        return sparse_blocks(blocks, chosen), None
+    assert isinstance(blocks, BlockDiagonalLayout)
+    order = elimination_order(context.problem.layout, positions, blocks, chosen, node.id)
+    return sparse_blocks(blocks, chosen, order), order
+
+
+def _stored_as(operator: Any, layout: MatrixLayout) -> Operator:
+    """Return the operator with its Jacobian in the leaf's storage, if it can store it so."""
+    if hasattr(operator, "stored_as") and not isinstance(layout, DenseLayout | BlockDiagonalLayout):
+        operator = operator.stored_as(layout)
+    return operator
+
+
+def _entry(operator: Operator, layout: MatrixLayout, node: str) -> _Entry:
+    """Return how the Jacobian of an operator is added into a leaf's matrix."""
+    operator = _stored_as(operator, layout)
+    if operator.layout is layout:
+        return _Entry(operator, _adding_at(None))
+    if isinstance(layout, DenseLayout | BlockDiagonalLayout):
+        return _Entry(operator, _adding_at(_index(operator, layout, node)))
+    assert isinstance(layout, ColumnLayout | CellBlockLayout | SparseBlockLayout | DecoupledLayout)
+    rows, columns, advanced = entries_among(operator, layout.positions)
+    if isinstance(layout, DecoupledLayout):
+        # A square operator block includes zero rows for states it only reads.
+        active = layout.inner_index[rows] >= 0
+        rows, columns, advanced = rows[active], columns[active], advanced[active]
+    read, places = stored_entries(operator.layout)[2][advanced], layout.places(rows, columns)
+
+    def add(matrix: jax.Array, value: jax.Array) -> jax.Array:
+        return matrix.ravel().at[places].add(value.ravel()[read]).reshape(matrix.shape)
+
+    return _Entry(operator, add)
 
 
 def _by_independent_blocks(
@@ -184,7 +317,7 @@ def _by_independent_blocks(
         inside = (rows < size) & (columns < size)
         read, rows, columns = np.flatnonzero(inside), rows[inside], columns[inside]
     elif isinstance(own, DenseLayout) and own.pattern is not None:
-        rows, columns = (_places(own.positions, positions)[x] for x in own.pattern)
+        rows, columns = (places_among(own.positions, positions)[x] for x in own.pattern)
         inside = (rows < positions.size) & (columns < positions.size)
         rows, columns = rows[inside], columns[inside]
         cells = independent_blocks(positions.size, rows, columns)
@@ -221,7 +354,7 @@ def _by_independent_blocks(
 
 
 def _block_layout(
-    positions: np.ndarray, operators: Sequence[Operator], node: str
+    positions: np.ndarray, operators: Sequence[Operator], node: str, kind: str = "block_lu"
 ) -> BlockDiagonalLayout:
     """Return the storage of one block per cell over `positions`."""
     cells = {
@@ -232,12 +365,12 @@ def _block_layout(
     }
     if len(cells) == 1 and (count := cells.pop()) is not None and positions.size % count == 0:
         return BlockDiagonalLayout(positions, cells=count, block_size=positions.size // count)
-    raise _no_blocks(node)
+    raise _no_blocks(node, kind)
 
 
-def _no_blocks(node: str) -> ConfigError:
+def _no_blocks(node: str, kind: str = "block_lu") -> ConfigError:
     return ConfigError(
-        f"schedule node {node!r}: linsolve 'block_lu' needs operators whose Jacobians are "
+        f"schedule node {node!r}: linsolve {kind!r} needs operators whose Jacobians are "
         "block-diagonal over the same cells; 'dense_lu' takes any"
     )
 
@@ -249,12 +382,6 @@ def _adding_at(index: Any) -> Callable[[jax.Array, jax.Array], jax.Array]:
     return lambda matrix, value: matrix.at[index].add(value, mode="drop")
 
 
-def _places(states: np.ndarray, positions: np.ndarray) -> np.ndarray:
-    """Return the place of each of `states` among `positions`, one past the last if none."""
-    found = np.minimum(np.searchsorted(positions, states), positions.size - 1)
-    return np.where(positions[found] == states, found, positions.size)
-
-
 def _index(operator: Operator, layout: DenseLayout | BlockDiagonalLayout, node: str) -> Any:
     """Return where an operator's array goes in a leaf's matrix, as an index of the matrix.
 
@@ -264,7 +391,7 @@ def _index(operator: Operator, layout: DenseLayout | BlockDiagonalLayout, node: 
     own = operator.layout
     if own.structure == layout.structure and np.array_equal(own.positions, layout.positions):
         return None
-    rows = _places(own.positions, layout.positions)
+    rows = state_places(own.positions, layout.positions)
     if isinstance(own, BlockDiagonalLayout | SparseBlockLayout):
         rows = rows.reshape(own.block_size, own.cells)
         if isinstance(layout, BlockDiagonalLayout):

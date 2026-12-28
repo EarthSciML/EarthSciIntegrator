@@ -23,7 +23,7 @@ from earthsci_integrator.operators.interface import (
 )
 from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.program.linearization import automatic_linsolve, build_linearization
-from earthsci_integrator.schedule import LinsolveSpec
+from earthsci_integrator.schedule import FrozenOperator, LinsolveSpec
 from exact_operators import cell_problem
 from hand_built import context_of, failing, leaf
 from plain_linear import rounding
@@ -117,7 +117,9 @@ def linearize(operators, linsolve, **options):
         operators={operator.name: operator for operator in operators},
     )
     options = {"alg": "Rodas4", **options}
-    node = leaf("only", *problem.operators, linsolve=linsolve, **options)
+    frozen = {entry.operator for entry in options.get("frozen", ())}
+    active = [name for name in problem.operators if name not in frozen]
+    node = leaf("only", *active, linsolve=linsolve, **options)
     positions = np.unique(np.concatenate([operator.writes for operator in operators]))
     return build_linearization(node, context_of(problem, node), positions), positions
 
@@ -372,7 +374,9 @@ def test_one_matrix_stays_whole(make, options, rng):
 
 def test_what_is_not_supported(rng):
     operators = one_dense(rng)
-    with pytest.raises(UnsupportedError, match=r"banded.*'only'"):
+    with pytest.raises(UnsupportedError, match=r"gmres.*'only'"):
+        linearize(operators, LinsolveSpec(kind="gmres"))
+    with pytest.raises(ConfigError, match=r"'only'.*banded.*nothing says what .*'a' joins"):
         linearize(operators, LinsolveSpec(kind="banded"))
     with pytest.raises(UnsupportedError, match=r"jacobian 'fd'.*'only'"):
         linearize(operators, DENSE, jacobian="fd")
@@ -435,3 +439,12 @@ def test_program_size_does_not_depend_on_the_number_of_cells(rng):
         return jax.jit(solved).lower(problem.u0, problem.p).as_text().count("\n")
 
     assert lines(3) == lines(300)
+
+
+def test_square_block_keeps_the_frozen_column_and_drops_its_zero_row(rng):
+    x = blocks("x", range(4), 2, rng, writes=[0, 1])
+    x.matrix[:] = [[[1.0, 1.0], [3.0, 3.0]], [[0.0, 0.0], [0.0, 0.0]]]
+    y = blocks("y", [2, 3], 2, rng)
+    linear, _ = linearize([x, y], BLOCK, frozen=(FrozenOperator("y"),))
+    matrix = evaluate(linear.jacobian).value
+    np.testing.assert_array_equal(matrix, [1, 1, 0, 0, 3, 3])

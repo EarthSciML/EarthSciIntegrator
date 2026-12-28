@@ -122,7 +122,6 @@ def inputs_of(tables=()):
         macro_t0=jnp.zeros(1),
         macro_t1=jnp.ones(1),
         tables=tuple(tables),
-        fires=jnp.zeros((1, 0), bool),
         stops=jnp.full(1, jnp.inf),
         stop_count=jnp.int32(0),
         stop_sample=jnp.full(1, -1, jnp.int32),
@@ -147,7 +146,9 @@ def run(problem, node, tables=(), t0=0.0, t1=1.0, *, carry=None, samples=0, **op
 
 
 def plain_step(tab, f, u, t, h):
-    """Take one step in NumPy, from the formulas of spec/methods.md §3.1 and §3.2.
+    """Take one step in plain Python, from the formulas of spec/methods.md §3.1 and §3.2.
+
+    The arrays may be NumPy's or JAX's.
 
     Returns the new state, the error estimate or `None`, and the stage slopes.
     """
@@ -171,7 +172,7 @@ def plain_step(tab, f, u, t, h):
     states, k = [u], []
     for i in range(1, tab.stages + 1):
         k.append(f(states[i - 1], t + c[i - 1] * h))
-        new = np.zeros_like(u)
+        new = np.zeros(u.shape)
         for j in range(i):
             if tab.alpha[i - 1][j] != 0:
                 new = new + tab.alpha[i - 1][j] * states[j]

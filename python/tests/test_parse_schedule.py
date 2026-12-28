@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import ConfigError, UnsupportedError, build_run, run
-from earthsci_integrator.operators.interface import BlockDiagonalLayout
+from earthsci_integrator.operators.interface import AlgebraicEquations, BlockDiagonalLayout
 from earthsci_integrator.parse_schedule import (
     parse_node,
     parse_run_config,
@@ -341,6 +341,7 @@ def test_a_subcycle():
                 "locate": ["on"],
                 "switching": ["on"],
                 "reuse_jacobian": True,
+                "first_step": "1 min",
                 "error_outputs": True,
                 "uncontrolled": ["y"],
             },
@@ -360,6 +361,7 @@ def test_a_subcycle():
         locate=("on",),
         switching=("on",),
         reuse_jacobian=True,
+        first_step=60.0,
         error_outputs=True,
         uncontrolled=("y",),
     )
@@ -555,7 +557,7 @@ def with_ids(raw, ids):
 # Refusals
 
 
-SOLVE = {"id": "z", "solve": "g", "unknowns": ["z"], "method": NEWTON}
+SOLVE = {"id": "z", "solve": "g", "unknowns": ["x"], "method": NEWTON}
 USES = {"uses_increment": [{"from": "one", "states": {"p": "x"}}]}
 ONE = {"id": "one", **LEAF}
 
@@ -636,7 +638,7 @@ def test_a_method_left_to_the_planner_is_not_supported():
 
 
 def problem():
-    """A scalar `x`, an array `c`, and operators named `a`, `b` and `blocks`."""
+    """A scalar `x`, an array `c`, operators named `a`, `b` and `blocks`, and an algebraic `g`."""
     blocks = Formula("blocks", [1, 2, 3, 4], lambda u, p, t: -u[1:])
     blocks.layout = BlockDiagonalLayout(blocks.writes, 2, 2)
     operators = [
@@ -653,6 +655,7 @@ def problem():
         tspan=(0.0, 10.0),
         operators={operator.name: operator for operator in operators},
         maps={"m": None},
+        algebraic={"g": AlgebraicEquations()},
     )
 
 
@@ -895,26 +898,41 @@ ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
 
 NOT_IMPLEMENTED = [
     ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
-    ("a subcycle with limits", parse_node({"subcycle": LEAF, "limits": [{"max": 1}]})),
-    ("a subcycle with tolerance", parse_node({"subcycle": LEAF, "tolerance": {}})),
+    (
+        "a subcycle with tolerance.locate",
+        parse_node({"subcycle": LEAF, "tolerance": {"hold": ["m.q"], "locate": ["m.q"]}}),
+    ),
+    (
+        "a subcycle with tolerance.reuse_jacobian 'trial'",
+        parse_node({"subcycle": LEAF, "tolerance": {"reuse_jacobian": "trial"}}),
+    ),
     ("a subcycle with group", replace(parse_node({"subcycle": LEAF, "n": 2}), group=("i",))),
-    ("the every node", EveryNode(id="n", child=parse_node(LEAF), period=1.0)),
-    ("the solve node", method_of(NEWTON)),
+    (
+        "an every node with hold 'tendency'",
+        EveryNode(id="n", child=parse_node(LEAF), period=1.0, hold="tendency"),
+    ),
+    (
+        "linsolve 'gmres' of a solve node",
+        method_of({"newton": {}, "linsolve": {"gmres": {"rtol": 1e-6}}}),
+    ),
+    ("newton.inexact", method_of({**NEWTON, "newton": {"inexact": True}})),
+    ("newton.chord 'subcycle'", method_of({**NEWTON, "newton": {"chord": "subcycle"}})),
+    ("ptc.step_limit", method_of({"ptc": {"step_limit": 0.0625}})),
+    (
+        "ptc.step_limit",
+        method_of({**NEWTON, "recover": [{"method": {"ptc": {"step_limit": 1.0}}}]}),
+    ),
+    ("linesearch 'strong_wolfe'", method_of({**NEWTON, "linesearch": "strong_wolfe"})),
+    ("anderson acceleration", method_of({**NEWTON, "anderson": 3})),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
-    ("linsolve 'banded'", parse_node({**ROSENBROCK, "linsolve": "banded"})),
+    ("linsolve 'gmres'", parse_node({**ROSENBROCK, "linsolve": "gmres"})),
     (
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
     ),
-    ("the leaf option frozen", parse_node({**LEAF, "frozen": ["b"]})),
-    ("the leaf option freeze", parse_node({**LEAF, "freeze": ["o"]})),
     (
         "domain.check_stages of a method that is not a Rosenbrock method",
         parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
-    ),
-    (
-        "clipping to the domain at a fixed step",
-        parse_node({**LEAF, "domain": {"nonnegative": "all", "on_violation": "clip"}}),
     ),
 ]
 
@@ -965,7 +983,6 @@ def test_the_increment_of_an_array_is_not_supported():
 @pytest.mark.parametrize(
     ("construct", "settings"),
     [
-        ("step.limits", {"step": MacroStep(limits=(MaximumLimit(1.0),))}),
         ("restart files", {"restart": Restart(path="r")}),
         ("output streams", {"output": STREAMED}),
     ],

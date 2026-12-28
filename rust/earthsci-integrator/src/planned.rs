@@ -129,6 +129,9 @@ fn native_options(
 #[derive(Clone, Copy)]
 enum PlanFiles<'a> {
     Dir(&'a Path, &'a ArraySlots),
+    /// The plan of the components that are not lifted, in the directory of
+    /// the plan with the lift (spec/plan.md §7.8).
+    Host(&'a Path, &'a ArraySlots),
     Memory(&'a BTreeMap<String, Vec<u8>>, &'a ArraySlots),
 }
 
@@ -150,10 +153,6 @@ static NO_ARRAY_SLOTS: ArraySlots = ArraySlots {
     names: BTreeSet::new(),
     fields: Vec::new(),
 };
-
-/// Only arrays the integrator binds itself need slots in a lifted plan.
-static NO_HOST_SLOTS: std::sync::LazyLock<ArraySlots> =
-    std::sync::LazyLock::new(|| named_slots::<&str>([]));
 
 impl ArraySlots {
     /// These slots plus the integrator's own names and field patterns.
@@ -256,21 +255,40 @@ impl<'a> PlanFiles<'a> {
     fn with_slots(self, slots: &'a ArraySlots) -> Self {
         match self {
             Self::Dir(dir, _) => Self::Dir(dir, slots),
+            Self::Host(dir, _) => Self::Host(dir, slots),
             Self::Memory(files, _) => Self::Memory(files, slots),
         }
     }
 
     fn slots(self) -> &'a ArraySlots {
         match self {
-            Self::Dir(_, slots) | Self::Memory(_, slots) => slots,
+            Self::Dir(_, slots) | Self::Host(_, slots) | Self::Memory(_, slots) => slots,
+        }
+    }
+
+    /// The file on disk of the plan file at `rel`; `None` in memory.
+    fn file(&self, rel: &str) -> Option<std::path::PathBuf> {
+        match self {
+            PlanFiles::Dir(d, _) => Some(d.join(rel)),
+            PlanFiles::Host(d, _) => {
+                Some(d.join(earthsci_integrator_planner::lift::host_path(rel)))
+            }
+            PlanFiles::Memory(..) => None,
         }
     }
 
     /// The text of the plan file at `rel`.
     fn read(&self, rel: &str) -> Result<String, String> {
         match self {
-            PlanFiles::Dir(d, _) => std::fs::read_to_string(d.join(rel))
-                .map_err(|e| format!("{}: {e}", d.join(rel).display())),
+            PlanFiles::Host(d, _) if rel == "plan.json" => {
+                let text = PlanFiles::Dir(d, &NO_ARRAY_SLOTS).read(rel)?;
+                let plan: Value = serde_json::from_str(&text).map_err(|e| format!("{rel}: {e}"))?;
+                Ok(plan["lifts"][0]["host"].to_string())
+            }
+            PlanFiles::Dir(..) | PlanFiles::Host(..) => {
+                let file = self.file(rel).expect("a plan on disk");
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))
+            }
             PlanFiles::Memory(m, _) => {
                 let b = m
                     .get(rel)
@@ -284,11 +302,11 @@ impl<'a> PlanFiles<'a> {
     /// against: that of its file. A plan held in memory has none.
     fn base_path(&self, rel: &str) -> Option<std::path::PathBuf> {
         match self {
-            PlanFiles::Dir(d, _) => Some(match d.join(rel).parent() {
+            PlanFiles::Memory(..) => None,
+            _ => Some(match self.file(rel)?.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
                 _ => std::path::PathBuf::from("."),
             }),
-            PlanFiles::Memory(..) => None,
         }
     }
 }
@@ -1115,19 +1133,42 @@ impl PartialEq for LiveParams {
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct ParamContext(Vec<LiveParams>);
 
+/// A column keeps its forcing sets between visits without keeping its
+/// parameters live on the thread while other columns run.
+pub(crate) struct ParamCache<'p> {
+    p: &'p [f64],
+    shared: Arc<ScopeShared>,
+}
+
+impl<'p> ParamCache<'p> {
+    pub(crate) fn new(p: &'p [f64], arrays: bool) -> Self {
+        Self {
+            p,
+            shared: Arc::new(ScopeShared {
+                buffers: arrays.then(BindingBuffers::default),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub(crate) fn enter(&self) -> ParamScope<'p> {
+        ParamScope::activate(self.p, Arc::clone(&self.shared))
+    }
+}
+
 impl<'p> ParamScope<'p> {
     /// The scope of the parameters `p`, with thread-local binding buffers.
     #[cfg(test)]
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
-        Self::enter_sharing(p, Some(ScopeShared::default()))
+        Self::activate(p, Arc::default())
     }
 
     /// The scope of a held vector's values, for a reverse pass over steps
     /// recorded at it: its fields are those the forward steps read.
     pub(crate) fn enter_held(held: &'p Arc<HeldParams>) -> ParamScope<'p> {
-        Self::enter_sharing(
+        Self::activate(
             held.as_slice(),
-            Some(ScopeShared {
+            Arc::new(ScopeShared {
                 held: Arc::clone(held),
                 ..Default::default()
             }),
@@ -1157,23 +1198,17 @@ impl<'p> ParamScope<'p> {
     /// has no field and the scope's forcing sets are not used; an adjoint's
     /// tape still holds the vector once for the scope's steps.
     pub(crate) fn enter_with_binding_buffers(p: &'p [f64], arrays: bool) -> ParamScope<'p> {
-        Self::enter_sharing(
-            p,
-            Some(ScopeShared {
-                buffers: arrays.then(BindingBuffers::default),
-                ..Default::default()
-            }),
-        )
+        Self::activate(p, ParamCache::new(p, arrays).shared)
     }
 
-    fn enter_sharing(p: &'p [f64], shared: Option<ScopeShared>) -> ParamScope<'p> {
+    fn activate(p: &'p [f64], shared: Arc<ScopeShared>) -> ParamScope<'p> {
         #[cfg(debug_assertions)]
         let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
         ParamScope::push(
             vec![LiveParams {
                 at: (p.as_ptr() as usize, p.len()),
                 id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                shared: shared.map(Arc::new),
+                shared: Some(shared),
                 #[cfg(debug_assertions)]
                 origin: Arc::clone(&origin),
             }],
@@ -1206,6 +1241,11 @@ impl<'p> ParamScope<'p> {
 }
 
 impl ParamContext {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Enters, on a thread started inside a [`std::thread::scope`] of the
     /// thread that took it, that thread's scopes. Sound only there: the
     /// scoped thread ends before the scopes copied (and the borrows of
@@ -5686,6 +5726,16 @@ pub struct LoadedPlan<T: Scalar> {
     pub passes: PassTally,
 }
 
+/// The documents of values the other side of a lift takes, by path
+/// (spec/plan.md §7.8).
+pub(crate) type Crossings = BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>;
+
+/// One side of a lifted plan, with the documents it evaluates for the other.
+pub(crate) struct LoadedSide<T: Scalar> {
+    pub(crate) plan: LoadedPlan<T>,
+    pub(crate) crossings: Crossings,
+}
+
 /// A loaded plan's initial state with other `default`s of its variables
 /// (D218): EarthSciAST's initial state of the initial-state document, or
 /// in a plan without one of the first operator's right-hand-side document
@@ -5985,7 +6035,7 @@ pub fn load_plan<T: Scalar>(dir: &Path) -> Result<LoadedPlan<T>, Error> {
 /// (increment parameters, gradient fields, held arrays), and setting one is
 /// refused (D309): see [`load_plan_with_array_inputs`].
 pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None)
+    load_plan_from(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data)
 }
 
 /// [`load_plan_with`], the documents reading the array parameters `names`
@@ -6005,7 +6055,7 @@ pub fn load_plan_with_array_inputs<T: Scalar, S: AsRef<str>>(
     names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
     let slots = named_slots(names);
-    load_plan_from(PlanFiles::Dir(dir, &slots), data, None)
+    load_plan_from(PlanFiles::Dir(dir, &slots), data)
 }
 
 /// The array slots of the host's `names` (D265).
@@ -6053,7 +6103,7 @@ pub fn load_plan_files_with<T: Scalar>(
     files: &BTreeMap<String, Vec<u8>>,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_from(PlanFiles::Memory(files, &NO_ARRAY_SLOTS), data, None)
+    load_plan_from(PlanFiles::Memory(files, &NO_ARRAY_SLOTS), data)
 }
 
 /// [`load_plan_files`] with the documents reading the array parameters
@@ -6074,7 +6124,7 @@ pub fn load_plan_files_with_array_inputs_and_options<T: Scalar, S: AsRef<str>>(
     names: impl IntoIterator<Item = S>,
 ) -> Result<LoadedPlan<T>, Error> {
     let slots = named_slots(names);
-    load_plan_from(PlanFiles::Memory(files, &slots), data, None)
+    load_plan_from(PlanFiles::Memory(files, &slots), data)
 }
 
 /// The gridded fields a run differentiates (spec/adjoint.md §6.3, D279):
@@ -6147,6 +6197,29 @@ impl GradientFields {
 /// Each state's extents and its values, column-major.
 pub(crate) type StateValues = BTreeMap<String, (Vec<usize>, Vec<f64>)>;
 
+/// The plan's `output`, refused where this build cannot write its streams.
+pub(crate) fn planned_output(
+    plan: &Value,
+    in_memory: bool,
+) -> Result<Option<earthsci_integrator_planner::output::Output>, Error> {
+    let Some(v) = plan.get("output") else {
+        return Ok(None);
+    };
+    let output = serde_json::from_value(v.clone())
+        .map_err(|e| Error::Config(format!("plan output: {e}")))?;
+    if !cfg!(all(feature = "zarr-output", not(target_arch = "wasm32"))) {
+        return Err(Error::Unimplemented(
+            "planned Zarr sinks require the native zarr-output feature".into(),
+        ));
+    }
+    if in_memory {
+        return Err(Error::Unimplemented(
+            "planned Zarr sinks require loading from the filesystem".into(),
+        ));
+    }
+    Ok(Some(output))
+}
+
 /// Where a lifted plan is read from ([`crate::lifted`]).
 #[derive(Clone, Copy)]
 pub(crate) enum LiftedFiles<'a> {
@@ -6157,8 +6230,8 @@ pub(crate) enum LiftedFiles<'a> {
 impl<'a> LiftedFiles<'a> {
     fn files(self) -> PlanFiles<'a> {
         match self {
-            Self::Dir(dir) => PlanFiles::Dir(dir, &NO_HOST_SLOTS),
-            Self::Memory(files) => PlanFiles::Memory(files, &NO_HOST_SLOTS),
+            Self::Dir(dir) => PlanFiles::Dir(dir, &NO_ARRAY_SLOTS),
+            Self::Memory(files) => PlanFiles::Memory(files, &NO_ARRAY_SLOTS),
         }
     }
 
@@ -6168,13 +6241,74 @@ impl<'a> LiftedFiles<'a> {
     }
 
     /// The one cell a lifted plan describes (spec/plan.md §7.8), its array
-    /// parameters `arrays` held in the parameter vector.
+    /// parameters `arrays` held in the parameter vector, with its documents
+    /// `crossings`.
     pub(crate) fn cell<T: Scalar>(
         self,
         data: &DataOptions,
         arrays: &[String],
-    ) -> Result<LoadedPlan<T>, Error> {
-        load_plan_from(self.files(), data, Some(arrays))
+        crossings: &[String],
+    ) -> Result<LoadedSide<T>, Error> {
+        let part = Part {
+            lifts: true,
+            arrays,
+            crossings,
+        };
+        load_side(self.files(), data, Some(part))
+    }
+
+    /// The plan of the components that are not lifted, as [`cell`](Self::cell).
+    pub(crate) fn host<T: Scalar>(
+        self,
+        data: &DataOptions,
+        arrays: &[String],
+        crossings: &[String],
+    ) -> Result<LoadedSide<T>, Error> {
+        let part = Some(Part {
+            lifts: false,
+            arrays,
+            crossings,
+        });
+        let all = match self {
+            Self::Dir(dir) => return load_side(PlanFiles::Host(dir, &NO_ARRAY_SLOTS), data, part),
+            Self::Memory(all) => all,
+        };
+        let prefix = earthsci_integrator_planner::lift::HOST_DOCUMENTS;
+        let own = all.iter().filter_map(|(path, bytes)| {
+            Some((
+                format!("derived/{}", path.strip_prefix(prefix)?),
+                bytes.clone(),
+            ))
+        });
+        let mut files: BTreeMap<String, Vec<u8>> = own.collect();
+        let plan = self.plan()?["lifts"][0]["host"].to_string();
+        files.insert("plan.json".into(), plan.into_bytes());
+        load_side(PlanFiles::Memory(&files, &NO_ARRAY_SLOTS), data, part)
+    }
+
+    /// The extents of the frozen states a document declares, by name.
+    pub(crate) fn frozen_extents(self, rel: &str) -> Result<BTreeMap<String, Vec<usize>>, Error> {
+        let bad = |m: String| Error::Config(format!("{rel}: {m}"));
+        let text = self.files().read(rel).map_err(Error::Config)?;
+        let doc: Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+        let component = earthsci_integrator_planner::derived::FROZEN_COMPONENT;
+        let variables = doc["models"][component]["variables"].as_object();
+        variables
+            .into_iter()
+            .flatten()
+            .map(|(name, v)| {
+                let sets = v["shape"].as_array().into_iter().flatten();
+                let extent = |s: &Value| {
+                    let size = &doc["index_sets"][s.as_str().unwrap_or_default()]["size"];
+                    let size = size.as_u64().map(|n| n as usize);
+                    size.ok_or_else(|| bad(format!("{name}: the index set {s} has no size")))
+                };
+                Ok((
+                    format!("{component}.{name}"),
+                    sets.map(extent).collect::<Result<_, _>>()?,
+                ))
+            })
+            .collect()
     }
 
     /// The values of a document's states' right-hand sides at the time `t`,
@@ -6266,13 +6400,31 @@ fn check_plan_entries(entries: &serde_json::Map<String, Value>) -> Result<(), Er
     }
 }
 
-/// Loads a plan; with `cell`, the one cell of a lifted plan, holding the
-/// array parameters named in the parameter vector.
+/// One side of a lifted plan (spec/plan.md §7.8).
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    /// Whether its plan is the one that holds the entry `lifts`.
+    lifts: bool,
+    /// The array parameters to hold in the parameter vector.
+    arrays: &'a [String],
+    /// The documents of values the other side takes.
+    crossings: &'a [String],
+}
+
+/// Loads a plan, or with `part` one side of a lifted plan.
 fn load_plan_from<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
-    cell: Option<&[String]>,
 ) -> Result<LoadedPlan<T>, Error> {
+    load_side(src, data, None).map(|side| side.plan)
+}
+
+/// [`load_plan_from`] of one side of a lifted plan.
+fn load_side<T: Scalar>(
+    src: PlanFiles<'_>,
+    data: &DataOptions,
+    part: Option<Part<'_>>,
+) -> Result<LoadedSide<T>, Error> {
     if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() {
         return Err(Error::Unimplemented(format!(
             "state scalar {}: {}",
@@ -6280,7 +6432,7 @@ fn load_plan_from<T: Scalar>(
             crate::F64_ONLY
         )));
     }
-    load_plan_impl(src, data, cell, check_plan_precision)
+    load_plan_impl(src, data, part, check_plan_precision)
 }
 
 #[cfg(feature = "field-work-test")]
@@ -6289,15 +6441,16 @@ pub fn load_field_work_plan<T: Scalar>(
     dir: &Path,
     data: &DataOptions,
 ) -> Result<LoadedPlan<T>, Error> {
-    load_plan_impl(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None, |_| Ok(()))
+    let side = load_plan_impl(PlanFiles::Dir(dir, &NO_ARRAY_SLOTS), data, None, |_| Ok(()))?;
+    Ok(side.plan)
 }
 
 fn load_plan_impl<T: Scalar>(
     src: PlanFiles<'_>,
     data: &DataOptions,
-    cell: Option<&[String]>,
+    part: Option<Part<'_>>,
     check_precision: fn(&Value) -> Result<(), Error>,
-) -> Result<LoadedPlan<T>, Error> {
+) -> Result<LoadedSide<T>, Error> {
     let cfg = |m: String| Error::Config(m);
     let text = src.read("plan.json").map_err(cfg)?;
     let plan: Value = serde_json::from_str(&text).map_err(|e| cfg(format!("plan.json: {e}")))?;
@@ -6308,12 +6461,17 @@ fn load_plan_impl<T: Scalar>(
     if version == Some(crate::SPEC_VERSION) && entries.contains_key("lifts") {
         return Err(cfg("plan.json: lifts requires esm_integrator 0.2.0".into()));
     }
-    if cell.is_none() && (version == Some(LIFTS_VERSION) || plan.get("lifts").is_some()) {
+    let lifts = part.is_some_and(|p| p.lifts);
+    if !lifts && (version == Some(LIFTS_VERSION) || plan.get("lifts").is_some()) {
         return Err(cfg(
             "plan.json: the plan describes one cell of a lifted component (its entry lifts, spec/plan.md §7.8): load it with earthsci_integrator::lifted".into(),
         ));
     }
-    let expected = cell.map_or(crate::SPEC_VERSION, |_| LIFTS_VERSION);
+    let expected = if lifts {
+        LIFTS_VERSION
+    } else {
+        crate::SPEC_VERSION
+    };
     if version != Some(expected) {
         return Err(cfg(format!(
             "plan.json: esm_integrator {} is not {expected}",
@@ -6326,20 +6484,12 @@ fn load_plan_impl<T: Scalar>(
         (Some(a), Some(b)) => (a, b),
         _ => return Err(cfg("plan.json: no time interval".into())),
     };
-    let output: Option<earthsci_integrator_planner::output::Output> = plan
-        .get("output")
-        .map(|v| serde_json::from_value(v.clone()).map_err(|e| cfg(format!("plan output: {e}"))))
-        .transpose()?;
-    if output.is_some() && !cfg!(all(feature = "zarr-output", not(target_arch = "wasm32"))) {
-        return Err(Error::Unimplemented(
-            "planned Zarr sinks require the native zarr-output feature".into(),
-        ));
-    }
-    if output.is_some() && matches!(src, PlanFiles::Memory(..)) {
-        return Err(Error::Unimplemented(
-            "planned Zarr sinks require loading from the filesystem".into(),
-        ));
-    }
+    // The streams of a lifted plan hold the whole field, not a cell's states:
+    // `lifted` opens them (spec/plan.md §7.8).
+    let output = match lifts {
+        true => None,
+        false => planned_output(&plan, matches!(src, PlanFiles::Memory(..)))?,
+    };
     let schedule = Node::parse_schedule(&plan["schedule"])?.root;
     let mut increment_params = BTreeSet::new();
     schedule.increment_parameters(&mut increment_params);
@@ -6352,7 +6502,8 @@ fn load_plan_impl<T: Scalar>(
     let mut fields = GradientFields::new(data, output.as_ref());
     // A cell's array inputs are held the same way: each cell has its own
     // parameter vector (spec/plan.md §7.8).
-    fields.patterns.extend(cell.into_iter().flatten().cloned());
+    let arrays = part.map_or(&[][..], |p| p.arrays);
+    fields.patterns.extend(arrays.iter().cloned());
     // The increment parameters are slots: the schedule sets them (D218). So
     // are the gridded fields: the parameter vector holds them.
     let host_slots = src.slots();
@@ -6860,6 +7011,12 @@ fn load_plan_impl<T: Scalar>(
             .map_err(|e| refuse(&h.node, &h.document, e))?;
         aux_programs.insert(h.document.as_str(), prog);
     }
+    for path in part.map_or(&[][..], |p| p.crossings) {
+        let prog = files
+            .build_slot_program(path, tspan, &forcing, &mut slots)
+            .map_err(|e| refuse(path, path, e))?;
+        aux_programs.insert(path.as_str(), prog);
+    }
     let mut invariant_programs = BTreeMap::new();
     for (op, (_, path)) in &invariant_docs {
         let prog = files
@@ -7002,11 +7159,11 @@ fn load_plan_impl<T: Scalar>(
     let timeline = if forcing.is_empty() {
         Arc::new(ForcingTimeline::empty(tspan.0).with_call_sizes(data.call_sizes.clone()))
     } else {
-        let PlanFiles::Dir(dir, _) = src else {
+        if src.file(&m.path).is_none() {
             return Err(cfg(
                 "the plan has forcing, and a plan held in memory cannot read data: load it from its directory".into(),
             ));
-        };
+        }
         let model_path = data.model.as_ref().ok_or_else(|| {
             cfg("the plan has forcing, so building it needs its model (DataOptions::model, the plan's inputs.model)".into())
         })?;
@@ -7022,7 +7179,15 @@ fn load_plan_impl<T: Scalar>(
                 model_path.display()
             )));
         }
-        let md = ModelData::load(model_path).map_err(cfg)?;
+        // Both sides of a recorded lift were planned from the model with its
+        // lifts recorded.
+        let recorded = lifts || matches!(src, PlanFiles::Host(..));
+        let md = if recorded {
+            ModelData::load_recording_lifts(model_path)
+        } else {
+            ModelData::load(model_path)
+        };
+        let md = md.map_err(cfg)?;
         // Data that only an `ic` equation reads has no operator slot; the
         // initial condition's documents (D287) take its buffer at t0: every
         // data-fed parameter the `ic` equations read, whichever products the
@@ -7068,7 +7233,13 @@ fn load_plan_impl<T: Scalar>(
             // initial-state document with the providers of the parameters
             // it reads, permuted into canonical order.
             let prob = md
-                .derived_problem(&dir.join(path), &started_by, tspan, data, &files.builds)
+                .derived_problem(
+                    &src.file(path).expect("a plan on disk"),
+                    &started_by,
+                    tspan,
+                    data,
+                    &files.builds,
+                )
                 .map_err(|e| cfg(format!("the data: {e}")))?;
             m.u0 = initial_state(&prob, &m.dofs)
                 .map_err(|e| cfg(format!("the initial state with data: {e}")))?;
@@ -7175,7 +7346,9 @@ fn load_plan_impl<T: Scalar>(
     // plan's own is taken from.
     let initial_path = initial_path.as_ref().unwrap_or(&m.path);
     let (path, text) = match src {
-        PlanFiles::Dir(dir, _) => (dir.join(initial_path), None),
+        PlanFiles::Dir(..) | PlanFiles::Host(..) => {
+            (src.file(initial_path).expect("a plan on disk"), None)
+        }
         PlanFiles::Memory(files, _) => (
             std::path::PathBuf::from(initial_path),
             files.get(initial_path).map(|b| Arc::from(b.as_slice())),
@@ -7990,6 +8163,28 @@ fn load_plan_impl<T: Scalar>(
             limits.insert(o.clone(), Arc::new(f));
         }
     }
+    // §7.8: the documents of values the other side of a lift takes, each a
+    // document of observeds as a map document is.
+    let mut crossings = Crossings::new();
+    for path in part.map_or(&[][..], |p| p.crossings) {
+        let f = PlannedFrozen::load(
+            &files,
+            tspan,
+            path,
+            &Value::Null,
+            &m.dofs,
+            &m.params,
+            &forcing,
+            &timeline,
+            &[],
+            path,
+            None,
+            aux_programs.remove(path.as_str()),
+            &[],
+            None,
+        )?;
+        crossings.insert(path.clone(), Arc::new(f));
+    }
     if let Some(output) = &output {
         crate::output::validate(output, tspan, &m.shapes, &m.sizes)?;
     }
@@ -8132,7 +8327,7 @@ fn load_plan_impl<T: Scalar>(
         }
         timeline.name_array_inputs(names.clone(), declared.clone());
     }
-    Ok(LoadedPlan {
+    let plan = LoadedPlan {
         problem,
         run_config,
         tspan,
@@ -8140,7 +8335,8 @@ fn load_plan_impl<T: Scalar>(
         timeline,
         initial,
         passes: files.builds.tally(),
-    })
+    };
+    Ok(LoadedSide { plan, crossings })
 }
 
 /// Gives every leaf of the resolved schedule `node` its partition from the
@@ -8592,13 +8788,19 @@ impl PlannedFrozen {
                 Some(jac)
             }
         };
-        let names: Vec<String> = entry["frozen"]
+        let mut names: Vec<String> = entry["frozen"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
+        // A document that belongs to no operator has no entry to name them.
+        if entry.is_null() {
+            names = (1..=fdofs.len())
+                .map(earthsci_integrator_planner::algebraic::frozen_state)
+                .collect();
+        }
         if names.len() != fdofs.len() {
             return Err(refuse(
                 name,
@@ -11192,7 +11394,8 @@ mod tests {
         // One program each for the residual, frozen observeds, and combined document.
         assert_eq!(RELAX_CELL_BUILDS.with(std::cell::Cell::get) - before, 3);
 
-        // Resuming the kernel's completed passes must not resolve slots again.
+        // Each group's node resolves its slots once, for every run of it, and
+        // resuming the kernel's completed passes does not resolve them again.
         use crate::algebraic::RELAX_SLOT_BUILDS;
         use crate::schedule::NodeRounds;
         spec.set_threads(1);
@@ -11205,11 +11408,12 @@ mod tests {
                 .unwrap();
             RELAX_SLOT_BUILDS.get()
         };
-        let alone = builds(NodeRounds::Off);
-        assert!(alone > 0);
+        let parts = 4 * groups.len();
+        assert_eq!(builds(NodeRounds::Off), parts);
+        assert_eq!(builds(NodeRounds::Off), 0);
         use std::sync::atomic::Ordering::Relaxed;
         let before = crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
-        assert_eq!(builds(NodeRounds::Direct), alone);
+        assert_eq!(builds(NodeRounds::Direct), 0);
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 

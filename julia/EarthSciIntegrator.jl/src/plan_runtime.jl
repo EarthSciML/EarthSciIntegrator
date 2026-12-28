@@ -720,6 +720,15 @@ end
 function frozen_observeds_flat(flat)
     terms = [EarthSciAST.TermOrigin(; component = FROZEN_COMPONENT)]
     flat, _, _ = EarthSciAST._select_flat(flat, :all, terms)
+    return live_definitions_flat(flat)
+end
+
+"""Whether a node of `expr` has its `id` in `ids`."""
+has_node_id(expr, ids) = (expr isa OpExpr && expr.id !== nothing && expr.id in ids) ||
+    any(x -> has_node_id(x, ids), EarthSciAST.child_exprs(expr))
+
+"""`flat` without the definitions that none of its other equations and initial conditions reads, directly or through definitions."""
+function live_definitions_flat(flat)
     # EarthSciAST 0.20's selection treats indexed definitions as roots. Follow
     # those definitions only when a retained equation actually reads them.
     equations = EarthSciAST._tpl_augmented_equations(flat.equations, flat.template_registry)
@@ -731,7 +740,11 @@ function frozen_observeds_flat(flat)
     defs = Dict{String, Vector{ASTExpr}}()
     # Arrayed definitions can be filed as states in the flattened system.
     names = [defined_name(eq.lhs) for eq in flat.equations]
+    # The definition that produces a derived index set sizes every array on it,
+    # though no expression reads it by name.
+    producers = Set{String}(x.from_faq for x in values(flat.index_sets) if x.from_faq !== nothing)
     for (eq, n) in zip(equations, names)
+        n === nothing || isempty(producers) || !has_node_id(eq.rhs, producers) || push!(roots, n)
         if n === nothing
             union!(roots, EarthSciAST.free_variables(eq.lhs), EarthSciAST.free_variables(eq.rhs))
         else
@@ -1785,11 +1798,16 @@ struct TrialHolds
 end
 
 """
-Run `f` as one step-doubling trial holding the observeds `names` (D209),
-those of `preset` at the values given there (spec/methods.md §18.6, D212).
+The holds of a new step-doubling trial, of the observeds `names` (D209),
+those of `preset` at the values given there (spec/methods.md §18.6, D212);
+`nothing` without names.
 """
-with_trial_holds(f, names, preset = Dict{String, LocatedPreset}()) = isempty(names) ? f() :
-    task_local_storage(f, :esi_trial_holds, TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}(), preset))
+trial_holds(names, preset = Dict{String, LocatedPreset}()) = isempty(names) ? nothing :
+    TrialHolds(Set{String}(names), IdDict{HeldInputs, Vector{Vector{Float64}}}(), preset)
+
+"""Run `f` in the trial that holds `holds` ([`trial_holds`](@ref))."""
+with_trial_holds(f, ::Nothing) = f()
+with_trial_holds(f, holds::TrialHolds) = task_local_storage(f, :esi_trial_holds, holds)
 
 """
 The held values of `h` at a step's start: `sample()` outside a trial; inside

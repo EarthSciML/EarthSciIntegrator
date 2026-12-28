@@ -14,16 +14,22 @@ from pathlib import Path
 import pytest
 
 from earthsci_integrator import ConfigError, UnsupportedError, load_plan
+from earthsci_integrator.kernels.linear import DIRECT_SOLVERS
 from earthsci_integrator.parse_schedule import require_supported, schema_problem
-from earthsci_integrator.plan import load_plan_files
+from earthsci_integrator.plan import KNOWN_ENTRIES, load_plan_files
+from earthsci_integrator.program.linearization import SOLVE_LINSOLVES
 from earthsci_integrator.schedule import (
     Control,
     CoupledNode,
+    EveryNode,
     ImexPartition,
     LeafNode,
     MapNode,
+    Newton,
     PrecisionRoles,
+    PseudoTransient,
     SequenceNode,
+    SolveNode,
     StepOptions,
     StrangNode,
     SubcycleNode,
@@ -116,25 +122,33 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     def runs(node):
         match node:
             case LeafNode():
-                clips = node.domain.on_violation == "clip" and not node.is_adaptive
                 stages = node.domain.check_stages and tableau(node.alg).family != "rosenbrock"
-                bounded = node.domain.nonnegative and (clips or stages)
-                extras = node.frozen or node.freeze or bounded
+                bounded = node.domain.nonnegative and stages
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
                 direct = node.linsolve is None or (
-                    node.linsolve.kind in ("dense_lu", "block_lu") and node.jacobian == "symbolic"
+                    node.linsolve.kind in DIRECT_SOLVERS and node.jacobian == "symbolic"
                 )
                 double = config.precision[node.id] == PrecisionRoles()
-                return direct and double and not scoped and not extras
+                return direct and double and not scoped and not bounded
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
-                return node.n is not None and not node.group and node.tolerance is None
+                tolerance = node.tolerance
+                located = tolerance is not None and tolerance.locate
+                return not node.group and not located
+            case EveryNode():
+                return node.hold == "none"
+            case SolveNode():
+                iteration, linsolve = node.method.iteration, node.method.linsolve
+                exact = not (isinstance(iteration, Newton) and iteration.inexact)
+                if isinstance(iteration, PseudoTransient) and iteration.step_limit:
+                    return False
+                return exact and (linsolve is None or linsolve.kind in SOLVE_LINSOLVES)
             case _:
                 return False
 
     stopped = [node.id for node in walk(config.schedule) if not runs(node)]
-    if not stopped and not (config.step.limits or config.output or config.restart):
+    if not stopped and not (config.output or config.restart):
         require_supported(config)
         return
     with pytest.raises(UnsupportedError) as error:
@@ -142,20 +156,17 @@ def test_what_can_run_and_what_stops_the_rest(directory):
     assert error.value.node == (stopped[0] if stopped else None)
 
 
-def test_loading_stops_at_the_operators_of_a_plan_that_can_run():
-    outcomes = set()
+def test_loading_refuses_a_plan_that_cannot_run_before_reading_its_documents():
+    refused = 0
     for directory in GOLDENS:
-        with pytest.raises(UnsupportedError) as error:
-            load_plan(directory)
         try:
             require_supported(load_plan_files(directory).config)
         except UnsupportedError as refusal:
+            with pytest.raises(UnsupportedError) as error:
+                load_plan(directory)
             assert error.value.construct == refusal.construct
-            outcomes.add("refused")
-        else:
-            assert error.value.construct == "building the operators of a plan"
-            outcomes.add("can run")
-    assert outcomes == {"refused", "can run"}
+            refused += 1
+    assert 0 < refused < len(GOLDENS)
 
 
 def first_document(plan):
@@ -191,6 +202,29 @@ def test_another_version_of_the_specification_is_refused(plan):
         load_plan_files(plan)
 
 
+def test_an_entry_that_is_not_known_is_refused_by_name(plan):
+    edit(plan, lambda raw: raw.update(novelty={}))
+    with pytest.raises(ConfigError, match=r"plan_entry_unknown: .*'novelty'"):
+        load_plan_files(plan)
+    edit(plan, lambda raw: raw.update(esm_integrator="0.2.0"))
+    with pytest.raises(ConfigError, match="version_unsupported"):
+        load_plan_files(plan)
+
+
+def test_the_known_entries_are_those_of_the_schema():
+    schema = PLANS.parents[2] / "spec" / "schemas" / "plan.schema.json"
+    assert set(json.loads(schema.read_text())["properties"]) == KNOWN_ENTRIES
+
+
+def test_a_plan_that_writes_gradients_by_data_is_refused(plan):
+    stores = {"Wind": {"path": "Wind.zarr", "parameters": ["A.w"]}}
+    entry = {"path": "/data/gradients", "time_units": "seconds since 1970-01-01", "stores": stores}
+    edit(plan, lambda raw: raw.update(gradient_output=entry))
+    load_plan_files(plan)
+    with pytest.raises(UnsupportedError, match="gradient_output"):
+        load_plan(plan)
+
+
 def test_an_empty_interval_is_refused(plan):
     edit(plan, lambda raw: raw["time"].update(end=raw["time"]["start"]))
     with pytest.raises(ConfigError, match="interval"):
@@ -218,7 +252,9 @@ def test_a_plan_outside_its_schema_is_refused(tmp_path, name):
         assert defect is not None
         assert defect.split(": ", 2)[1] == INVALID[name]["keyword"]
         return
-    with pytest.raises(ConfigError, match=r"plan\.json does not fit its schema"):
+    unknown = raw.keys() - KNOWN_ENTRIES
+    message = "plan_entry_unknown" if unknown else r"plan\.json does not fit its schema"
+    with pytest.raises(ConfigError, match=message):
         load_plan_files(tmp_path)
 
 
