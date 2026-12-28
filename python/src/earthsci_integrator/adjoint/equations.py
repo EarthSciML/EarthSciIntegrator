@@ -11,13 +11,8 @@ import numpy as np
 
 from ..kernels.explicit import first_failed
 from ..numerics import call_operator
-from ..operators.interface import (
-    AdjointOperator,
-    DocumentFault,
-    Evaluation,
-    Forcing,
-    no_document_fault,
-)
+from ..operators.interface import AdjointOperator, DocumentFault, Evaluation, no_document_fault
+from ..program.forcing import ForcingEpochs
 
 
 class Cotangents(NamedTuple):
@@ -46,7 +41,7 @@ class AdjointEquations:
     """A model state. No operator reads what it holds outside the leaf's states."""
     p: jax.Array
     """The parameters of the run."""
-    forcing: Forcing
+    forcing: ForcingEpochs
     wants_p: bool
     """Whether the derivative with respect to the parameters is asked for. If not, it is
     zero."""
@@ -70,7 +65,7 @@ class AdjointEquations:
 
         Without `of_state` the one with respect to the state is not formed, and is zero.
         """
-        arguments = self.place(u), self.p, t, self.forcing
+        arguments = self.place(u), self.p, *self.forcing.at(t)
         return self._sum(
             lambda op, part: call_operator(op.vjp_u, *arguments, w[part]) if of_state else None,
             lambda op, part: call_operator(op.vjp_p, *arguments, w[part]),
@@ -81,7 +76,7 @@ class AdjointEquations:
 
         Each row of `mu` and of `v` covers the leaf's states, `u` among them.
         """
-        arguments = self.place(u), self.p, t, self.forcing
+        arguments = self.place(u), self.p, *self.forcing.at(t)
         whole = jnp.zeros((v.shape[0], self.model.size), v.dtype).at[:, self.states].set(v)
         return self._sum(
             lambda op, part: (
@@ -92,7 +87,7 @@ class AdjointEquations:
 
     def of_time_derivative(self, u: jax.Array, t: jax.Array, w: jax.Array) -> Cotangents:
         """Return the gradient of the product of `w` with the partial time derivative."""
-        arguments = self.place(u), self.p, t, self.forcing
+        arguments = self.place(u), self.p, *self.forcing.at(t)
         return self._sum(
             lambda op, part: (
                 call_operator(op.ft_vjp_u, *arguments, w[part]) if op.depends_on_t else None
