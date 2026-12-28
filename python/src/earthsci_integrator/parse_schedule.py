@@ -941,9 +941,10 @@ def _output(raw: Json) -> Output:
 
 
 def _low_precision(node: LeafNode | SplitExplicitNode, config: RunConfig) -> bool:
+    operators = node.evaluated if isinstance(node, LeafNode) else node.operators
     return any(
         config.precision.get(name, PrecisionRoles()) != PrecisionRoles()
-        for name in ("default", node.id, *node.operators)
+        for name in ("default", node.id, *operators)
     )
 
 
@@ -955,10 +956,23 @@ _NOT_SUPPORTED: tuple[
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
     (CoupledNode, "the coupled node", lambda node, _: True),
-    (SubcycleNode, "a subcycle with limits", lambda node, _: bool(node.limits)),
-    (SubcycleNode, "a subcycle with tolerance", lambda node, _: node.tolerance is not None),
+    (
+        SubcycleNode,
+        "a subcycle with tolerance.locate",
+        lambda node, _: node.tolerance is not None and bool(node.tolerance.locate),
+    ),
+    (
+        SubcycleNode,
+        "a subcycle with tolerance.reuse_jacobian 'trial'",
+        lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
+    ),
+    (
+        SubcycleNode,
+        "an abstol that names a model value",
+        lambda node, _: node.tolerance is not None and names_a_value(node.tolerance.abstol),
+    ),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
-    (EveryNode, "the every node", lambda node, _: True),
+    (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
     (SolveNode, "the solve node", lambda node, _: True),
     (
         LeafNode,
@@ -980,8 +994,6 @@ _NOT_SUPPORTED: tuple[
         "an abstol that names a model value",
         lambda leaf, _: names_a_value(leaf.control.abstol),
     ),
-    (LeafNode, "the leaf option frozen", lambda leaf, _: bool(leaf.frozen)),
-    (LeafNode, "the leaf option freeze", lambda leaf, _: bool(leaf.freeze)),
     (
         LeafNode,
         "domain.check_stages of a method that is not a Rosenbrock method",
@@ -989,15 +1001,6 @@ _NOT_SUPPORTED: tuple[
             bool(leaf.domain.nonnegative)
             and leaf.domain.check_stages
             and tableau(leaf.alg).family != "rosenbrock"
-        ),
-    ),
-    (
-        LeafNode,
-        "clipping to the domain at a fixed step",
-        lambda leaf, _: (
-            bool(leaf.domain.nonnegative)
-            and leaf.domain.on_violation == "clip"
-            and not leaf.is_adaptive
         ),
     ),
     ((LeafNode, SplitExplicitNode), "a precision other than f64", _low_precision),
@@ -1009,7 +1012,6 @@ _NOT_SUPPORTED: tuple[
         )
         for construct, present in UNSUPPORTED_INTEGRALS
     ),
-    (RunConfig, "step.limits", lambda config, _: bool(config.step.limits)),
     (RunConfig, "restart files", lambda config, _: config.restart is not None),
     (RunConfig, "output streams", lambda config, _: bool(config.output and config.output.sinks)),
 )

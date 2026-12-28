@@ -1632,6 +1632,62 @@ fn relax_solve(maxiter: usize) -> Value {
         "warm_start": "previous"})
 }
 
+#[test]
+fn lifted_direct_uses_each_columns_initial_guesses() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::lifted::{load_lifted_plan_files, LiftedSpec};
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut solve = relax_solve(80);
+    solve["warm_start"] = json!("initial");
+    let path = node_inputs("lifted_salts", 8, solve, |v| v);
+    let host = json!({
+        "esm": "2.6.0", "metadata": {"name": "Host"},
+        "index_sets": {"x": {"kind":"interval", "size": 4},
+            "cell": {"kind":"interval", "size": 8}, "salt": {"kind":"interval", "size": 2}},
+        "models": {"Salt": {"ref":"./model.esm", "model":"Salt", "lift_over":["x"]}}
+    });
+    std::fs::write(path.with_file_name("host.esm"), host.to_string()).unwrap();
+    let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    rc["model"] = json!("host.esm");
+    rc["esm_integrator"] = json!("0.2.0");
+    rc["lifts"] = json!("recorded");
+    rc["time"] = json!({"start":0,"duration":1});
+    std::fs::write(&path, rc.to_string()).unwrap();
+    let files = plan(&path, &Options::default(), &AstDiffBands)
+        .unwrap()
+        .files()
+        .unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&[1.0])).unwrap();
+    for c in 0..spec.cells() {
+        let values = json!({"Salt.E": vec![[0.1 * c as f64; 2]; 8]});
+        spec.set(c, values.as_object().unwrap()).unwrap();
+    }
+    spec.spec.set_lanes(8);
+    spec.spec.set_min_lockstep_lanes(2);
+    let bits = |s: &LiftedSpec<f64>| {
+        s.forward()
+            .unwrap()
+            .outputs
+            .last()
+            .unwrap()
+            .1
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    };
+    spec.spec.set_node_rounds(NodeRounds::Off);
+    let want = bits(&spec);
+    assert!(want.as_chunks::<4>().0.iter().any(|v| v[0] != v[1]));
+    spec.spec.set_node_rounds(NodeRounds::Direct);
+    for chunk in [1, 2, 4] {
+        spec.set_chunk(chunk);
+        let before = direct_served();
+        assert_eq!(bits(&spec), want);
+        assert!(direct_served() > before);
+    }
+}
+
 /// The salt boxes' solve by Newton's method.
 fn newton_solve() -> Value {
     json!({"id": "salt_solve", "solve": "salt", "unknowns": ["Salt.E"],

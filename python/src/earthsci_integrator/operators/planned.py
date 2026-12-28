@@ -49,12 +49,26 @@ class Sampler:
         return {name: self.document.take(computed, [self.outputs[name]]) for name in names}
 
 
+@dataclass(frozen=True, eq=False)
+class PlannedLimit:
+    """A step limit of a plan: an observed that a document of its own computes."""
+
+    observed: str
+    values: Sampler
+
+    def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the observed, an array of one element."""
+        made = self.values(u, p, t, forcing)
+        return Evaluation(made.values[self.observed], made.fault)
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class PlannedOperator:
     """A term operator of a plan.
 
-    Its documents take the observeds that the plan holds for it as states. Supply them
-    with given() before evaluating a tendency or derivative.
+    Its documents take the observeds that the plan holds for it as states. The schedule node
+    that calls it must supply all that they read with `given`. Only `sample` evaluates
+    missing observeds at the state of the call.
 
     It has no Jacobian and no time derivative when the plan has no document for them, or
     when no leaf solves linear systems with it.
@@ -78,6 +92,11 @@ class PlannedOperator:
     @cached_property
     def observeds(self) -> tuple[str, ...]:
         return tuple(name for sampler in self.samplers for name in sampler.outputs)
+
+    @property
+    def held(self) -> tuple[str, ...]:
+        """The observeds that a leaf holds for it during each step."""
+        return tuple(self.entry.get("held", ()))
 
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedOperator":
         # A copy keeps the places of the Jacobian's entries, which are found only once.

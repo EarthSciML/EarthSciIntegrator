@@ -2066,6 +2066,25 @@ impl<T: Scalar> Schedule<T> {
         })
     }
 
+    /// The elements of a state of `n` that some solve determines, ascending,
+    /// and per element of the state its place among them
+    /// ([`InitialGuesses::At`]).
+    pub(crate) fn unknowns(&self, n: usize) -> (Vec<usize>, Vec<u32>) {
+        let daes = self.leaves.iter().filter_map(|l| l.dae.as_ref());
+        let solves = self.solves.iter().map(|s| &s.info.dofs);
+        let mut dofs: Vec<usize> = (solves.chain(daes.map(|d| &d.info.dofs)))
+            .flatten()
+            .copied()
+            .collect();
+        dofs.sort_unstable();
+        dofs.dedup();
+        let mut places = vec![u32::MAX; n];
+        for (i, &j) in dofs.iter().enumerate() {
+            places[j] = i as u32;
+        }
+        (dofs, places)
+    }
+
     /// Methods of every leaf, `(id, alg)`.
     pub fn algs(&self) -> Vec<(String, String)> {
         self.leaves
@@ -4141,7 +4160,7 @@ fn has_array_parameters(names: &[String]) -> bool {
 struct ExecSeed<'a, T: Scalar> {
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
-    initial_defaults: Option<&'a [T]>,
+    initial_defaults: Option<InitialGuesses<'a, T>>,
     p: &'a [f64],
     macro_index: usize,
     macro_dt: f64,
@@ -4190,6 +4209,25 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
     }
 }
 
+/// The guesses a run's solves start from: the state it starts with, or its
+/// values at the solves' unknowns alone.
+#[derive(Clone, Copy)]
+pub(crate) enum InitialGuesses<'a, T> {
+    Whole(&'a [T]),
+    /// Per element of the state its place in the values, which every run of a
+    /// plan shares, and the values ([`Schedule::unknowns`]).
+    At(&'a [u32], &'a [T]),
+}
+
+impl<T: Scalar> InitialGuesses<'_, T> {
+    fn at(&self, j: usize) -> f64 {
+        match self {
+            Self::Whole(u) => u[j].to_f64(),
+            Self::At(places, values) => values[places[j] as usize].to_f64(),
+        }
+    }
+}
+
 /// What a sequence's child leaves from its entry ([`Exec::enter_child`]).
 #[derive(Default)]
 struct ChildEntry {
@@ -4213,7 +4251,7 @@ struct Exec<'a, 's, T: Scalar> {
     problem: &'a ToyProblem<T>,
     /// The revised initial state used as the default for algebraic solves
     /// in a resident run.
-    initial_defaults: Option<&'a [T]>,
+    initial_defaults: Option<InitialGuesses<'a, T>>,
     /// The parameters, owned once a map with parameter targets has run in
     /// this macro step (D146).
     p: ExecParams<'a>,
@@ -4339,12 +4377,10 @@ fn run_pooled_group_batch(
     })
 }
 
-/// Refuse changes to the immutable values baked into a document's build.
-pub(crate) fn check_fixed_parameters<T: Scalar>(
+pub(crate) fn fixed_parameters<T: Scalar>(
     problem: &ToyProblem<T>,
-    p: &[f64],
-) -> Result<(), Error> {
-    let fixed = problem
+) -> impl Iterator<Item = (&str, &[(usize, f64, String)])> {
+    problem
         .operators
         .iter()
         .map(|op| (op.name(), op.fixed_parameters()))
@@ -4360,8 +4396,15 @@ pub(crate) fn check_fixed_parameters<T: Scalar>(
                 .iter()
                 .chain(&problem.abstols)
                 .map(|(name, limit)| (name.as_str(), limit.fixed_parameters())),
-        );
-    for (operator, parameters) in fixed {
+        )
+}
+
+/// Refuse changes to the immutable values baked into a document's build.
+pub(crate) fn check_fixed_parameters<T: Scalar>(
+    problem: &ToyProblem<T>,
+    p: &[f64],
+) -> Result<(), Error> {
+    for (operator, parameters) in fixed_parameters(problem) {
         for (i, built, why) in parameters {
             let name = &problem.param_names[*i];
             let Some(&given) = p.get(*i) else {
@@ -5965,7 +6008,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     fn solve_initial<'b>(&self, dofs: &[usize], plan: &'b [f64]) -> Cow<'b, [f64]> {
         match self.initial_defaults {
-            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial[j].to_f64()).collect()),
+            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial.at(j)).collect()),
             None => Cow::Borrowed(plan),
         }
     }
@@ -8226,7 +8269,7 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&mut every_last),
                 lead,
                 sample,
-                use_initial_defaults.then_some(u0),
+                use_initial_defaults.then_some(InitialGuesses::Whole(u0)),
             )?;
             if let Some(pn) = &mo.p {
                 pcur = pn.clone();
@@ -8452,48 +8495,25 @@ impl<T: Scalar> RunSpec<T> {
         every: Option<&mut HashMap<String, f64>>,
         lead: Option<(usize, f64)>,
         sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
-        initial_defaults: Option<&[T]>,
+        initial_defaults: Option<InitialGuesses<'_, T>>,
     ) -> Result<MacroOut<T>, Error> {
-        let ot = &self.stop_times;
-        let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
-            if t1.is_nan() {
-                return vec![];
-            }
-            ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
-        };
-        let stops = stops_in(t0, t1);
         if crate::profile::active() {
             crate::profile::macro_steps(1);
         }
-        // D260: the documents' forcing sets at `p`, built once per step.
-        let array_parameters = has_array_parameters(&self.problem.param_names);
-        let _params = crate::planned::ParamScope::enter_with_binding_buffers(p, array_parameters);
+        let _params = self.param_scope(p);
         let mut ex = Exec {
-            sched: &self.schedule,
-            problem: &self.problem,
-            initial_defaults,
-            p: ExecParams::Borrowed(p),
-            macro_index: k,
-            macro_dt: delta,
-            persist,
-            persist_start: 0,
             replay,
-            tape_out: Vec::new(),
             adj: adj.as_ref().map(|_| Vec::new()),
-            stops,
-            no_reuse: self.refresh_times.clone(),
-            stop_states: Vec::new(),
             sample,
-            rhs_calls: 0,
-            integral: 0.0,
-            occ: HashMap::new(),
-            invocation_failure: None,
-            started: None,
             tight_newton,
-            every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
-            t_start: self.tspan.0,
-            min_map_time: f64::NEG_INFINITY,
-            stop: None,
+            ..self.macro_exec(
+                k,
+                persist,
+                p,
+                (t0, t1, delta),
+                every.as_deref(),
+                initial_defaults,
+            )
         };
         let mut lead_step = None;
         match (lead, &self.schedule.root, &self.limits) {
@@ -8516,7 +8536,7 @@ impl<T: Scalar> RunSpec<T> {
                 let t1 = if isstop { tau } else { t0 + h };
                 stamp_lead(&mut ex.tape_out, t1 - t0);
                 ex.macro_dt = t1 - t0;
-                ex.stops = stops_in(t0, t1);
+                ex.stops = self.stops_in(t0, t1);
                 ex.exec_sequence(
                     children,
                     increments.as_ref(),
@@ -8541,7 +8561,68 @@ impl<T: Scalar> RunSpec<T> {
         if let (Some(a), Some(rec)) = (adj, ex.adj.take()) {
             *a = rec;
         }
-        Ok(MacroOut {
+        Ok(self.macro_out(ex, lead_step))
+    }
+
+    /// The stops strictly inside `(t0, t1)`.
+    fn stops_in(&self, t0: f64, t1: f64) -> Vec<f64> {
+        if t1.is_nan() {
+            return vec![];
+        }
+        let ot = &self.stop_times;
+        ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
+    }
+
+    /// The scope of a macro step's parameters: the documents' forcing sets at
+    /// `p` are built once per step (D260).
+    fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
+        let arrays = has_array_parameters(&self.problem.param_names);
+        crate::planned::ParamScope::enter_with_binding_buffers(p, arrays)
+    }
+
+    /// The execution of macro step `k` over `[t0, t1]`, with an empty tape and
+    /// no replay, adjoint or sampling.
+    fn macro_exec<'a, 's>(
+        &'a self,
+        k: usize,
+        persist: &'a mut [LeafPersist],
+        p: &'a [f64],
+        (t0, t1, delta): (f64, f64, f64),
+        every: Option<&HashMap<String, f64>>,
+        initial_defaults: Option<InitialGuesses<'a, T>>,
+    ) -> Exec<'a, 's, T> {
+        Exec {
+            sched: &self.schedule,
+            problem: &self.problem,
+            initial_defaults,
+            p: ExecParams::Borrowed(p),
+            macro_index: k,
+            macro_dt: delta,
+            persist,
+            persist_start: 0,
+            replay: None,
+            tape_out: Vec::new(),
+            adj: None,
+            stops: self.stops_in(t0, t1),
+            no_reuse: self.refresh_times.clone(),
+            stop_states: Vec::new(),
+            sample: None,
+            rhs_calls: 0,
+            integral: 0.0,
+            occ: HashMap::new(),
+            invocation_failure: None,
+            started: None,
+            tight_newton: false,
+            every_last: every.cloned().unwrap_or_default(),
+            t_start: self.tspan.0,
+            min_map_time: f64::NEG_INFINITY,
+            stop: None,
+        }
+    }
+
+    /// What a macro step returns.
+    fn macro_out(&self, ex: Exec<'_, '_, T>, lead_step: Option<(f64, String)>) -> MacroOut<T> {
+        MacroOut {
             records: ex.tape_out,
             // Only output times are reported; the other stops are tstops.
             stop_states: ex
@@ -8565,8 +8646,137 @@ impl<T: Scalar> RunSpec<T> {
                 ExecParams::Owned(v) => Some(Arc::unwrap_or_clone(v)),
                 ExecParams::Borrowed(_) => None,
             },
-        })
+        }
     }
+
+    /// Macro step `k` over `[t0, t1]` for the columns of a chunk, by one walk
+    /// of the schedule: a node where the columns meet ([`meets`]) starts when
+    /// every column has reached it, and the next node when it has run for all
+    /// of them. A column has the values of a macro step of its own. An error
+    /// comes with its column.
+    pub(crate) fn macro_step_columns(
+        &self,
+        k: usize,
+        columns: &mut [Checkpoint<T>],
+        initial: (&[u32], &[Vec<T>]),
+        (t0, t1, delta): (f64, f64, f64),
+    ) -> Result<Vec<MacroOut<T>>, (usize, Error)> {
+        if crate::profile::active() {
+            crate::profile::macro_steps(columns.len());
+        }
+        let arrays = has_array_parameters(&self.problem.param_names);
+        let mut lanes = Vec::with_capacity(columns.len());
+        let mut every = Vec::with_capacity(columns.len());
+        for (c, guesses) in columns.iter_mut().zip(initial.1) {
+            let ex = self.macro_exec(
+                k,
+                &mut c.leaves,
+                &c.p,
+                (t0, t1, delta),
+                Some(&c.every),
+                Some(InitialGuesses::At(initial.0, guesses)),
+            );
+            lanes.push(ColumnLane {
+                params: crate::planned::ParamCache::new(&c.p, arrays),
+                ex,
+                u: &mut c.u,
+                handed: Default::default(),
+            });
+            every.push(&mut c.every);
+        }
+        walk_columns(&self.schedule.root, &mut lanes, t0, t1)?;
+        Ok(lanes
+            .into_iter()
+            .zip(every)
+            .map(|(mut lane, every)| {
+                *every = std::mem::take(&mut lane.ex.every_last);
+                self.macro_out(lane.ex, None)
+            })
+            .collect())
+    }
+}
+
+/// A column of a chunk in the walk of a macro step.
+struct ColumnLane<'a, T: Scalar> {
+    params: crate::planned::ParamCache<'a>,
+    ex: Exec<'a, 'a, T>,
+    u: &'a mut [T],
+    /// Its open spans of handed-on values (spec/plan.md §6.14).
+    handed: crate::handed::Store,
+}
+
+/// Runs `node` over `[t0, t1]` for every lane ([`RunSpec::macro_step_columns`]).
+fn walk_columns<T: Scalar>(
+    node: &SNode,
+    lanes: &mut [ColumnLane<'_, T>],
+    t0: f64,
+    t1: f64,
+) -> Result<(), (usize, Error)> {
+    let SNode::Sequence {
+        children,
+        increments,
+        ..
+    } = node
+    else {
+        return each_lane(lanes, |_, ex, u| ex.exec(node, u, t0, t1, true));
+    };
+    let _profiled = crate::profile::node(node.id());
+    let increments = increments.as_ref();
+    let mut histories = vec![Vec::new(); lanes.len()];
+    let mut next = 0;
+    while next < children.len() {
+        let i = next;
+        let child = &children[i];
+        let alone = children[i..].iter().take_while(|n| !meets(n)).count();
+        if alone > 0 || !matches!(child, SNode::Sequence { .. }) {
+            next += alone.max(1);
+            each_lane(lanes, |c, ex, u| {
+                (i..next).try_for_each(|i| {
+                    ex.exec_child(children, increments, i, &mut histories[c], u, t0, t1)
+                })
+            })?;
+            continue;
+        }
+        next += 1;
+        let mut entries = Vec::with_capacity(lanes.len());
+        each_lane(lanes, |c, ex, u| {
+            entries.push(ex.enter_child(children, increments, i, &histories[c], u, t0)?);
+            Ok(())
+        })?;
+        walk_columns(child, lanes, t0, t1)?;
+        let mut entries = entries.into_iter();
+        each_lane(lanes, |c, ex, u| {
+            let entry = entries.next().expect("an entry per lane");
+            ex.leave_child(children, increments, i, &mut histories[c], u, entry, Ok(()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether the columns of a chunk meet at `node`: at a solve or a grouped
+/// subcycle, whose blocks and groups are independent, or at one in a sequence.
+/// The nodes between two of these run for one column after another, since a
+/// document keeps what it computed from a column's forcing until it is called
+/// for another column.
+fn meets(node: &SNode) -> bool {
+    match node {
+        SNode::Solve { .. } | SNode::GroupedSubcycle { .. } => true,
+        SNode::Sequence { children, .. } => children.iter().any(meets),
+        _ => false,
+    }
+}
+
+/// `f` for each lane, with its handed-on values as the thread's.
+fn each_lane<'a, T: Scalar>(
+    lanes: &mut [ColumnLane<'a, T>],
+    mut f: impl FnMut(usize, &mut Exec<'a, 'a, T>, &mut [T]) -> Result<(), Error>,
+) -> Result<(), (usize, Error)> {
+    for (c, lane) in lanes.iter_mut().enumerate() {
+        let _params = lane.params.enter();
+        let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
+        f(c, &mut lane.ex, lane.u).map_err(|e| (c, e))?;
+    }
+    Ok(())
 }
 
 /// The macro-step boundaries under a fixed `step.dt`: `t0 + k·dt`, the last
@@ -8625,9 +8835,31 @@ mod tests {
     use super::*;
 
     use crate::planned::ParamScope;
+
+    #[test]
+    fn grouped_subcycle_cannot_precede_step_sizing() {
+        let seq = SNode::Sequence {
+            id: "root".into(),
+            increments: None,
+            children: vec![SNode::GroupedSubcycle {
+                id: "advance".into(),
+                sets: Arc::from([]),
+                groups: vec![],
+                limits: None,
+                after: 0,
+                tolerance: None,
+            }],
+        };
+        assert!(meets(&seq));
+        assert!(after_count::<f64>(&seq, "advance", "step.after", &[]).is_err());
+    }
+
     struct ScopedLimit(usize);
     impl crate::algebraic::FrozenEval for ScopedLimit {
         fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            // Only the column and its map-updated parameters can be live,
+            // independent of the number of columns in the chunk.
+            assert!(ParamScope::context().len() <= 2);
             assert_eq!(p[self.0], 0.25, "the map's parameter value");
             assert!(
                 ParamScope::has_binding_buffers(p),
@@ -8765,6 +8997,20 @@ mod tests {
                 "probe".into(),
                 Arc::new(ScopedLimit(k)),
             )];
+            // Exercise the scope bound above with a full-grid chunk.
+            for size in [1, 256] {
+                let column = Checkpoint {
+                    macro_index: 0,
+                    t: 0.,
+                    u: spec.u0(),
+                    p: spec.problem.p.clone(),
+                    leaves: spec.schedule.initial_persist(),
+                    every: HashMap::new(),
+                };
+                let mut columns = vec![column; size];
+                spec.macro_step_columns(0, &mut columns, (&[], &vec![vec![]; size]), (0., 2., 2.))
+                    .unwrap();
+            }
             for threads in [1, 2] {
                 spec.set_threads(threads);
                 let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
