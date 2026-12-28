@@ -631,7 +631,15 @@ fn plan_read(
         return plan_side(rc, info, options, bands, Vec::new(), BTreeSet::new());
     };
     lift.check_names(&rc)?;
-    let follows = lift.follows(&info)?;
+    let operators = rc.at("/operators").and_then(Value::as_object);
+    let operators = operators.into_iter().flatten();
+    let set = crate::kept::set_parameters(
+        &lift.host,
+        &rc.value,
+        &Value::Null,
+        &operators.map(|(n, e)| (n.clone(), e.clone())).collect(),
+    );
+    let follows = lift.follows(&info, &set)?;
     std::sync::Arc::make_mut(&mut lift).host.following = follows.outputs.keys().cloned().collect();
     let owners = |model: &ModelInfo| -> BTreeSet<String> {
         let flat = &model.flat;

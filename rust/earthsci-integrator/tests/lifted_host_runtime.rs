@@ -1257,6 +1257,39 @@ fn a_constant_that_only_values_for_the_host_read_reaches_the_cells() {
     }
 }
 
+/// A parameter of the host that some nodes set to their own step has, in a
+/// value the host reads, the value it has at the node that reads it.
+#[test]
+fn a_step_that_a_node_sets_reaches_the_values_for_the_host() {
+    let mut column = physics_column();
+    let phys = &mut column["models"]["Phys"];
+    phys["variables"]["h"] = json!({"type": "parameter", "default": 1.0});
+    let equations = phys["equations"].as_array_mut().unwrap();
+    let g = equations.iter_mut().find(|e| e["lhs"] == "G").unwrap();
+    g["rhs"]["expr"] = op("*", json!(["h", g["rhs"]["expr"]]));
+    let mut doc = physics_host(4, 3);
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["h"] = json!({"type": "parameter", "default": 3.0});
+    wind["variables"]["h_xy"] = json!({"type": "unknown", "shape": ["x", "y"]});
+    let equations = wind["equations"].as_array_mut().unwrap();
+    equations.push(json!({"lhs": "h_xy", "rhs": over(&["x", "y"], &[], json!("h"))}));
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    coupling.push(
+        json!({"type": "variable_map", "from": "Wind.h_xy", "to": "Phys.h", "transform": "param_to_var"}),
+    );
+    // A map with the macro step, a leaf with half of it, and the split node
+    // between them with the parameter's own value.
+    let rc = |recorded| {
+        let mut rc = physics_run_config(recorded);
+        let sequence = &mut rc["schedule"]["sequence"];
+        let bind = json!({"Wind.h": "node"});
+        sequence[0]["bind_dt"] = bind.clone();
+        sequence[7]["subcycle"]["sequence"][0]["bind_dt"] = bind;
+        rc
+    };
+    compare_of("physics-bound", &column, &doc, rc);
+}
+
 /// The plan says which steps each document takes and where it is evaluated.
 #[test]
 fn the_plan_gives_the_steps_of_the_values_that_follow_the_host() {

@@ -428,8 +428,9 @@ impl Lift {
     }
 
     /// The values the host reads that follow its state, with the steps that
-    /// evaluate them. `cell` is the cell's model.
-    pub(crate) fn follows(&self, cell: &ModelInfo) -> Result<Follows> {
+    /// evaluate them. `cell` is the cell's model, and `set` the parameters
+    /// that a node of the schedule sets ([`crate::kept::set_parameters`]).
+    pub(crate) fn follows(&self, cell: &ModelInfo, set: &BTreeSet<String>) -> Result<Follows> {
         let reads = crate::model::ic_reads(&self.host.flat);
         if let Some(x) = self.outputs.iter().find(|x| reads.contains(*x)) {
             return Err(unsupported(
@@ -437,7 +438,7 @@ impl Lift {
                 format!("a start value of a component that is not lifted reads {x}, a variable of a lifted component"),
             ));
         }
-        let follows = Follows::of(self, cell).map_err(|path| {
+        let follows = Follows::of(self, cell, set).map_err(|path| {
             unsupported(
                 "/model",
                 format!(

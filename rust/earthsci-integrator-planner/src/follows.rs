@@ -66,6 +66,8 @@ impl Item {
 struct Search<'a> {
     lift: &'a Lift,
     cell: &'a ModelInfo,
+    /// The parameters that a node of the schedule sets.
+    set: &'a BTreeSet<String>,
     of_cell: Reads,
     of_host: Reads,
     /// The items that follow the host's state.
@@ -111,6 +113,7 @@ impl Search<'_> {
                     Item::Input(_) => {
                         host.is_state(n)
                             || host.data_fed.contains_key(n)
+                            || self.set.contains(n)
                             || self.lift.outputs.contains(n)
                     }
                 }
@@ -182,12 +185,19 @@ impl Search<'_> {
 }
 
 impl Follows {
-    /// Those of `lift`, with `cell` the cell's model. An error holds the names
-    /// along which a value reads itself, each read by the next.
-    pub fn of(lift: &Lift, cell: &ModelInfo) -> std::result::Result<Follows, Vec<String>> {
+    /// Those of `lift`, with `cell` the cell's model and `set` the parameters
+    /// that a node of the schedule sets, for itself or for those after it. An
+    /// error holds the names along which a value reads itself, each read by
+    /// the next.
+    pub fn of(
+        lift: &Lift,
+        cell: &ModelInfo,
+        set: &BTreeSet<String>,
+    ) -> std::result::Result<Follows, Vec<String>> {
         let mut search = Search {
             lift,
             cell,
+            set,
             of_cell: crate::kept::observed_reads(cell),
             of_host: crate::kept::observed_reads(&lift.host),
             follows: BTreeSet::new(),
