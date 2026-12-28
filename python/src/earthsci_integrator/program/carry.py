@@ -83,6 +83,9 @@ class Paused(NamedTuple):
     """int64: the step attempts of a leaf that chooses its steps."""
     carried: Any
     """What its method keeps from the last step, a pytree that only the method reads."""
+    watch: Any = None
+    """A `Watch`, which says which side of its switching surfaces the leaf is on. `None` for a
+    leaf that has none, or that decides it again in each part."""
 
 
 class TrialHolds(NamedTuple):

@@ -109,6 +109,10 @@ class Problem:
     """What the operators read of the observeds that depend on the parameters alone."""
     handed: tuple[HandedObserveds, ...] = ()
     """What `sequence` nodes evaluate for the maps of several of their children."""
+    surfaces: int = 0
+    """The switching surfaces of all the operators, two that share one counting it once."""
+    explain_surface: Callable[[int], str] | None = None
+    """From the number of a surface, counted from 0, to what is compared there."""
 
     def invariant_values(self, u: np.ndarray) -> np.ndarray:
         """Evaluate the invariants of one state or a batch of states."""
