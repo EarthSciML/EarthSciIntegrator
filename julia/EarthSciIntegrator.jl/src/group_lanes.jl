@@ -342,6 +342,30 @@ function _returns(f)
     end
 end
 
+# Restore batch order in work linear in the participating lanes, even when
+# arrivals interleave. Stable passes on successive bytes of positive indices.
+function _order_lanes!(ls)
+    issorted(ls; by = l -> l.index) && return ls
+    src, dst = ls, similar(ls)
+    counts = zeros(Int, 256)
+    bits = 8 * sizeof(Int) - leading_zeros(maximum(l -> l.index, ls))
+    for shift in 0:8:(bits - 1)
+        fill!(counts, 0)
+        bucket(l) = ((l.index >> shift) & 255) + 1
+        for l in src
+            counts[bucket(l)] += 1
+        end
+        cumsum!(counts, counts)
+        for l in Iterators.reverse(src)
+            k = bucket(l)
+            dst[counts[k]] = l
+            counts[k] -= 1
+        end
+        src, dst = dst, src
+    end
+    return src === ls ? ls : copyto!(ls, src)
+end
+
 """
 Evaluate the lanes `ls`, which wait for the same document, and set how each
 goes on. A failed call is not made again as it was: each lane is evaluated
@@ -354,7 +378,7 @@ function serve_lanes!(b::LaneBatch, c::SharedCall, ls::Vector{GroupLane})
         if !c.uniform && refuses_lane_values(c, part)
             c.uniform = true
             remaining = reduce(vcat, parts[i:end])
-            return serve_lanes!(b, c, sort!(remaining; by = l -> l.index))
+            return serve_lanes!(b, c, _order_lanes!(remaining))
         end
         start = _profile_active() ? time_ns() : nothing
         try
@@ -438,7 +462,7 @@ function run_lanes(f, n::Int, bound::Set{Int}, programs::CellPrograms)
         while !isempty(waiting)
             now = pop!(waiting, first(waiting).first)
             # Lanes can arrive at the same position in different rounds.
-            sort!(now; by = l -> l.index)
+            _order_lanes!(now)
             calls = OrderedDict{SharedCall, Vector{GroupLane}}()
             for l in now
                 push!(get!(Vector{GroupLane}, calls, l.call::SharedCall), l)

@@ -79,6 +79,28 @@ _gl_node(run) = only(n for n in GL.allnodes(run.root) if n isa GL.GroupedSubcycl
     end
 end
 
+struct _GLCountedLane
+    number::Int
+    reads::Base.RefValue{Int}
+end
+
+function Base.getproperty(l::_GLCountedLane, name::Symbol)
+    name === :index || return getfield(l, name)
+    l.reads[] += 1
+    return l.number
+end
+
+@testset "interleaved arrivals take linear index reads" begin
+    n = 16384
+    reads = Ref(0)
+    lanes = [_GLCountedLane(i, reads) for i in [2:2:n; 1:2:n]]
+    GL._order_lanes!(lanes)
+    @test [l.number for l in lanes] == 1:n
+    # At most two reads for the order check, one for the maximum and
+    # two per byte for these two-byte indices.
+    @test reads[] <= 7n
+end
+
 struct _GLError <: Exception end
 _gl_raise() = throw(_GLError())
 
