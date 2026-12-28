@@ -146,6 +146,7 @@ jobs:
         run: |
           julia --project=julia/EarthSciIntegrator.jl -e '
             using Pkg
+            include("tools/julia-ast.jl")
             @info "Julia runner CPU" Sys.CPU_NAME
             if ENV["JULIA_CI_REGISTRY"] == "cached"
                 @info "Resolving against the registry from the matching main CI depot"
