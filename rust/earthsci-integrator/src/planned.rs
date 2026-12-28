@@ -847,11 +847,16 @@ struct ParamScopes {
 /// evict each other.
 const SCOPED_SETS: usize = 4;
 
-/// The parameter scopes open on the thread, at least one: a lifted run takes
-/// the columns of a chunk through a node one after another, each with a
-/// scope, and none may evict what another computed.
+/// How many columns the thread's macro step takes together, at least one: a
+/// lifted run takes the columns of a chunk through a node one after another,
+/// each with its scope live only while it runs, or through a shared call with
+/// all of them live. None may evict what another computed, and columns with
+/// equal arrays share a buffer from the first node on.
 fn columns_open() -> usize {
-    PARAMS.with(|c| c.borrow().live.len()).max(1)
+    PARAMS.with(|c| {
+        let live = &c.borrow().live;
+        live.iter().map(|e| e.columns).max().unwrap_or(1)
+    })
 }
 
 thread_local! {
@@ -883,6 +888,8 @@ pub(crate) struct ParamScope<'p> {
 struct LiveParams {
     at: (usize, usize),
     id: u64,
+    /// The columns its macro step takes together.
+    columns: usize,
     /// What the scope holds for every thread it is entered on.
     shared: Option<Arc<ScopeShared>>,
     #[cfg(debug_assertions)]
@@ -1137,13 +1144,17 @@ pub(crate) struct ParamContext(Vec<LiveParams>);
 /// parameters live on the thread while other columns run.
 pub(crate) struct ParamCache<'p> {
     p: &'p [f64],
+    columns: usize,
     shared: Arc<ScopeShared>,
 }
 
 impl<'p> ParamCache<'p> {
-    pub(crate) fn new(p: &'p [f64], arrays: bool) -> Self {
+    /// The cache of the parameters `p` of one of `columns` columns that a
+    /// macro step takes together.
+    pub(crate) fn new(p: &'p [f64], arrays: bool, columns: usize) -> Self {
         Self {
             p,
+            columns,
             shared: Arc::new(ScopeShared {
                 buffers: arrays.then(BindingBuffers::default),
                 ..Default::default()
@@ -1152,7 +1163,7 @@ impl<'p> ParamCache<'p> {
     }
 
     pub(crate) fn enter(&self) -> ParamScope<'p> {
-        ParamScope::activate(self.p, Arc::clone(&self.shared))
+        ParamScope::activate(self.p, self.columns, Arc::clone(&self.shared))
     }
 }
 
@@ -1160,7 +1171,7 @@ impl<'p> ParamScope<'p> {
     /// The scope of the parameters `p`, with thread-local binding buffers.
     #[cfg(test)]
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
-        Self::activate(p, Arc::default())
+        Self::activate(p, 1, Arc::default())
     }
 
     /// The scope of a held vector's values, for a reverse pass over steps
@@ -1168,6 +1179,7 @@ impl<'p> ParamScope<'p> {
     pub(crate) fn enter_held(held: &'p Arc<HeldParams>) -> ParamScope<'p> {
         Self::activate(
             held.as_slice(),
+            1,
             Arc::new(ScopeShared {
                 held: Arc::clone(held),
                 ..Default::default()
@@ -1198,16 +1210,17 @@ impl<'p> ParamScope<'p> {
     /// has no field and the scope's forcing sets are not used; an adjoint's
     /// tape still holds the vector once for the scope's steps.
     pub(crate) fn enter_with_binding_buffers(p: &'p [f64], arrays: bool) -> ParamScope<'p> {
-        Self::activate(p, ParamCache::new(p, arrays).shared)
+        ParamCache::new(p, arrays, 1).enter()
     }
 
-    fn activate(p: &'p [f64], shared: Arc<ScopeShared>) -> ParamScope<'p> {
+    fn activate(p: &'p [f64], columns: usize, shared: Arc<ScopeShared>) -> ParamScope<'p> {
         #[cfg(debug_assertions)]
         let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
         ParamScope::push(
             vec![LiveParams {
                 at: (p.as_ptr() as usize, p.len()),
                 id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                columns,
                 shared: Some(shared),
                 #[cfg(debug_assertions)]
                 origin: Arc::clone(&origin),
@@ -11625,7 +11638,7 @@ mod tests {
 
         assert_eq!(
             size_of::<LiveParams>(),
-            size_of::<((usize, usize), u64, Option<Arc<ScopeShared>>)>()
+            size_of::<((usize, usize), u64, usize, Option<Arc<ScopeShared>>)>()
         );
         assert_eq!(size_of::<ParamScope<'_>>(), size_of::<Vec<LiveParams>>());
     }

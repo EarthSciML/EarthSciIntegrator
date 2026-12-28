@@ -1932,8 +1932,12 @@ fn groups_of_several_columns_share_calls() {
         rc["model"] = json!("host.esm");
         rc["lifts"] = json!("recorded");
         rc["time"] = json!({"start": 0, "duration": 2});
+        // The map of the groups, first over each whole column alone: what it
+        // builds for a column's arrays then is what the shared calls find.
+        let children = rc["schedule"]["sequence"].as_array_mut().unwrap();
+        children.insert(0, json!({"id": "take_alone", "map": "take"}));
         if case == "whole" {
-            rc["schedule"] = rc["schedule"]["sequence"][0]["subcycle"].take();
+            rc["schedule"] = rc["schedule"]["sequence"][1]["subcycle"].take();
             rc["time"]["duration"] = json!(0.25);
             rc["step"]["dt"] = json!(0.0125);
         }
