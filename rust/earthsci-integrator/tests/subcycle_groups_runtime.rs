@@ -1823,11 +1823,16 @@ fn lockstep_nodes_match_groups_alone() {
         let case_served = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed);
         spec.set_lockstep_nodes(true);
         let kernel = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
+        let kept = earthsci_integrator::lanes::LANES_KEPT.load(Relaxed);
         check_lockstep_variants(&spec, &alone, case, &group);
         let made = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) - kernel;
         eprintln!("{case}: {made} solves' passes made by the kernel");
         if case.starts_with("relax") {
             assert!(made > 0, "{case}: the lanes' kernel made no solve's passes");
+            assert!(
+                earthsci_integrator::lanes::LANES_KEPT.load(Relaxed) > kept,
+                "{case}: no lane kept what a pass does not change"
+            );
         }
         let n = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) - case_served;
         eprintln!("{case}: {n} evaluations served by node rounds");
