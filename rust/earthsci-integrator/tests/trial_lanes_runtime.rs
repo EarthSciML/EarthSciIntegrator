@@ -16,7 +16,7 @@ use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::schedule::{direct_served, ForwardRun, NodeRounds, RunSpec};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
