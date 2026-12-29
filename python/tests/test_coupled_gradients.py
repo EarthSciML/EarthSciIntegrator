@@ -151,19 +151,24 @@ def test_a_transposed_system_without_a_solution_names_its_node_and_place(whole, 
         sweep.on_host(carry)
 
 
-def test_reverse_initialization_keeps_gmres(monkeypatch):
+@pytest.mark.parametrize("restart,maxiter", [(None, None), (5, 17)])
+def test_reverse_initialization_keeps_gmres(monkeypatch, restart, maxiter):
     original = nodes.transposed_solver
     seen = []
 
     def checked(linearization, *args):
         assert isinstance(linearization.solver, LeafGMRES)
         assert isinstance(linearization.layout, SparseBlockLayout)
+        (solver,) = linearization.solver.solvers
+        assert solver.restart == (restart or 30)
+        assert solver.maxiter == (maxiter or 300)
         seen.append(linearization.layout.shape)
         return original(linearization, *args)
 
     monkeypatch.setattr(nodes, "transposed_solver", checked)
     node = coupled("Rodas4")
-    method = replace(node.initialize, linsolve=LinsolveSpec(kind="gmres", precond="none"))
+    spec = LinsolveSpec(kind="gmres", precond="none", restart=restart, maxiter=maxiter)
+    method = replace(node.initialize, linsolve=spec)
     assert_right(differentiated(replace(node, initialize=method)))
     assert seen
 

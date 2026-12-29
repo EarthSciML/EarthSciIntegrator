@@ -23,7 +23,7 @@ from ..kernels.linear import (
     reduce_blocks,
     require_supported_solver,
 )
-from ..kernels.linear.krylov import GMRES, LeafGMRES
+from ..kernels.linear.krylov import GMRES, LEAF_ITERATIONS, LEAF_RESTART, LeafGMRES
 from ..kernels.linearized import Linearized, SolveCorrection
 from ..numerics import call_operator
 from ..operators.interface import (
@@ -333,9 +333,15 @@ def initialization_derivative(
     if isinstance(formed.solver, GMRES):
         # The sparse system is one block. LeafGMRES supplies the stage solver interface.
         assert isinstance(formed.layout, SparseBlockLayout)
+        # Bound the Krylov workspace even when the grid spans many unknowns.
+        solver = replace(
+            formed.solver,
+            restart=LEAF_RESTART if spec.restart is None else spec.restart,
+            maxiter=LEAF_ITERATIONS if spec.maxiter is None else spec.maxiter,
+        )
         return replace(
             formed,
-            solver=LeafGMRES(formed.layout, (formed.solver,)),
+            solver=LeafGMRES(formed.layout, (solver,)),
             correct=context.options.correct_solves,
         )
     return formed
