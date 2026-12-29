@@ -1423,13 +1423,16 @@ fn lockstep_reports_the_first_rhs_document_failure() {
     model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
     let vars = &mut model["models"]["Box"]["variables"];
     vars["table"] = json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
-    // Two groups fault at different indices, so the first failure matters.
+    // Plan loading evaluates the RHS at t = 0. At the first positive stage
+    // time, two groups fault at different indices, so the first failure matters.
     vars["selector"] = json!({"type": "parameter", "shape": ["cell"],
         "default": [1,1,3,1,1,1,1,4,1,1,1,1]});
     let rhs = &mut model["models"]["Box"]["equations"][0]["rhs"]["expr"];
     let rate = rhs.take();
     *rhs = json!({"op": "+", "args": [rate, {"op": "index", "args": ["table",
-        {"op": "floor", "args": [{"op": "index", "args": ["selector", "i"]}]}
+        {"op": "floor", "args": [{"op": "ifelse", "args": [
+            {"op": ">", "args": ["t", 0]}, {"op": "index", "args": ["selector", "i"]}, 1
+        ]}]}
     ]}]});
     std::fs::write(file, serde_json::to_vec(&model).unwrap()).unwrap();
     let failure = |threads, lanes| {
