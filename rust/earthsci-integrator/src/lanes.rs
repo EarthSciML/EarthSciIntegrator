@@ -1094,6 +1094,21 @@ pub static TEST_REFUSE_CELL: std::sync::atomic::AtomicI64 = std::sync::atomic::A
 pub static MAX_CELLS_TOGETHER: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+thread_local! {
+    static HOLDING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many calls on this thread have evaluated whole columns whose inputs
+/// the program's lanes hold: how the tests see that they do.
+#[doc(hidden)]
+pub fn holding_calls() -> usize {
+    HOLDING_CALLS.with(|n| n.get())
+}
+
+pub(crate) fn count_holding_call() {
+    HOLDING_CALLS.with(|n| n.set(n.get() + 1));
+}
+
 /// How many lane-program calls at a grouped subcycle's cells were served,
 /// and over how many lanes in all, over the process.
 pub static GROUP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

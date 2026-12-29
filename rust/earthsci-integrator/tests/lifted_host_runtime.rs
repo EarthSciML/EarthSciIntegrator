@@ -258,6 +258,62 @@ fn the_values_of_the_cells_are_evaluated_in_shared_calls() {
     assert!(earthsci_integrator::lanes::MAX_CELLS_TOGETHER.load(Relaxed) >= 5);
 }
 
+/// A parameter that a caller gives one cell, before the run or at each step,
+/// is that cell's in every shared call, as it is alone: for the values between
+/// two pieces (`gain`) and for those that follow the host (`c`).
+#[test]
+fn a_cells_own_parameter_is_its_own_in_a_shared_call() {
+    use earthsci_integrator::lanes::holding_calls;
+    let scalar = |x: f64| json!({"type": "parameter", "default": x});
+    let mut gain = column();
+    let model = &mut gain["models"]["Column"];
+    model["variables"]["gain"] = scalar(0.25);
+    let a_out = json!(["a", op("*", json!(["gain", "b"]))]);
+    model["equations"][1] = json!({"lhs": "a_out", "rhs": op("+", a_out)});
+    let mut c = physics_column();
+    let model = &mut c["models"]["Phys"];
+    model["variables"]["c"] = scalar(1.0);
+    let k = model["equations"][0]["rhs"].clone();
+    model["equations"][0]["rhs"] = op("*", json!(["c", k]));
+    for (name, column, host, rc) in [
+        ("gain", gain, host(5, 1), run_config(By::Maps, true)),
+        ("c", c, physics_host(5, 1), physics_run_config(true)),
+    ] {
+        let files = planned_of(&format!("own-{name}"), &column, &host, &rc).unwrap();
+        let load = || load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+        let named = if name == "c" { "Phys.c" } else { "Column.gain" };
+        let own = |k: usize| json!({ named: 0.3 + 0.1 * k as f64 });
+        // Not set, set before the run, given at each step.
+        let mut seen: Vec<States> = Vec::new();
+        for given in 0..3 {
+            let mut of_chunks: Vec<States> = Vec::new();
+            for chunk in [1, 2, 5] {
+                let mut spec = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
+                spec.set_chunk(chunk);
+                let before = holding_calls();
+                let run = if given == 2 {
+                    let row: Vec<Value> = (0..5).map(own).collect();
+                    let steps = vec![Value::from(row); spec.steps()];
+                    spec.forward_steps(&Value::from(steps)).unwrap()
+                } else {
+                    for k in (0..5).filter(|_| given == 1) {
+                        spec.set(k, own(k).as_object().unwrap()).unwrap();
+                    }
+                    spec.forward().unwrap()
+                };
+                assert_eq!(holding_calls() > before, chunk > 1, "{name}, {chunk} cells");
+                let states = spec.run_json(&run)["states"].clone();
+                of_chunks.push(serde_json::from_value(states).unwrap());
+            }
+            assert_eq!(of_chunks[1], of_chunks[0], "{name}, {given}");
+            assert_eq!(of_chunks[2], of_chunks[0], "{name}, {given}");
+            seen.push(of_chunks.swap_remove(0));
+        }
+        assert_ne!(seen[1], seen[0], "{name}");
+        assert_eq!(seen[2], seen[1], "{name}");
+    }
+}
+
 /// A column that fails in a shared call and has values alone ends the run,
 /// for the values between two pieces and for those that follow the host.
 #[test]
@@ -1341,6 +1397,46 @@ fn a_step_that_a_node_sets_reaches_the_values_for_the_host() {
         rc
     };
     compare_of("physics-bound", &column, &doc, rc);
+}
+
+#[test]
+fn concurrent_runs_keep_their_own_following_inputs() {
+    let mut column = physics_column();
+    let phys = &mut column["models"]["Phys"];
+    phys["variables"]["gain"] = json!({"type": "parameter", "default": 1.0});
+    let g = &mut phys["equations"][1];
+    g["rhs"]["expr"] = op("*", json!(["gain", g["rhs"]["expr"]]));
+    let files = planned_of(
+        "concurrent",
+        &column,
+        &physics_host(4, 3),
+        &physics_run_config(true),
+    )
+    .unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    let inputs = spec.step_inputs(&["Phys.gain".into()]).unwrap();
+    let run = |gain, start: Option<&std::sync::Barrier>| {
+        let mut start = start;
+        spec.forward_with(&inputs, |_, rows| {
+            rows.fill(gain);
+            if let Some(start) = start.take() {
+                start.wait();
+            }
+            Ok(())
+        })
+        .unwrap()
+        .host_outputs
+    };
+    let a = run(1.0, None);
+    let b = run(0.5, None);
+    assert_ne!(a, b);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| run(0.5, Some(&start)));
+        assert_eq!(run(1.0, Some(&start)), a);
+        assert_eq!(other.join().unwrap(), b);
+    });
 }
 
 /// The plan says which steps each document takes and where it is evaluated.

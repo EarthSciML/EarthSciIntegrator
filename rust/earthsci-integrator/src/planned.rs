@@ -2106,7 +2106,8 @@ pub(crate) struct Following {
 /// What evaluates the values, and where the host's vector holds its states:
 /// each one's first element and their number.
 struct Source {
-    values: Arc<dyn AtState>,
+    // The host owns the cells. Their input evaluators retain this timeline.
+    values: std::sync::Weak<dyn AtState>,
     states: Vec<(String, usize, usize)>,
 }
 
@@ -2143,6 +2144,7 @@ impl Following {
         let states = states.iter();
         let states = states.map(|(x, (at, own))| (x.clone(), *at, own.iter().product()));
         let states = states.collect();
+        let values = Arc::downgrade(&values);
         let _ = self.source.set(Source { values, states });
     }
 
@@ -2199,7 +2201,8 @@ impl Following {
         // the array inputs of the leaf that asks nor its cells are theirs.
         let _inputs = ArrayInputGuard::suspend();
         let _cells = CellScope::suspend();
-        let values = source.values.values(label, &u, p, t)?;
+        let cells = source.values.upgrade().ok_or("the cells were dropped")?;
+        let values = cells.values(label, &u, p, t)?;
         for (slot, name) in slots.iter() {
             let Some(value) = values.get(name) else {
                 continue;
@@ -2468,6 +2471,8 @@ impl ArrayInputs {
     }
 }
 
+#[path = "planned_columns.rs"]
+mod columns;
 #[path = "planned_wide.rs"]
 pub(crate) mod wide;
 
@@ -8972,7 +8977,10 @@ pub(crate) struct PlannedFrozen {
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
-    /// The programs that evaluate the document at several states in one call.
+    /// The programs that evaluate the document at several columns in one call.
+    columns: columns::ColumnLanes,
+    /// Those of a document that has none of the former: what depends on a
+    /// column's inputs alone is computed for one column after another.
     whole: wide::WholeLanes,
 }
 
@@ -9311,6 +9319,7 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            columns: Default::default(),
             whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
@@ -10340,37 +10349,63 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         out
     }
 
-    fn values_of(
+    fn values_at(
         &self,
-        points: &[(Vec<f64>, Vec<f64>)],
+        columns: &crate::algebraic::Columns<'_>,
         t: f64,
-    ) -> Result<crate::algebraic::PointValues, crate::algebraic::PointFault> {
+        to: &mut [crate::algebraic::Taken<'_>],
+    ) -> Result<(), crate::algebraic::PointFault> {
+        use crate::algebraic::PointFault;
+        let fault = match self.values_held(columns, t, to) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(fault)) => Some(fault),
+            None => None,
+        };
+        let mut points = vec![Default::default(); columns.p.len()];
+        let points: Vec<(&[f64], &[f64])> = (points.iter_mut().enumerate())
+            .map(|(k, buf)| columns.at(k, buf))
+            .collect();
+        let _scopes: Vec<_> = (points.iter())
+            .map(|x| ParamScope::enter_with_binding_buffers(x.1, columns.arrays))
+            .collect();
         let one = |k: usize| {
-            let (x, p) = &points[k];
-            (self.values(x, p, t)).map_err(|e| crate::algebraic::PointFault::alone(k, e))
+            let (x, p) = points[k];
+            (self.values(x, p, t)).map_err(|e| PointFault::alone(k, e))
         };
-        let Some(together) = self.values_together(points, t) else {
-            return (0..points.len()).map(one).collect();
+        let label = &self.observeds.as_ref().unwrap_or(&self.resid).label;
+        // A column is evaluated alone for its own message only: values alone
+        // are never a result, but the fault that the two ways of evaluating
+        // it disagree.
+        let disagrees = |place: usize, text: &str| PointFault {
+            place,
+            text: crate::lanes::shared_columns_fault(label, text),
+            disagrees: true,
         };
-        let mut out = Vec::with_capacity(points.len());
-        for (k, found) in together.into_iter().enumerate() {
-            out.push(match found {
-                Ok(values) => values,
-                // It is evaluated alone for its own message only: values
-                // alone are never a result, but the fault that the two ways
-                // of evaluating it disagree.
-                Err(text) => {
-                    one(k)?;
-                    let doc = self.observeds.as_ref().unwrap_or(&self.resid);
-                    return Err(crate::algebraic::PointFault {
-                        place: k,
-                        text: crate::lanes::shared_columns_fault(&doc.label, &text),
-                        disagrees: true,
-                    });
-                }
-            });
+        if let Some(fault) = fault {
+            for k in fault.place.map_or(0..points.len(), |k| k..k + 1) {
+                one(k)?;
+            }
+            return Err(disagrees(fault.place.unwrap_or(0), &fault.text));
         }
-        Ok(out)
+        match self.values_together(&points, t) {
+            Some(together) => {
+                for (k, found) in together.into_iter().enumerate() {
+                    match found {
+                        Ok(values) => columns.put(k, &values, to),
+                        Err(text) => {
+                            one(k)?;
+                            return Err(disagrees(k, &text));
+                        }
+                    }
+                }
+            }
+            None => {
+                for k in 0..points.len() {
+                    columns.put(k, &one(k)?, to);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn gives_residual(&self) -> bool {

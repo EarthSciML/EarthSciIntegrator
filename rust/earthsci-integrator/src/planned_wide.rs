@@ -285,13 +285,24 @@ impl PlannedFrozen {
         }
     }
 
+    /// Whether a lane may be the whole model at one column.
+    pub(super) fn whole_columns(&self) -> bool {
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let wide = WideDoc {
+            doc,
+            from: Some(&self.fromf),
+            held: None,
+        };
+        wide.has_lanes(None)
+    }
+
     /// The values at each of `points`, a state and its parameters, in calls
     /// that take the whole model as a lane, or why a point has none. `None`
     /// for one point, and where the document has no such program: a rule that
     /// a lane does not hold, or a value that follows another run.
     pub(super) fn values_together(
         &self,
-        points: &[(Vec<f64>, Vec<f64>)],
+        points: &[(&[f64], &[f64])],
         t: f64,
     ) -> Option<Vec<Result<Vec<Vec<f64>>, String>>> {
         if points.len() < 2 {

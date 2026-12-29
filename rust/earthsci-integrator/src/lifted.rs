@@ -12,10 +12,10 @@
 //! the host, once over the whole field. A value that one side reads of the
 //! other is evaluated where it is defined, before a piece that reads it.
 
-use crate::algebraic::FrozenEval;
+use crate::algebraic::{Columns, FrozenEval, Given, PointFault, Taken};
 use crate::config::{increment_element, increment_range};
 use crate::forcing::{DataOptions, ForcingTimeline};
-use crate::planned::{AtState, Fields, Following, InitialStates, ParamScope};
+use crate::planned::{as_f64s, AtState, Fields, Following, InitialStates, ParamScope};
 use crate::planned::{LiftedFiles, LoadedPlan, LoadedSide};
 use crate::schedule::{check_fixed_parameters, RunSpec};
 use crate::tape::Checkpoint;
@@ -23,6 +23,7 @@ use crate::{Error, Scalar};
 use earthsci_integrator_planner::output::Output;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
@@ -198,14 +199,19 @@ impl Feed {
         }
     }
 
-    /// Writes the values `own` of the cell `c` of `n` into the host's.
-    fn gather<X: Scalar>(&self, own: &[Vec<f64>], c: usize, n: usize, to: &mut [X]) {
-        for (k, at, _) in &self.values {
-            let to = to[at.clone()].iter_mut().skip(c).step_by(n);
-            for (x, y) in to.zip(&own[*k]) {
-                *x = X::from_f64(*y);
-            }
-        }
+    /// The values `field`, evaluated on the host, in place of the cells' own.
+    fn given<'a>(&'a self, field: &'a [Vec<f64>]) -> impl Iterator<Item = Given<'a>> {
+        (self.values.iter()).map(|(k, at, per_column)| Given {
+            at: at.clone(),
+            values: &field[*k],
+            per_column: *per_column,
+        })
+    }
+
+    /// The elements that may differ between the cells.
+    fn per_cell(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let own = self.values.iter().filter(|v| v.2);
+        own.map(|v| v.1.clone())
     }
 }
 
@@ -287,6 +293,11 @@ struct CellsAtState<T: Scalar> {
     /// A node may take a failed evaluation back, by a shorter step; the piece
     /// of the host ends with this one.
     disagreed: Mutex<Option<String>>,
+    /// The elements of the cells' parameters that may differ between them
+    /// ([`LiftedSpec::own`]), which the run puts here with the cells.
+    own: RwLock<Vec<Range<usize>>>,
+    /// Only one run may lend its cells to the host at a time.
+    lending: Mutex<()>,
     /// The cells, which the run puts here while the host runs.
     cells: RwLock<Vec<Checkpoint<T>>>,
 }
@@ -396,28 +407,29 @@ impl<T: Scalar> CellsAtState<T> {
             .filter_map(|(feed, values)| Some((feed, values?)))
             .collect();
         let mut out: Vec<Vec<f64>> = step.values.iter().map(|v| vec![0.0; v.2 * n]).collect();
-        let at = |c: usize| {
-            let mut own_u = numbers(&cells[c].u);
-            for state in &self.shared {
-                let from = u[state.host..].iter().skip(c).step_by(n);
-                for (x, y) in own_u[state.cell.clone()].iter_mut().zip(from) {
-                    *x = *y;
-                }
-            }
-            let mut own_p = cells[c].p.clone();
-            for (feed, values) in &given {
-                feed.scatter(values, c, n, &mut own_p);
-            }
-            (own_u, own_p)
+        let taken = step.values.iter().zip(&mut out);
+        let taken = taken.map(|((_, k, _), to)| Taken { observed: *k, to });
+        let given_u: Vec<Given<'_>> = (self.shared.iter())
+            .map(|state| Given {
+                at: state.cell.clone(),
+                values: &u[state.host..state.host + state.cell.len() * n],
+                per_column: true,
+            })
+            .collect();
+        let given_p: Vec<Given<'_>> = (given.iter())
+            .flat_map(|(feed, values)| feed.given(values))
+            .collect();
+        let own_p = self.own.read().expect("the cells' own parameters");
+        let calls = Calls {
+            given_u: &given_u,
+            given_p: &given_p,
+            own_p: &own_p,
+            arrays: self.arrays,
+            chunk: self.chunk.load(Ordering::Relaxed),
         };
-        let chunk = self.chunk.load(Ordering::Relaxed);
-        for first in (0..n).step_by(chunk) {
-            let points: Vec<_> = (first..n.min(first + chunk)).map(at).collect();
-            let _scopes: Vec<_> = (points.iter())
-                .map(|(_, p)| ParamScope::enter_with_binding_buffers(p, self.arrays))
-                .collect();
-            let found = step.outputs.values_of(&points, t).map_err(|e| {
-                let cell = first + e.place;
+        calls
+            .evaluate(&*step.outputs, cells, t, &mut taken.collect::<Vec<_>>())
+            .map_err(|(cell, e)| {
                 let text = format!("{} at the cell {cell}: {}", step.document, e.text);
                 if e.disagrees {
                     let mut first = self.disagreed.lock().expect("a fault");
@@ -425,17 +437,66 @@ impl<T: Scalar> CellsAtState<T> {
                 }
                 text
             })?;
-            for (c, own) in (first..).zip(found) {
-                for ((_, k, _), field) in step.values.iter().zip(&mut out) {
-                    for (to, x) in field[c..].iter_mut().step_by(n).zip(&own[*k]) {
-                        *to = *x;
-                    }
-                }
-            }
-        }
         let fields = out.into_iter().map(Arc::from).collect();
         Ok(StepValues { inputs, fields })
     }
+}
+
+/// The calls that evaluate a document in every cell.
+struct Calls<'a> {
+    given_u: &'a [Given<'a>],
+    given_p: &'a [Given<'a>],
+    own_p: &'a [Range<usize>],
+    arrays: bool,
+    chunk: usize,
+}
+
+impl Calls<'_> {
+    /// The document's values at `cells` into `to`, or the first cell without
+    /// one and why.
+    fn evaluate<T: Scalar>(
+        &self,
+        document: &dyn FrozenEval,
+        cells: &[Checkpoint<T>],
+        t: f64,
+        to: &mut [Taken<'_>],
+    ) -> Result<(), (usize, PointFault)> {
+        for (k, some) in cells.chunks(self.chunk).enumerate() {
+            let first = k * self.chunk;
+            let columns = Columns {
+                of: cells.len(),
+                first,
+                u: (some.iter())
+                    .map(|cell| match as_f64s(&cell.u) {
+                        Some(u) => Cow::Borrowed(u),
+                        None => Cow::Owned(numbers(&cell.u)),
+                    })
+                    .collect(),
+                p: some.iter().map(|cell| &cell.p[..]).collect(),
+                given_u: self.given_u,
+                given_p: self.given_p,
+                own_p: self.own_p,
+                arrays: self.arrays,
+                capacity: self.chunk,
+            };
+            let done = document.values_at(&columns, t, to);
+            done.map_err(|e| (first + e.place, e))?;
+        }
+        Ok(())
+    }
+}
+
+/// `ranges` in order and apart.
+fn apart(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 /// What runs in one go between two changes of side (spec/plan.md §7.8).
@@ -491,8 +552,11 @@ pub struct LiftedPlan<T: Scalar> {
     pub axes: Vec<Axis>,
     /// The lifted components, in document order.
     pub components: Vec<String>,
-    /// Each cell's parameters, in the order of the cell's `param_names`.
-    pub p: Vec<Vec<f64>>,
+    /// Each cell's parameters, in the order of the cell's `param_names`. Not
+    /// a caller's to change: a value of one cell's own is given by its name
+    /// ([`LiftedSpec::set`], [`LiftedSpec::step_inputs`]), as what the cells
+    /// share is known by names ([`LiftedSpec::own`]).
+    p: Vec<Vec<f64>>,
     /// Each cell's initial state, in canonical order.
     pub u0: Vec<Vec<f64>>,
     /// Each cell's supplied values that an `ic` equation reads.
@@ -1018,6 +1082,8 @@ fn join<T: Scalar>(
                 arrays: crate::schedule::has_array_parameters(names),
                 chunk: AtomicUsize::new(DEFAULT_CHUNK),
                 disagreed: Mutex::default(),
+                own: RwLock::default(),
+                lending: Mutex::new(()),
                 cells: RwLock::new(Vec::new()),
             }))
         }
@@ -1140,6 +1206,18 @@ fn slots<T: Scalar>(
     }
 }
 
+/// Where a parameter vector holds the scalar or array parameter `name`.
+fn parameter_place(params: &[String], name: &str) -> Option<Range<usize>> {
+    if let Some(i) = params.iter().position(|n| n == name) {
+        return Some(i..i + 1);
+    }
+    let first = increment_element(name, 0);
+    let start = params.iter().position(|n| *n == first)?;
+    let elements = params[start..].iter().enumerate();
+    let elements = elements.take_while(|(i, n)| **n == increment_element(name, *i));
+    Some(start..start + elements.count())
+}
+
 /// Every cell's supplied parameters that an `ic` equation reads.
 fn initial_values<T: Scalar>(
     cell: &LoadedPlan<T>,
@@ -1217,6 +1295,13 @@ pub struct LiftedSpec<T: Scalar> {
     timeline: Arc<ForcingTimeline>,
     chunk: usize,
     host: Option<Host<T>>,
+    /// The elements of the parameters that may differ between the cells, in
+    /// order and apart: those the host gives each cell and those a caller
+    /// names in [`set`](Self::set). A run adds those of its
+    /// [`step_inputs`](Self::step_inputs) and those a map writes. Nothing else
+    /// changes a cell's parameters: the cells have the plan's one value of
+    /// every other.
+    own: Vec<Range<usize>>,
     /// The times the run reports the state at, after the first.
     times: Vec<f64>,
     /// The streams it writes, of the whole field.
@@ -1535,7 +1620,15 @@ impl<T: Scalar> LiftedSpec<T> {
             let set = None;
             cells.push(Cell { plan, set, ic });
         }
+        let own = host.iter().flat_map(|h| {
+            let late = h.cells.iter().flat_map(|c| &c.steps);
+            let feeds = late.filter_map(|s| s.inputs.as_ref());
+            let feeds = feeds.chain(&h.inputs).chain(&h.late);
+            feeds.flat_map(Feed::per_cell)
+        });
+        let own = apart(own.collect());
         let out = LiftedSpec {
+            own,
             spec,
             axes: plan.axes,
             components: plan.components,
@@ -1589,6 +1682,20 @@ impl<T: Scalar> LiftedSpec<T> {
     pub fn set(&mut self, c: usize, values: &Map<String, Value>) -> Result<(), Error> {
         let (u, p) = self.start(c, values).map_err(|e| self.at_cell(c, e))?;
         self.cells[c].set = Some((u, p));
+        let params = &self.spec.problem.param_names;
+        let places: Vec<_> = (values.keys())
+            .filter_map(|name| parameter_place(params, name))
+            .filter(|at| {
+                !self
+                    .own
+                    .iter()
+                    .any(|o| o.start <= at.start && at.end <= o.end)
+            })
+            .collect();
+        if !places.is_empty() {
+            self.own.extend(places);
+            self.own = apart(std::mem::take(&mut self.own));
+        }
         Ok(())
     }
 
@@ -1841,23 +1948,16 @@ impl<T: Scalar> LiftedSpec<T> {
         let mut places: Vec<Range<usize>> = Vec::with_capacity(names.len());
         for name in names {
             let bad = |m: &str| Err(Error::Config(format!("{name}: {m}")));
-            let first = increment_element(name, 0);
-            let place = if let Some(i) = params.iter().position(|n| n == name) {
-                i..i + 1
-            } else if let Some(start) = params.iter().position(|n| *n == first) {
-                if let Some(why) = self.timeline.fixed(name) {
-                    return bad(&format!("{why} reads its default when the plan is loaded"));
-                }
-                let elements = params[start..].iter().enumerate();
-                let len = elements
-                    .take_while(|(i, n)| **n == increment_element(name, *i))
-                    .count();
-                start..start + len
-            } else {
+            let Some(place) = parameter_place(params, name) else {
                 return bad(
                     "no scalar parameter or array parameter named at the load has this name",
                 );
             };
+            if !params.contains(name) {
+                if let Some(why) = self.timeline.fixed(name) {
+                    return bad(&format!("{why} reads its default when the plan is loaded"));
+                }
+            }
             self.check_free(&place, name)?;
             if places.contains(&place) {
                 return bad("named twice");
@@ -2036,7 +2136,12 @@ impl<T: Scalar> LiftedSpec<T> {
         let host = self.host.as_ref();
         let whole = [Piece::Cells(0..spec.schedule.root_children())];
         let pieces = host.map_or(&whole[..], |h| &h.pieces);
-        let mut field = host.map(|host| HostState::new(host, &now));
+        let mut field = host.map(|host| {
+            let maps = spec.schedule.maps.iter().flat_map(|m| m.op.param_writes());
+            let own = self.own.iter().chain(&inputs.places).cloned();
+            let own = own.chain(maps.map(|i| i..i + 1)).collect();
+            HostState::new(host, &now, apart(own))
+        });
         if let Some(field) = &field {
             field.host.spec.check_initial_state(&field.now[0].u)?;
             save_host(t0, &field.now[0].u);
@@ -2093,7 +2198,7 @@ impl<T: Scalar> LiftedSpec<T> {
                     (Piece::ToHost(feed), Some(field)) => {
                         field.give_inputs(self, &mut now, ta)?;
                         let to = &mut field.now[0].u;
-                        self.gather(feed, &now, ta, to)?;
+                        self.gather(feed, &field.own, &now, ta, to)?;
                         field.host_changed = true;
                         continue;
                     }
@@ -2204,26 +2309,36 @@ impl<T: Scalar> LiftedSpec<T> {
     }
 
     /// Evaluates `feed` in every cell and writes the values into the host's
-    /// `to`.
+    /// `to`; the cells' parameters may differ in the elements `own`.
     fn gather<X: Scalar>(
         &self,
         feed: &Feed,
+        own: &[Range<usize>],
         now: &[Checkpoint<T>],
         t: f64,
         to: &mut [X],
     ) -> Result<(), Error> {
-        for (k, cells) in now.chunks(self.chunk).enumerate() {
-            let first = k * self.chunk;
-            let points: Vec<_> = (cells.iter())
-                .map(|cell| (numbers(&cell.u), cell.p.clone()))
-                .collect();
-            let _scopes: Vec<_> = points.iter().map(|x| self.spec.param_scope(&x.1)).collect();
-            let found = feed.eval.values_of(&points, t).map_err(|e| {
+        let mut found: Vec<Vec<f64>> = (feed.values.iter())
+            .map(|(_, at, _)| vec![0.0; at.len()])
+            .collect();
+        let taken = feed.values.iter().zip(&mut found);
+        let taken = taken.map(|((k, ..), to)| Taken { observed: *k, to });
+        let calls = Calls {
+            given_u: &[],
+            given_p: &[],
+            own_p: own,
+            arrays: crate::schedule::has_array_parameters(&self.spec.problem.param_names),
+            chunk: self.chunk,
+        };
+        calls
+            .evaluate(&*feed.eval, now, t, &mut taken.collect::<Vec<_>>())
+            .map_err(|(cell, e)| {
                 let text = format!("{} at t = {t}: {}", feed.document, e.text);
-                self.at_cell(first + e.place, Error::Run(text))
+                self.at_cell(cell, Error::Run(text))
             })?;
-            for (c, own) in (first..).zip(found) {
-                feed.gather(&own, c, now.len(), to);
+        for ((_, at, _), values) in feed.values.iter().zip(found) {
+            for (to, x) in to[at.clone()].iter_mut().zip(values) {
+                *to = X::from_f64(x);
             }
         }
         Ok(())
@@ -2234,6 +2349,8 @@ impl<T: Scalar> LiftedSpec<T> {
 struct HostState<'a, T: Scalar> {
     host: &'a Host<T>,
     now: [Checkpoint<T>; 1],
+    /// [`LiftedSpec::own`] with those of the run's steps and maps.
+    own: Vec<Range<usize>>,
     unknowns: Vec<u32>,
     guesses: [Vec<T>; 1],
     seen: [HashMap<String, usize>; 1],
@@ -2260,12 +2377,13 @@ fn numbers<T: Scalar>(u: &[T]) -> Vec<f64> {
 }
 
 impl<'a, T: Scalar> HostState<'a, T> {
-    fn new(host: &'a Host<T>, cells: &[Checkpoint<T>]) -> Self {
+    fn new(host: &'a Host<T>, cells: &[Checkpoint<T>], own: Vec<Range<usize>>) -> Self {
         let (mut u, p) = host.start.clone();
         take_shared(&host.shared, cells, &mut u);
         let (unknowns, places) = host.spec.schedule.unknowns(host.spec.problem.n);
         HostState {
             host,
+            own,
             guesses: [unknowns.iter().map(|&j| u[j]).collect()],
             unknowns: places,
             now: [Checkpoint {
@@ -2344,6 +2462,8 @@ impl<'a, T: Scalar> HostState<'a, T> {
         let Some(place) = self.host.cells.clone() else {
             return f(self);
         };
+        let _guard = place.lending.lock().expect("the host run");
+        (place.own.write().expect("the cells' own parameters")).clone_from(&self.own);
         std::mem::swap(cells, &mut *place.cells.write().expect("the cells"));
         let result = f(self);
         std::mem::swap(cells, &mut *place.cells.write().expect("the cells"));
@@ -2358,7 +2478,7 @@ impl<'a, T: Scalar> HostState<'a, T> {
         t: f64,
     ) -> Result<(), Error> {
         if let Some(feed) = self.host.outputs.as_ref().filter(|_| self.cells_changed) {
-            run.gather(feed, cells, t, &mut self.now[0].p)?;
+            run.gather(feed, &self.own, cells, t, &mut self.now[0].p)?;
         }
         self.cells_changed = false;
         Ok(())
@@ -2391,6 +2511,104 @@ impl<'a, T: Scalar> HostState<'a, T> {
 mod tests {
     use super::*;
     use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
+
+    struct Probe {
+        // As with a host input document, retain the timeline's following values.
+        _following: Arc<Following>,
+        buffers: Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl FrozenEval for Probe {
+        fn values(&self, u: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            self.buffers
+                .lock()
+                .unwrap()
+                .push((u.as_ptr() as usize, p.as_ptr() as usize));
+            Ok(vec![vec![u[0] + p[0]]])
+        }
+
+        fn has_jacobian(&self) -> bool {
+            false
+        }
+        fn jacobian(
+            &self,
+            _: &[f64],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn jacobian_at(
+            &self,
+            _: &[f64],
+            _: &[Vec<f64>],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn names(&self) -> &[String] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn following_borrows_the_cells_reuses_buffers_and_releases_cells() {
+        let following = Following::new(Default::default(), Default::default());
+        let probe = || {
+            Arc::new(Probe {
+                _following: following.clone(),
+                buffers: Mutex::default(),
+            })
+        };
+        let outputs = probe();
+        let step = |name: &str, inputs| Step {
+            inputs,
+            outputs: outputs.clone(),
+            document: name.into(),
+            values: vec![(name.into(), 0, 1)],
+        };
+        let feed = Feed {
+            document: "input".into(),
+            eval: probe(),
+            values: vec![(0, 0..1, false)],
+        };
+        let cell = |x| Checkpoint {
+            macro_index: 0,
+            t: 0.0,
+            u: vec![x],
+            p: vec![x],
+            leaves: vec![],
+            every: HashMap::new(),
+        };
+        let cells = vec![cell(1.0), cell(2.0)];
+        let states = [0, 1].map(|c: usize| cells[c].u.as_ptr() as usize);
+        let params = cells[0].p.as_ptr() as usize;
+        let source = Arc::new(CellsAtState {
+            steps: vec![step("a", None), step("b", Some(feed))],
+            documents: HashMap::from([("host".into(), vec![0, 1])]),
+            invariant: HashMap::new(),
+            shared: vec![],
+            arrays: false,
+            chunk: AtomicUsize::new(2),
+            disagreed: Mutex::default(),
+            own: RwLock::default(),
+            lending: Mutex::new(()),
+            cells: RwLock::new(cells),
+        });
+        following.set_source(source.clone(), &BTreeMap::new());
+        let fields = source.values("host", &[3.0], &[4.0], 0.0).unwrap();
+        assert_eq!(&*fields["a"], &[2.0, 4.0]);
+        assert_eq!(&*fields["b"], &[8.0, 9.0]);
+        let buffers = outputs.buffers.lock().unwrap();
+        assert_eq!(buffers[0].1, params);
+        let of = |c: usize| [buffers[c].0, buffers[c + 2].0];
+        assert_eq!([of(0), of(1)], states.map(|u| [u, u]));
+        assert_eq!(buffers[2].1, buffers[3].1);
+        let weak = Arc::downgrade(&source);
+        drop(source);
+        assert!(weak.upgrade().is_none());
+    }
 
     /// A macro step taken in pieces, every child of the root sequence a piece
     /// of its own, has the bits, the records and the counts of the whole one.
