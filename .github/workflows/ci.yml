@@ -146,7 +146,11 @@ jobs:
         run: |
           julia --project=julia/EarthSciIntegrator.jl -e '
             using Pkg
-            include("tools/julia-ast.jl")
+            # Defer Pkg.add precompilation to Pkg.test, which builds
+            # EarthSciAST again with the test environment and flags.
+            withenv("JULIA_PKG_PRECOMPILE_AUTO" => "0") do
+                include("tools/julia-ast.jl")
+            end
             @info "Julia runner CPU" Sys.CPU_NAME
             if ENV["JULIA_CI_REGISTRY"] == "cached"
                 @info "Resolving against the registry from the matching main CI depot"
