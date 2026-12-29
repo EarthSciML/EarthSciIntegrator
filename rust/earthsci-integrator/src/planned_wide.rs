@@ -180,6 +180,9 @@ pub(crate) struct WideResults {
     failed: Vec<Option<String>>,
 }
 
+/// One bit per document in the consumption mask below.
+pub(crate) const MAX_DOCUMENTS: usize = u64::BITS as usize;
+
 /// A node run's results, its lane, and the bits of the results it has taken.
 type Taking = (Rc<Vec<WideResults>>, usize, u64);
 
@@ -328,11 +331,32 @@ impl PlannedFrozen {
     }
 }
 
+/// A plain stage document with a lane program covering the entire batch.
+pub(crate) struct WideStage<'a> {
+    doc: WideDoc<'a>,
+    scope: Arc<ScopeCells>,
+    lanes: Arc<CellLanes>,
+}
+
+impl WideStage<'_> {
+    pub(crate) fn evaluate<T: Scalar>(&self, points: &[WidePoint<'_, T>]) -> WideResults {
+        // Plain stages have no held or handed inputs to resolve in group_inputs.
+        self.doc
+            .evaluate_lanes(&self.scope, self.lanes.clone(), points, None, None, &[])
+            .expect("plain stage inputs")
+    }
+}
+
 impl PlannedOperator {
     /// The document of the right-hand side, or of the Jacobian, for lanes
     /// that evaluate it together before each takes its own. `None` where it
     /// reads more than the state, the parameters and the forcing.
-    pub(crate) fn wide_stage(&self, call: Call) -> Option<WideDoc<'_>> {
+    pub(crate) fn wide_stage<'c>(
+        &self,
+        call: Call,
+        sets: &[String],
+        mut cells: impl Iterator<Item = &'c [i32]>,
+    ) -> Option<WideStage<'_>> {
         let doc = match call {
             Call::Jac => self.jacobian.as_ref()?,
             _ => &self.rhs,
@@ -341,11 +365,21 @@ impl PlannedOperator {
             && self.held.is_none()
             && doc.held.is_none()
             && doc.handed.slots.is_empty()
-            && !crate::forcing::holds_pinned();
-        plain.then_some(WideDoc {
-            doc,
-            from: None,
-            held: None,
+            && doc.remap.is_none()
+            && doc.shifts.is_empty();
+        if !plain {
+            return None;
+        }
+        let scope = doc.cells_over(sets)?;
+        let lanes = doc.cell_lanes(&scope, cells.next()?)?;
+        cells.all(|cell| lanes.holds(cell)).then_some(WideStage {
+            doc: WideDoc {
+                doc,
+                from: None,
+                held: None,
+            },
+            scope,
+            lanes,
         })
     }
 
@@ -502,6 +536,19 @@ impl WideDoc<'_> {
             let places: Vec<usize> = own_places.iter().map(|x| x.0).collect();
             lanes = lanes.holding(&places)?;
         }
+        self.evaluate_lanes(&scope, lanes, points, batch, held, &own_places)
+    }
+
+    fn evaluate_lanes<T: Scalar>(
+        &self,
+        scope: &ScopeCells,
+        lanes: Arc<CellLanes>,
+        points: &[WidePoint<'_, T>],
+        batch: Option<usize>,
+        held: Option<&WideResults>,
+        own_places: &[(usize, usize)],
+    ) -> Option<WideResults> {
+        let doc = self.doc;
         let width = lanes.n_scattered();
         let mut failed: Vec<Option<String>> = vec![None; points.len()];
         let mut requests: Vec<Option<Request>> = Vec::with_capacity(points.len());
@@ -533,7 +580,7 @@ impl WideDoc<'_> {
                 Some(b) => b,
                 None => {
                     let last = kept.of_column.get(&q.column);
-                    let base = Base::new(doc, &lanes, forcing, q.p, &own_places, last);
+                    let base = Base::new(doc, &lanes, forcing, q.p, own_places, last);
                     if let Ok(inputs) = &base.inputs {
                         kept.of_column.insert(q.column, Arc::clone(inputs));
                     }

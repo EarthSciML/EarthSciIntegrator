@@ -1405,6 +1405,55 @@ fn a_threaded_leaf_failure_renumbers_the_entire_invocation_path() {
     assert_eq!(failure(3, "threads"), alone);
 }
 
+#[test]
+fn lockstep_reports_the_first_rhs_document_failure() {
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let test = "lockstep_rhs_fault";
+    let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "dt_scope": "global"});
+    let path = lockstep_inputs(
+        test,
+        &lockstep_rates(12),
+        "KPP_Rodas3",
+        control,
+        json!({"max": 4}),
+    );
+    let file = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+    let vars = &mut model["models"]["Box"]["variables"];
+    vars["table"] = json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
+    // Two groups fault at different indices, so the first failure matters.
+    vars["selector"] = json!({"type": "parameter", "shape": ["cell"],
+        "default": [1,1,3,1,1,1,1,4,1,1,1,1]});
+    let rhs = &mut model["models"]["Box"]["equations"][0]["rhs"]["expr"];
+    let rate = rhs.take();
+    *rhs = json!({"op": "+", "args": [rate, {"op": "index", "args": ["table",
+        {"op": "floor", "args": [{"op": "index", "args": ["selector", "i"]}]}
+    ]}]});
+    std::fs::write(file, serde_json::to_vec(&model).unwrap()).unwrap();
+    let failure = |threads, lanes| {
+        let dir = scratch(&[test, &format!("{lanes}x{threads}")]);
+        try_run_lockstep(&path, &dir, threads, Some(lanes), false, Some(2))
+            .0
+            .expect_err("the table lookup must fail")
+    };
+    let alone = failure(1, 1);
+    assert!(
+        alone.to_string().contains("its right-hand-side document"),
+        "{alone}"
+    );
+    for threads in [1, 3] {
+        for lanes in [2, 5, 12] {
+            assert_eq!(
+                failure(threads, lanes),
+                alone,
+                "{lanes} lanes, {threads} threads"
+            );
+        }
+    }
+}
+
 /// D232, spec/partitioning.md §3.5: a shared call for the right-hand sides or
 /// Jacobians of a lock-step batch that fails where every group's own
 /// evaluation succeeds (the test hook refuses every call over more than one
