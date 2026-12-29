@@ -16,13 +16,50 @@ use crate::lanes::{CellLanes, Inputs, Request};
 use std::cell::Cell;
 use std::rc::Rc;
 
+/// The model state a lane evaluates at.
+pub(crate) enum WideState<'a, T> {
+    Whole(&'a [T]),
+    /// `model` with the values `own` at `dofs`: a leaf's state over the
+    /// background that its lanes share.
+    Over {
+        model: &'a [T],
+        dofs: &'a crate::leaf::LeafDofs,
+        own: &'a [T],
+    },
+}
+
+impl<T> WideState<'_, T> {
+    fn model(&self) -> &[T] {
+        match *self {
+            WideState::Whole(u) => u,
+            WideState::Over { model, .. } => model,
+        }
+    }
+
+    /// The values the lane has of its own.
+    fn own(&self) -> &[T] {
+        match *self {
+            WideState::Whole(_) => &[],
+            WideState::Over { own, .. } => own,
+        }
+    }
+
+    /// Whose elements these are ([`crate::leaf::LeafDofs::id`]; 0: none).
+    fn owner(&self) -> u64 {
+        match *self {
+            WideState::Whole(_) => 0,
+            WideState::Over { dofs, .. } => dofs.id(),
+        }
+    }
+}
+
 /// One lane of a wide evaluation: the column of a lifted run it is of (0 in
 /// any other run), the group, its cell, and the state, parameters, time and
 /// handed-on values its node evaluates at.
 pub(crate) struct WidePoint<'a, T> {
     pub(crate) column: usize,
     pub(crate) group: usize,
-    pub(crate) u: &'a [T],
+    pub(crate) u: WideState<'a, T>,
     pub(crate) cell: &'a [i32],
     pub(crate) p: &'a [f64],
     pub(crate) t: f64,
@@ -50,7 +87,12 @@ impl<T> WidePoint<'_, T> {
 struct GroupInputs {
     /// The group's cell.
     cell: Vec<i32>,
-    /// `(position in the column, element of the model state)`.
+    /// Whose elements the lane has values of its own for
+    /// ([`WideState::owner`]), and `(position in the column, place among
+    /// them)`.
+    owner: u64,
+    own: Vec<(usize, usize)>,
+    /// `(position in the column, element of the model state)` of the others.
     model: Vec<(usize, usize)>,
     /// `(position in the column, source, observed, element, its place among
     /// the group's elements of the observed)`.
@@ -287,6 +329,26 @@ impl PlannedFrozen {
 }
 
 impl PlannedOperator {
+    /// The document of the right-hand side, or of the Jacobian, for lanes
+    /// that evaluate it together before each takes its own. `None` where it
+    /// reads more than the state, the parameters and the forcing.
+    pub(crate) fn wide_stage(&self, call: Call) -> Option<WideDoc<'_>> {
+        let doc = match call {
+            Call::Jac => self.jacobian.as_ref()?,
+            _ => &self.rhs,
+        };
+        let plain = self.switching.is_none()
+            && self.held.is_none()
+            && doc.held.is_none()
+            && doc.handed.slots.is_empty()
+            && !crate::forcing::holds_pinned();
+        plain.then_some(WideDoc {
+            doc,
+            from: None,
+            held: None,
+        })
+    }
+
     /// The documents of a right-hand-side evaluation at the start of a leaf's
     /// step in a group of `sets`: the held inputs', when it has them, and its
     /// own. `None` where a group's evaluations are not only these, each at the
@@ -383,8 +445,18 @@ impl WideDoc<'_> {
             }
             model.retain(|&(k, _)| inputs.iter().all(|&(at, _)| at != k));
         }
+        let mut own = Vec::new();
+        if let WideState::Over { dofs, .. } = point.u {
+            model.retain(|&(k, i)| {
+                let place = dofs.binary_search(&i);
+                own.extend(place.map(|j| (k, j)));
+                place.is_err()
+            });
+        }
         Some(GroupInputs {
             cell: point.cell.to_vec(),
+            owner: point.u.owner(),
+            own,
             model,
             handed,
             held: inputs,
@@ -433,10 +505,15 @@ impl WideDoc<'_> {
         let width = lanes.n_scattered();
         let mut failed: Vec<Option<String>> = vec![None; points.len()];
         let mut requests: Vec<Option<Request>> = Vec::with_capacity(points.len());
-        let mut kept = scope.wide.lock().expect("wide inputs");
-        let kept = &mut *kept;
+        // While another thread evaluates its lanes, these find the places of
+        // their inputs again rather than wait.
+        let mut found = WideInputs::default();
+        let mut kept = scope.wide.try_lock().ok();
+        let kept = kept.as_deref_mut().unwrap_or(&mut found);
         for q in points {
-            if (kept.groups.get(&q.group)).is_none_or(|g| g.cell != q.cell) {
+            if (kept.groups.get(&q.group))
+                .is_none_or(|g| g.cell != q.cell || g.owner != q.u.owner())
+            {
                 let inputs = self.group_inputs(&lanes, q, held)?;
                 kept.groups.insert(q.group, inputs);
             }
@@ -549,8 +626,12 @@ impl WideDoc<'_> {
         let mut r = request.unwrap_or_else(|| lanes.empty_request(of, q.cell));
         r.set_at(of, q.t);
         r.hold(own);
+        let (model, own) = (q.u.model(), q.u.own());
         for &(k, i) in &inputs.model {
-            r.set(k, q.u[i].to_f64());
+            r.set(k, model[i].to_f64());
+        }
+        for &(k, j) in &inputs.own {
+            r.set(k, own[j].to_f64());
         }
         let mut span: Option<(Source, Arc<crate::handed::Values>)> = None;
         for &(k, key, m, e, place) in &inputs.handed {

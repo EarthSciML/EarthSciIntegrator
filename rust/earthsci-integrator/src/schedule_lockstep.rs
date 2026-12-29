@@ -267,16 +267,23 @@ pub(super) fn batch<'m, T: Scalar>(
         let LeafMethod::Ros(m, _) = &sched.leaves[leaves[lanes[attempting[0]].g].1].method else {
             unreachable!("checked by lockstep_leaves")
         };
-        earthsci_integrator_solvers::ros_lanes::attempt(
-            m,
-            &mut HostLanes {
-                lanes: &mut runs,
-                factors: &mut factors,
-                scope: &scope,
-            },
-            &attempting,
-        );
+        let mut host = HostLanes {
+            lanes: &mut runs,
+            factors: &mut factors,
+            scope: &scope,
+            sets,
+            group: &|l| (batch[l], &groups[batch[l]].cells),
+            broken: None,
+        };
+        earthsci_integrator_solvers::ros_lanes::attempt(m, &mut host, &attempting);
+        if let Some((l, e)) = host.broken {
+            runs[l] = None;
+            fail(&mut lanes[l], Error::Run(e));
+        }
         for &l in &attempting {
+            if runs[l].is_none() {
+                continue;
+            }
             lanes[l].attempts += 1;
             runs[l].as_mut().expect("attempting").decide();
         }
