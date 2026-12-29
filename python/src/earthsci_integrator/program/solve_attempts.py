@@ -463,9 +463,7 @@ class Invocation:
 
         keeps = jnp.array([row.keeps for row in rows])
         if kept is not None:
-            keeping, blocks = self._keeping
-            assert keeping.layout is not None
-            layout = keeping.layout
+            layout, blocks = self._keeping
 
         def start_of(row: jax.Array) -> jax.Array:
             return jnp.where(from_initial[row], initial, warm)
@@ -757,18 +755,18 @@ class Invocation:
         return lambda start: iterate(system, step, test, start)
 
     @cached_property
-    def _keeping(self) -> tuple[AlgebraicSystem, Blocks]:
-        """Return the equations of the node's own method, at no state in particular, and the
-        blocks that stop on their own, each of which keeps its rows of the Jacobian."""
+    def _keeping(self) -> tuple[BlockLayout, Blocks]:
+        """Return the layout of the Jacobian that the node's own method forms, and the blocks
+        that stop on their own, each of which keeps its rows of it."""
         method, problem = self.node.method, self.context.problem
         system = self._system(method, jnp.asarray(problem.u0), jnp.zeros(()), (), {})
-        return system, stopping_blocks(system, *self._iteration(method))
+        assert system.layout is not None
+        return system.layout, stopping_blocks(system, *self._iteration(method))
 
     def no_jacobian(self) -> KeptRows:
         """Return what a solve that keeps its Jacobian has before it formed any."""
-        system, blocks = self._keeping
-        assert system.layout is not None
-        return KeptRows(jnp.zeros(system.layout.shape), jnp.zeros(blocks.count, bool))
+        layout, blocks = self._keeping
+        return KeptRows(jnp.zeros(layout.shape), jnp.zeros(blocks.count, bool))
 
     def _iteration(
         self, method: NonlinearMethod

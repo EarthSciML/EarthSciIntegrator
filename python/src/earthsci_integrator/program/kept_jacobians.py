@@ -18,19 +18,21 @@ from .solve_attempts import Invocation
 class KeptJacobians:
     """Those of the `solve` nodes below one `subcycle` node."""
 
-    empty: dict[str, KeptJacobian]
-    """What each node starts an invocation of the subcycle with, by its id."""
+    solves: dict[str, Invocation]
+    """What the invocations of each node have in common, by its id."""
 
     @classmethod
     def of(cls, node: SubcycleNode, context: BuildContext) -> "KeptJacobians":
         """A replay has none, because its solves take their solutions from the tape."""
         solves = [] if context.replayed else _keeping(node.child)
-        made = {solve.id: Invocation.of(solve, context).no_jacobian() for solve in solves}
-        return cls({name: KeptJacobian(none, none) for name, none in made.items()})
+        return cls({solve.id: Invocation.of(solve, context) for solve in solves})
 
     def enter(self, carry: Carry) -> Carry:
         """Return the carry at the start of an invocation."""
-        return carry._replace(jacobians=self.empty)
+        none = {name: solve.no_jacobian() for name, solve in self.solves.items()}
+        return carry._replace(
+            jacobians={name: KeptJacobian(kept, kept) for name, kept in none.items()}
+        )
 
     def leave(self, carry: Carry, before: Carry) -> Carry:
         """Return the carry at the end of an invocation that began with `before`."""
