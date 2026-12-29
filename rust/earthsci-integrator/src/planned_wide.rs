@@ -105,21 +105,24 @@ impl<'a> Base<'a> {
     /// lane holds for itself; `kept`, the column's last, where they are these.
     fn new(
         doc: &Document,
+        lanes: &CellLanes,
         forcing: &'a Forcing,
         p: &'a [f64],
         own: &[(usize, usize)],
         kept: Option<&Arc<Inputs>>,
     ) -> Self {
-        let value = |s: &ParamSource| match *s {
+        let value = |i: usize| match doc.p_index[i] {
+            _ if own.iter().any(|&(k, _)| k == i) => f64::NAN,
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let mut params: Vec<f64> = doc.p_index.iter().map(value).collect();
-        own.iter().for_each(|&(k, _)| params[k] = f64::NAN);
         let fs = doc.array_inputs.forcing_set(&doc.prog, forcing, p);
-        let inputs = fs.map(|fs| match kept.filter(|i| i.are(&params, &fs)) {
-            Some(kept) => Arc::clone(kept),
-            None => Inputs::new(params, &fs),
+        let inputs = fs.map(|fs| {
+            let new = Inputs::new(doc.p_index.len(), value, lanes.parameter_reads(), &fs);
+            match kept.filter(|i| i.same(&new)) {
+                Some(kept) => Arc::clone(kept),
+                None => Arc::new(new),
+            }
         });
         Base { p, forcing, inputs }
     }
@@ -560,7 +563,7 @@ impl WideDoc<'_> {
                 Some(b) => b,
                 None => {
                     let last = kept.of_column.get(&q.column);
-                    let base = Base::new(doc, forcing, q.p, &own_places, last);
+                    let base = Base::new(doc, &lanes, forcing, q.p, &own_places, last);
                     if let Ok(inputs) = &base.inputs {
                         kept.of_column.insert(q.column, Arc::clone(inputs));
                     }

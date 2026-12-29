@@ -844,6 +844,9 @@ pub struct Program {
     /// clipped to the ranges it reads: what [`Program::eval_with_extra`]
     /// copies in. Equal to `map` when the program may read all of `u`.
     read_map: Vec<(usize, usize, usize)>,
+    /// The places of the scalar parameters the program may read
+    /// ([`RhsProgram::parameter_reads`]), when they are known.
+    parameter_reads: Option<Vec<usize>>,
     /// Each observed [`Program::observed`] reports: its flattened name and
     /// its probe state's block (program offset, length). `None` unless the
     /// program was built by [`Program::with_observed`].
@@ -982,6 +985,7 @@ impl Program {
         }
         let read_map = read_map(&map, prog.state_reads().as_deref());
         Ok(Program {
+            parameter_reads: prog.parameter_reads(),
             prog,
             p,
             forcing,
@@ -1031,6 +1035,7 @@ impl Program {
             prog: self.prog.clone(),
             threads: self.threads.clone(),
             p: self.p.clone(),
+            parameter_reads: self.parameter_reads.clone(),
             forcing: self.forcing.clone(),
             sets: Mutex::new(ForcingSets::default()),
             blocks: self.blocks.clone(),
@@ -1403,9 +1408,7 @@ impl Program {
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
         if let Some(plan) = self.lane_plan(s, cells) {
-            for (i, slot) in s.p.iter_mut().enumerate() {
-                *slot = p(i);
-            }
+            self.fill_parameters(&mut s.p, p);
             for b in &plan.batches {
                 s.cp.eval_batch_filled(
                     &cells[b.cells.clone()],
@@ -1627,8 +1630,15 @@ impl Program {
                 s.u[off..off + vals.len()].copy_from_slice(vals);
             }
         }
-        for (i, slot) in s.p.iter_mut().enumerate() {
-            *slot = p(i);
+        self.fill_parameters(&mut s.p, p);
+    }
+
+    /// Writes the parameters the program may read into `to`; what it does not
+    /// read stays as it is.
+    fn fill_parameters(&self, to: &mut [f64], p: impl Fn(usize) -> f64) {
+        match &self.parameter_reads {
+            Some(reads) => reads.iter().for_each(|&k| to[k] = p(k)),
+            None => (to.iter_mut().enumerate()).for_each(|(k, slot)| *slot = p(k)),
         }
     }
 

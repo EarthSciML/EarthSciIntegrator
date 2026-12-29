@@ -119,16 +119,23 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
         let r = b.records.iter().find(|r| r.name == "fuse").unwrap();
         assert!(b.program && !r.ran && r.fired == 0, "{}", b.label);
     }
-    let fuse = |s: &earthsci_integrator::passes::PassSummary| {
+    let tape_pass = |s: &earthsci_integrator::passes::PassSummary, name: &str| {
         s.passes
             .iter()
-            .find(|p| p.name == "fuse" && p.backend == Some("tape"))
+            .find(|p| p.name == name && p.backend == Some("tape"))
             .cloned()
-            .unwrap_or_else(|| panic!("no tape record of fuse in\n{s}"))
+            .unwrap_or_else(|| panic!("no tape record of {name} in\n{s}"))
     };
-    let (fd, fo) = (fuse(&d), fuse(&o));
+    let (fd, fo) = (tape_pass(&d, "fuse"), tape_pass(&o, "fuse"));
     assert!(fd.on && fd.builds == d.builds, "{d}");
     assert!(!fo.on && fo.builds == 0 && fo.fired == 0, "{o}");
+    for summary in [&d, &o] {
+        let read_axes = tape_pass(summary, "read_axes");
+        assert!(
+            read_axes.on && read_axes.builds == summary.builds,
+            "{summary}"
+        );
+    }
     // The other backend passes are untouched.
     for (a, b) in d.passes.iter().zip(&o.passes) {
         assert_eq!(a.name, b.name);

@@ -7,7 +7,7 @@
 
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::schedule::{NodeRounds, RunSpec};
 #[cfg(feature = "xla")]
 use earthsci_integrator::{forcing::DataOptions, planned::load_plan_with};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -64,8 +64,13 @@ fn plan_json(dir: &Path) -> Value {
 
 /// Every output of a run of the plan in `dir`, and its outputs' bits.
 fn outputs(dir: &Path) -> (Vec<(f64, Vec<f64>)>, Vec<u64>) {
+    outputs_by(dir, NodeRounds::default())
+}
+
+fn outputs_by(dir: &Path, rounds: NodeRounds) -> (Vec<(f64, Vec<f64>)>, Vec<u64>) {
     let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("load: {e}"));
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    spec.set_node_rounds(rounds);
     let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
     let again = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
     assert_eq!(run.outputs, again.outputs);
@@ -134,6 +139,31 @@ fn handed_observeds_give_the_same_bits() {
     assert!(a.len() > 1);
     assert_eq!(a, b);
     assert_eq!(ua, ub);
+}
+
+/// A solve whose `last_pass` writes `Salt.W` closes the span of `Salt.twice`,
+/// which reads it: the map after the solve computes the value anew (§6.14).
+#[test]
+fn a_last_pass_write_closes_the_span() {
+    let model: Value =
+        serde_json::from_slice(&std::fs::read(fixture().join("last_pass.esm")).unwrap()).unwrap();
+    let mut rc = run_config("last_pass");
+    rc["model"] = json!("model.esm");
+    let on = planned_with("last_pass_on", &rc, |m| *m = model.clone());
+    rc["passes"] = json!({"handed_observeds": false});
+    let off = planned_with("last_pass_off", &rc, |m| *m = model.clone());
+    let enabled = outputs(&on);
+    assert_eq!(enabled, outputs(&off));
+    let lp = load_plan::<f64>(&on).unwrap();
+    let u = &enabled.0.last().unwrap().1;
+    let end = |v: &str| -> Vec<f64> { lp.state_dofs[v].iter().map(|&j| u[j]).collect() };
+    // Set before the solve, from W = 0; after it, from the W it left.
+    assert_eq!(end("Salt.A"), [1.0; 3]);
+    assert_eq!(end("Salt.B"), [10.0; 3]);
+    let w = end("Salt.W");
+    assert!(w.iter().all(|w| *w > 0.0), "{w:?}");
+    let after: Vec<f64> = w.iter().map(|w| 100.0 + 2.0 * w).collect();
+    assert_eq!(end("Salt.C"), after);
 }
 
 #[test]
@@ -439,7 +469,9 @@ fn a_plan_whose_handed_and_documents_disagree_is_refused() {
 /// Two leaves share `Salt.q = K (1 + C)` with a third leaf after the solve.
 /// The solve evaluates its own `q` in the residual and snap predicate even
 /// while that span is open. With `relax.group`, cell 3 stops early and
-/// cell 2 snaps at the cells still taking passes (D190).
+/// cell 2 snaps at the cells still taking passes (D190). So it does where
+/// its passes are made at the solve's cells alone, and where they are made in
+/// shared calls with a lane per cell.
 #[test]
 fn a_relaxation_at_cells_never_reads_handed_values() {
     let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -550,22 +582,28 @@ fn a_relaxation_at_cells_never_reads_handed_values() {
             .any(|e| e["lhs"] == "Salt.q"),
         "{residual}"
     );
-    let was_enabled = profile::enabled();
-    profile::set_enabled(true);
-    let (a, ua) = outputs(&plans[0]);
-    profile::set_enabled(was_enabled);
-    let report = profile::report();
-    assert!(
-        report["documents"].as_array().unwrap().iter().any(|d| {
-            d["document"] == "salt.frozen_residual"
-                && d["at"] == "cells"
-                && d["evaluations"].as_u64().unwrap() > 0
-        }),
-        "{report:#}"
-    );
-    let (b, ub) = outputs(&plans[1]);
-    assert_eq!(a, b);
-    assert_eq!(ua, ub);
+    let [(a, ua), (_, shared)] =
+        [(NodeRounds::Off, "cells"), (NodeRounds::Direct, "lanes")].map(|(rounds, at)| {
+            let was_enabled = profile::enabled();
+            profile::reset();
+            profile::set_enabled(true);
+            let (a, ua) = outputs_by(&plans[0], rounds);
+            profile::set_enabled(was_enabled);
+            let report = profile::report();
+            assert!(
+                report["documents"].as_array().unwrap().iter().any(|d| {
+                    d["document"] == "salt.frozen_residual"
+                        && d["at"] == at
+                        && d["evaluations"].as_u64().unwrap() > 0
+                }),
+                "{at}: {report:#}"
+            );
+            let (b, ub) = outputs_by(&plans[1], rounds);
+            assert_eq!(a, b, "{at}");
+            assert_eq!(ua, ub, "{at}");
+            (a, ua)
+        });
+    assert_eq!(ua, shared);
     // Cell 2 snapped to its lower bound.
     let lp = load_plan::<f64>(&plans[0]).unwrap();
     let e = lp.problem.algebraic["salt"].dofs[1];

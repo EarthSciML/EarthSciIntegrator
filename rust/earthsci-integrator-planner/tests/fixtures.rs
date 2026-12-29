@@ -158,6 +158,7 @@ const CASES: &[(&str, &str)] = &[
     ("handed_observeds", "handed"),
     ("handed_observeds", "unhanded"),
     ("handed_observeds", "switching"),
+    ("handed_observeds", "last_pass"),
     ("kept_observeds", "derivatives"),
     ("kept_observeds", "build_time"),
     ("mapped_unknown", "solved"),
