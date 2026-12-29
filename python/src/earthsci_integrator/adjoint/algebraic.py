@@ -214,17 +214,19 @@ def _of_bounds(
     """Return the cotangents of the parameters that are bounds, for the cotangent `w` of the
     bound of each unknown, and add those of the observeds that are bounds to `by_observed`.
 
-    `sizes` are those of the observeds. An array parameter is one of the model's constants here.
+    `sizes` are those of the observeds. An array parameter that is none of the run's is a constant.
     """
     result, start = jnp.zeros(parameters), 0
     for size, source in bound.parts:
         own, start = w[start : start + size], start + size
-        if not isinstance(source, str):
+        if isinstance(source, slice):
+            # One element can be the bound of all of a state's.
+            result = result.at[source].add(own if source.stop - source.start == size else own.sum())
+        elif not isinstance(source, str):
             continue
-        if source in bound.parameters:
+        elif source in bound.parameters:
             result = result.at[bound.parameters[source]].add(jnp.sum(own))
         else:
-            # One element can be the bound of all of a state's.
             own = own if sizes[source] == size else jnp.sum(own)[None]
             by_observed[source] = by_observed.get(source, 0.0) + own
     return result

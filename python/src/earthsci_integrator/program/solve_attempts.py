@@ -11,6 +11,7 @@ loop ends at the first attempt that converges (spec/methods.md §15.7).
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
+from math import prod
 from typing import NamedTuple, cast
 
 import jax
@@ -58,7 +59,7 @@ from ..operators.interface import (
     Operator,
     no_document_fault,
 )
-from ..problem import StateVariable
+from ..problem import Problem, StateVariable
 from ..schedule import (
     AlternateMethod,
     Newton,
@@ -156,8 +157,9 @@ type _Values = Mapping[str, jax.Array]
 class Quantity:
     """A bound or a scale of each unknown."""
 
-    parts: tuple[tuple[int, Bound | np.ndarray], ...]
-    """For each state, its size and where the value of its elements comes from."""
+    parts: tuple[tuple[int, Bound | np.ndarray | slice], ...]
+    """For each state, its size and where the value of its elements comes from. A slice is of the
+    parameters of the run."""
     absent: float
     """The value where there is none."""
     parameters: Mapping[str, int]
@@ -168,6 +170,8 @@ class Quantity:
             value: jax.Array | np.ndarray | float
             if source is None:
                 value = self.absent
+            elif isinstance(source, slice):
+                value = p[source]
             elif not isinstance(source, str):
                 value = source
             else:
@@ -186,18 +190,23 @@ def _quantity(
     absent: float,
     states: Sequence[StateVariable],
     equations: AlgebraicEquations,
-    parameters: Sequence[str],
+    problem: Problem,
     node: str,
 ) -> Quantity:
     """Resolve what `sources` names. A parameter comes before an observed, and that before an
     array parameter (spec/run-config.md §4.10)."""
+    parameters = problem.param_names
     sizes = equations.observeds.sizes if equations.observeds is not None else {}
-    parts: list[tuple[int, Bound | np.ndarray]] = []
+    parts: list[tuple[int, Bound | np.ndarray | slice]] = []
     for state in states:
-        source: Bound | np.ndarray = sources.get(state.name)
+        source: Bound | np.ndarray | slice = sources.get(state.name)
         if isinstance(source, str) and source not in parameters:
             if source in sizes:
                 size = sizes[source]
+            elif source in problem.fields:
+                start, shape = problem.fields[source]
+                size = prod(shape)
+                source = slice(start, start + size)
             elif source in equations.arrays:
                 source = equations.arrays[source]
                 size = source.size
@@ -342,7 +351,7 @@ class Invocation:
             )
         lower = {name: below for name, (below, _) in equations.bounds.items()}
         upper = {name: above for name, (_, above) in equations.bounds.items()}
-        shared = states, equations, problem.param_names, node.id
+        shared = states, equations, problem, node.id
         return cls(
             node,
             context,

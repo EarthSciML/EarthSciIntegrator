@@ -386,6 +386,16 @@ def test_a_map_in_a_gradient_with_respect_to_data_is_refused():
     assert error.value.node == "kept"
 
 
+def test_observeds_held_during_a_step_are_refused():
+    """spec/plan.md §5.4.1: what the held values change with has no derivative."""
+    golden = FIXTURES / "held_inputs/split.golden"
+    variable = load_plan(golden).spec.problem.layout.variables[0].name
+    wanted = {"functional": {"sum": variable, "over": "final"}, "wrt": ["u0"]}
+    plan = load_plan(golden, adjoint=wanted)
+    with pytest.raises(UnsupportedError, match="the adjoint of observeds held during a step"):
+        gradient(plan)
+
+
 def test_initial_equations_without_their_derivatives_are_refused():
     spec = golden("initial_condition/auto").spec
     spec = replace(spec, problem=replace(spec.problem, initial_state=None))

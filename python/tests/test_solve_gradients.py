@@ -7,6 +7,7 @@ converge to 1e-12, which the oracle's one Newton step squares.
 import json
 import math
 from dataclasses import replace
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -15,9 +16,11 @@ import pytest
 
 from differentiated_plans import FIXTURES, fixture_config, make_plan
 from earthsci_integrator import UnsupportedError, gradient, load_plan
+from earthsci_integrator.forcing import DataBuffer
 from earthsci_integrator.host.tape import SolveRecord
 from earthsci_integrator.operators.interface import (
     AlgebraicEquations,
+    DataWindow,
     DenseLayout,
     MapEvaluation,
     MapProducts,
@@ -189,6 +192,19 @@ def test_what_is_refused():
     refused("operator 'g', which has no vjp_p", run_of(given=without))
 
 
+def test_data_that_a_solve_reads_is_refused_in_a_gradient_with_respect_to_it():
+    given = problem()
+    data = DataBuffer.constant("F", np.ones(2))
+    window = DataWindow(name="F", buffer=0, declared=(2,), offset=(0,), shape=(2,))
+    given = replace(given, forcing=(data,), windows=(window,))
+    for name, read in {"g": {0}, "decay": set()}.items():
+        object.__setattr__(given.operators[name], "buffers", frozenset(read))
+    spec = run_of(given=given)
+    adjoint = replace(spec.config.adjoint, wrt=("forcing:F",))
+    spec = replace(spec, config=replace(spec.config, adjoint=adjoint))
+    refused("with respect to data that the solve of operator 'g' reads", spec)
+
+
 # Plans
 
 
@@ -231,6 +247,24 @@ def test_a_planned_bound_at_a_scaled_parameter(tmp_path):
     made = gradient(plan)
     np.testing.assert_array_equal(made.run.final_state, [0.375, 0.0])
     assert math.isclose(by_name(plan, made)["cap"], 0.375, rel_tol=1e-14)
+
+
+def test_a_planned_bound_that_is_an_array(tmp_path):
+    """2 z_1 + z_2 = b_1 and z_1 + 2 z_2 = b_2 with 0 <= z <= zmax. For b = (1, 1) the first is at
+    its bound of 0.25, and so z_2 = (b_2 - zmax_1) / 2."""
+    config = fixture_config("toy_box_lcp/newton")
+    model = json.loads(Path(config["model"]).read_text())
+    model["models"]["Box"]["variables"]["b"]["default"] = [1.0, 1.0]
+    (tmp_path / "model.esm").write_text(json.dumps(model))
+    wanted = {"functional": {"sum": "Box.z", "over": "final"}, "wrt": ["fields:Box.*"]}
+    config |= {"model": str(tmp_path / "model.esm"), "adjoint": wanted}
+    plan = load_plan(make_plan(tmp_path / "made", config), adjoint=wanted)
+    made = gradient(plan)
+    np.testing.assert_allclose(made.run.final_state, [0.25, 0.375], rtol=1e-12)
+    found = by_name(plan, made)
+    assert math.isclose(found["zmax[1]"], 0.5, rel_tol=1e-12)
+    assert math.isclose(found["b[2]"], 0.5, rel_tol=1e-12)
+    assert found["zmax[2]"] == found["b[1]"] == 0.0
 
 
 def test_a_planned_solve_of_each_cell():

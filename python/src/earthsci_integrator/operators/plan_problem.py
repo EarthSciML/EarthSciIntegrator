@@ -534,13 +534,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         named = {source for pair in limits.values() for source in pair}
         named.update(source for node in solves for source in node.method.scale.values())
         arrays = {source for source in named if isinstance(source, str)}
-        arrays -= {*parameters, *listed}
-        if held := sorted(arrays & fields.keys()):
-            raise UnsupportedError(
-                f"the adjoint with respect to a field that is a bound or a scale of a solve "
-                f"({', '.join(held)})",
-                solves[0].id,
-            )
+        arrays -= {*parameters, *listed, *fields}
         # The document has a default for a data-fed parameter too, which is not its value.
         if fed := sorted(arrays & {*data_names, *kept_names}):
             raise UnsupportedError(
