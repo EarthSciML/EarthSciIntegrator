@@ -390,7 +390,7 @@ fn constructs_without_a_recorded_form_are_refused() {
         "variables": {"T": {"type": "unknown", "shape": ["lev"], "default": 1.0}},
         "equations": [{"lhs": d("T"), "rhs": -0.5}]
     });
-    composed["coupling"] = json!([{"type": "operator_compose", "systems": ["Column", "Extra"]}]);
+    composed["coupling"] = json!([{"type": "operator_compose", "systems": ["Extra", "Column"]}]);
     check(
         "composed",
         &composed,

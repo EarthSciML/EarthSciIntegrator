@@ -117,12 +117,7 @@ pub(crate) fn take_cell(
             ),
         ));
     }
-    if let Some(name) = cell.field_terms.keys().next() {
-        return Err(unsupported(
-            "/model",
-            format!("the equation of {name} has a term over the whole field"),
-        ));
-    }
+    check_states(&flat, &cell)?;
     let outputs = declare_outputs(&mut flat, &cell)?;
     let host = read(file, flat)?;
     let axes = cell
@@ -145,6 +140,26 @@ pub(crate) fn take_cell(
     };
     lift.check_sources()?;
     Ok((document, system, Arc::new(lift)))
+}
+
+/// The states of the cells are the cells' alone: `flat`, the rest of the
+/// model, neither adds terms to their equations nor starts them.
+fn check_states(flat: &FlattenedSystem, cell: &earthsci_ast::LiftedCell) -> Result<()> {
+    let lifted = |x: &&String| cell.variables.contains_key(*x);
+    let why = if let Some(applied) = flat.applied.first() {
+        format!(
+            "{}, composed onto the states of {}, has terms over the whole field in the equations of a lifted component",
+            applied.operators.join(", "),
+            applied.target
+        )
+    } else if let Some(x) = flat.field_ics.iter().map(|(x, _)| x).find(lifted) {
+        format!("a component that is not lifted gives {x}, a state of a lifted component, its start value")
+    } else if let Some(x) = flat.state_variables.keys().find(lifted) {
+        format!("the equation of {x}, a state of a lifted component, has a term of a component that is not lifted")
+    } else {
+        return Ok(());
+    };
+    Err(unsupported("/model", why))
 }
 
 /// Declares each lifted variable that `flat`, the rest of the model, reads as

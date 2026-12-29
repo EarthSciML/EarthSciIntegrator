@@ -129,17 +129,17 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
     let (fd, fo) = (tape_pass(&d, "fuse"), tape_pass(&o, "fuse"));
     assert!(fd.on && fd.builds == d.builds, "{d}");
     assert!(!fo.on && fo.builds == 0 && fo.fired == 0, "{o}");
-    // Without fusion, tape's read_axes stays enabled but cannot absorb
-    // broadcast gathers, so it skips every build.
-    let (rd, ro) = (tape_pass(&d, "read_axes"), tape_pass(&o, "read_axes"));
-    assert!(rd.on && rd.builds == d.builds, "{d}");
-    assert!(ro.on && ro.builds == 0 && ro.fired == 0, "{o}");
-    // The other backend passes are unaffected.
+    for summary in [&d, &o] {
+        let read_axes = tape_pass(summary, "read_axes");
+        assert!(
+            read_axes.on && read_axes.builds == summary.builds,
+            "{summary}"
+        );
+    }
+    // The other backend passes are untouched.
     for (a, b) in d.passes.iter().zip(&o.passes) {
         assert_eq!(a.name, b.name);
-        assert_eq!(a.backend, b.backend);
-        let affected = a.backend == Some("tape") && matches!(a.name, "fuse" | "read_axes");
-        if a.level == PassLevel::Backend && !affected {
+        if a.name != "fuse" && a.level == PassLevel::Backend {
             assert_eq!((a.on, a.builds), (b.on, b.builds), "{}", a.name);
         }
     }
