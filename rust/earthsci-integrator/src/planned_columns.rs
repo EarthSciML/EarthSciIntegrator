@@ -145,13 +145,13 @@ struct Held {
     lanes: LaneProgram,
     u: Vec<Run>,
     aux: Vec<Run>,
-    /// The array parameters a call reads that each lane holds: the slot, its
-    /// length and its elements.
+    /// The array parameters that each lane holds: the slot, its length and its
+    /// elements.
     arrays: Vec<(usize, usize, Vec<Run>)>,
     /// Those the lanes share, and every scalar parameter they do.
     shared: Vec<(usize, Vec<From>)>,
     params: Vec<Param>,
-    /// Whether a call reads a slot that is no array parameter.
+    /// Whether the program has a slot that is no array parameter.
     data: bool,
     /// Per frozen observed, its elements in the results: `(first element of
     /// the observed, of the results, number)`.
@@ -271,7 +271,7 @@ impl Held {
             places.push(of);
         }
         let (mut arrays, mut shared, mut data) = (Vec::new(), Vec::new(), false);
-        for k in lanes.forcing_reads() {
+        for k in 0..lanes.forcing_slots().len() {
             let slot = doc.array_inputs.slots.iter().find(|(s, _)| *s == k);
             let Some((_, r)) = slot else {
                 data = true;
