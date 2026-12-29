@@ -7,6 +7,7 @@ from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ..operators.interface import DecoupledLayout, Evaluation, MatrixLayout
 from .linear import LeafGMRES, LinearSolver, shifted
@@ -39,6 +40,9 @@ class Linearized:
     layout: MatrixLayout
     """The storage of the leaf's matrices. Its positions are the leaf's states."""
     solver: LinearSolver
+    algebraic: np.ndarray | None = None
+    """bool: the rows of algebraic equations, which are 0 = f. `None` when every row is
+    u' = f (spec/methods.md §14.1)."""
     correct: SolveCorrection | None = None
     """What replaces every solution of a solver that does not solve to the rounding of f64."""
 
@@ -47,13 +51,21 @@ class Linearized:
         """Whether a solution can be NaN although the factors can be used."""
         return isinstance(self.solver, LeafGMRES)
 
+    def of_differential(self, value: jax.Array) -> jax.Array:
+        """Return `value` with zeros in the rows of the algebraic equations.
+
+        It is the product of the mass matrix M with `value`.
+        """
+        return of_differential_rows(self.algebraic, value)
+
     def factor(self, jacobian: jax.Array, sigma: jax.Array) -> tuple[Any, jax.Array]:
-        """Factor `sigma * I - jacobian`.
+        """Factor `sigma * M - jacobian`, where M is the identity unless there are algebraic
+        rows.
 
         Returns the factors and whether they can be used: a scalar for a dense matrix, one
         element per cell for a block-diagonal one.
         """
-        matrix = shifted(self.layout, jacobian, sigma)
+        matrix = shifted(self.layout, jacobian, sigma, self.algebraic)
         factors, usable = self.solver.factor(matrix)
         return (factors if self.correct is None else (matrix, factors)), usable
 
@@ -64,6 +76,11 @@ class Linearized:
         matrix, factors = factors
         layout = cast(BlockLayout | DecoupledLayout, self.layout)
         return self.correct(layout, self.solver, matrix, b, self.solver.solve(factors, b))
+
+
+def of_differential_rows(algebraic: np.ndarray | None, value: jax.Array) -> jax.Array:
+    """Return `value` with zeros in the rows that `algebraic` marks, if there are any."""
+    return value if algebraic is None else jnp.where(algebraic, 0.0, value)
 
 
 class Work(NamedTuple):

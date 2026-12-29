@@ -44,7 +44,7 @@ from ..operators.interface import (
     Operator,
     no_document_fault,
 )
-from ..schedule import LeafNode
+from ..schedule import StepOptions
 from ..tableau import Tableau, tableau
 from ..time_arithmetic import stage_time
 from .context import BuildContext
@@ -187,7 +187,7 @@ class StepMethod(Protocol):
 
 
 def step_method(
-    node: LeafNode, context: BuildContext, positions: np.ndarray, tolerances: Tolerances
+    node: StepOptions, context: BuildContext, positions: np.ndarray, tolerances: Tolerances
 ) -> StepMethod:
     """Return the method of a leaf that advances the states at `positions`.
 
@@ -521,7 +521,7 @@ class OneStageMethod:
 
 
 def _one_stage_method(
-    node: LeafNode, context: BuildContext, positions: np.ndarray, newton: NewtonOptions
+    node: StepOptions, context: BuildContext, positions: np.ndarray, newton: NewtonOptions
 ) -> OneStageMethod:
     theta = 1.0 if node.theta is None else node.theta
     names = node.operators if node.imex is None else node.imex.implicit

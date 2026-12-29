@@ -6,16 +6,23 @@ the state stays on the device, and Python acts only at outputs, forcing updates 
 
 **Status:** under construction. The hand-written toy problems of [`spec/toy-problems.md`](../spec/toy-problems.md) run
 under schedules of explicit, Rosenbrock and implicit methods, at fixed steps or steps they choose from an error
-estimate, `split_explicit`, `subcycle`, `every` and `solve` nodes, step limits, frozen operators and maps. So do plans
-of the same constructs, whose data may change during the run. Running a plan needs the `plan` extra: EarthSciAST,
-whose `jax` compiler builds the operators from the plan's documents, EarthSciIO, which reads the data and writes the
-output streams, and MessagePack, for restart files. With `RunOptions(history=True)` a run keeps its tape and its
-checkpoints. `replay` repeats a run from its tape, and `Spans` runs any part of it again from a checkpoint. `gradient`
-returns the derivative of the functional that the run configuration's `adjoint` names, by the discrete adjoint, for
-schedules of every one-step method and for `sequence`, `strang` and `subcycle` nodes, and for maps over the
-hand-written operators. The derivatives of a plan's operators come from the documents that the planner derived, never
-from JAX. A plan without output streams does not keep the `adjoint` it was made with, so `load_plan(directory,
-adjoint=...)` takes it. Plans hold no derivatives of maps, by gridded fields or by data yet.
+estimate, `split_explicit`, `subcycle`, `every`, `solve` and `coupled` nodes, step limits, frozen operators and maps.
+So do plans of the same constructs, whose data may change during the run. Running a plan needs the `plan` extra:
+EarthSciAST, whose `jax` compiler builds the operators from the plan's documents, EarthSciIO, which reads the data and
+writes the output streams, and MessagePack, for restart files. With `RunOptions(history=True)` a run keeps its tape
+and its checkpoints. `replay` repeats a run from its tape, and `Spans` runs any part of it again from a checkpoint.
+`gradient` returns the derivative of the functional that the run configuration's `adjoint` names, by the discrete
+adjoint, for schedules of every one-step method and for `sequence`, `strang`, `subcycle` and `coupled` nodes, and for
+maps over the hand-written operators. The derivatives of a plan's operators come from the documents that the planner
+derived, never from JAX. A plan without output streams does not keep the `adjoint` it was made with, so
+`load_plan(directory, adjoint=...)` takes it. Plans hold no derivatives of maps, by gridded fields or by data yet.
+
+A `coupled` node without algebraic operators is a leaf. One with them integrates an index-1 system, and solves for
+its unknowns at the start of each of its invocations. No `coupled` node takes `frozen` operators yet, and one with
+algebraic operators needs `step.dt` or `step.limits`, and no `ptc.step_limit` in `initialize`. It has no gradient if a
+parameter is bound to a step size with `bind_dt`, or if `initialize` recovers with `scale_param`. With a Rosenbrock
+method the gradient also needs second derivatives of the residual, which a plan does not hold: such a plan has no
+gradient by parameters, and one by the initial state only if the residual is linear.
 
 The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from` resumes it.
 A restart file is read by the runtime that wrote it, and needs `step.dt` or `step.limits`. A run with `restart` has no
@@ -26,9 +33,9 @@ The linear systems of an implicit or Rosenbrock leaf may be solved by `gmres`, w
 `none` or `bjacobi_ilu0`, and `block_lu` may keep its factors in single precision (`precision.<leaf>.factors: f32`)
 and take `refine` sweeps of iterative refinement. Gradients go through both. Only this runtime has these options: the
 Julia and Rust runtimes refuse them, and have `gmres` in `solve` nodes alone. Refused by name are the preconditioners
-`column_bjacobi` and `asm_lu`, the solvers `bicgstab` and `matrix_free`, `gmres` in a `coupled` node, `refine` with
-factors in f64, factors in f32 with a solver other than `block_lu` or with a classical Rosenbrock method, such as
-Rodas4, and every other precision.
+`column_bjacobi` and `asm_lu`, the solvers `bicgstab` and `matrix_free`, `gmres` and factors in f32 in a
+`coupled` node, `refine` with factors in f64, factors in f32 with a solver other than `block_lu` or with a classical
+Rosenbrock method, such as Rodas4, and every other precision.
 
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 

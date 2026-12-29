@@ -122,7 +122,7 @@ def _correction(
 ) -> jax.Array:
     """Take a Newton step with the leaf's solver for sigma I - J at the stage state."""
     at = stage.known + stage.gamma * z
-    residual = z - stage.h * f(at, stage.t).value
+    residual = stage.of_differential(z) - stage.h * f(at, stage.t).value
     jacobian = linear.jac(at, stage.t).value
     if tangent:
         # Keep the primal unchanged and differentiate only the residual.

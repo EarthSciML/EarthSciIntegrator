@@ -367,10 +367,28 @@ class CoupledNode(StepOptions):
 
     initialize: NonlinearMethod | None = None
     """`None` when the node has no algebraic operator."""
+    algebraic: tuple[str, ...] = ()
+    """Those of its operators that are algebraic, in the node's order."""
 
     @property
     def locates_surfaces(self) -> bool:
         return self.initialize is None and super().locates_surfaces
+
+    @property
+    def initialization(self) -> "SolveNode | None":
+        """The solve that makes the unknowns consistent at the start of an invocation, if the
+        node has unknowns."""
+        if not self.algebraic:
+            return None
+        assert self.initialize is not None
+        return SolveNode(
+            id=self.id,
+            operator=self.algebraic[0],
+            solved_with=self.algebraic[1:],
+            unknowns=(),
+            method=self.initialize,
+            uses_increment=self.uses_increment,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -458,13 +476,16 @@ class SolveNode:
     id: str
     operator: str
     unknowns: tuple[str, ...]
+    """Empty for all that the operators solve for."""
     method: NonlinearMethod
     warm_start: Literal["previous", "initial"] = "previous"
     uses_increment: tuple[IncrementBinding, ...] = ()
+    solved_with: tuple[str, ...] = ()
+    """Further algebraic operators of the same system, in a `coupled` node's initialization."""
 
     @property
     def operators(self) -> tuple[str, ...]:
-        return (self.operator,)
+        return (self.operator, *self.solved_with)
 
     @property
     def bind_dt(self) -> Bindings:

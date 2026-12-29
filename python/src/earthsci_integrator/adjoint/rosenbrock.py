@@ -11,6 +11,7 @@ import numpy as np
 from ..kernels.explicit import first_failed
 from ..kernels.linear import LeafGMRES, shifted
 from ..kernels.linear.rows import BlockLayout, meets_transposed
+from ..kernels.linearized import of_differential_rows
 from ..kernels.newton import KAPPA
 from ..kernels.sums import add_up
 from ..operators.interface import DecoupledLayout
@@ -52,7 +53,7 @@ def transposed_solver(
     """
     linear = linearization.at_step(equations.place, equations.p, equations.forcing)
     jacobian = linear.jac(u, t)
-    matrix, solver = shifted(linear.layout, jacobian.value, sigma), linear.solver
+    matrix, solver = shifted(linear.layout, jacobian.value, sigma, linear.algebraic), linear.solver
     if isinstance(solver, LeafGMRES) and of_stage:
         solver = solver.at_most(KAPPA)
     factors, usable = solver.factor(matrix)
@@ -140,7 +141,10 @@ class RosenbrockAdjoint:
             of_slope = [
                 *stages.scaled(b, i, 1.0, w),
                 *stages.weighted(by_state, i, 1.0, of_state),
-                *stages.weighted(by_coupling, i, lambda c: c / h, of_rhs),
+                *(
+                    of_differential_rows(self.linearization.algebraic, x)
+                    for x in stages.weighted(by_coupling, i, lambda c: c / h, of_rhs)
+                ),
                 *direct,
             ]
             mu, missed = solve(add_up(of_slope))

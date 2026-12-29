@@ -16,6 +16,7 @@ from ..errors import ConfigError, ForcingReadError, UnsupportedError
 from ..forcing import DataBuffer
 from ..problem import Problem, StateLayout
 from ..schedule import (
+    CoupledNode,
     MapNode,
     MaximumLimit,
     RunConfig,
@@ -86,7 +87,11 @@ def scheduled_operators(files: "PlanFiles") -> tuple[str, ...]:
     names: dict[str, None] = {}
     for name, node in _uses(files.config.schedule):
         entry = files.raw["operators"][name]
-        if entry["kind"] != ("algebraic" if isinstance(node, SolveNode) else "rhs"):
+        # Which operators of a `coupled` node are algebraic was read from their kinds.
+        solved = isinstance(node, SolveNode) or (
+            isinstance(node, CoupledNode) and name in node.algebraic
+        )
+        if entry["kind"] != ("algebraic" if solved else "rhs"):
             raise UnsupportedError(f"operator {name!r} of kind {entry['kind']!r}", node.id)
         if not isinstance(node, SplitExplicitNode):
             for key in _SPLIT_OBSERVEDS:
@@ -108,6 +113,15 @@ def _uses(
         elif isinstance(node, StepOptions | SplitExplicitNode):
             for name in node.evaluated if isinstance(node, StepOptions) else node.operators:
                 yield name, node
+
+
+def _solves(root: ScheduleNode) -> Iterator[SolveNode]:
+    """Yield the `solve` nodes and the initializations of the `coupled` nodes."""
+    for node in walk(root):
+        if isinstance(node, SolveNode):
+            yield node
+        elif isinstance(node, CoupledNode) and (solve := node.initialization) is not None:
+            yield solve
 
 
 def scheduled_maps(root: ScheduleNode) -> tuple[str, ...]:
@@ -366,7 +380,8 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 else None
             ),
         )
-        if files.config.adjoint is None or kinds[name] == "residual":
+        # The adjoint of a `solve` node is not implemented, but that of a `coupled` one is.
+        if files.config.adjoint is None or name not in with_adjoint:
             return made
         return differentiated(made)
 
@@ -420,11 +435,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             state: (pair.get("lb"), pair.get("ub"))
             for state, pair in entry.get("bounds", {}).items()
         }
-        solves = [
-            node
-            for node in walk(files.config.schedule)
-            if isinstance(node, SolveNode) and node.operator == name
-        ]
+        solves = [node for node in _solves(files.config.schedule) if name in node.operators]
         named = {source for pair in limits.values() for source in pair}
         named.update(source for node in solves for source in node.method.scale.values())
         arrays = {source for source in named if isinstance(source, str)}
@@ -503,6 +514,9 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             limit_readers=readers("limit", limit_names),
         )
 
+    with_adjoint = {
+        name for name, node in _uses(files.config.schedule) if not isinstance(node, SolveNode)
+    }
     operators = {name: operator(name) for name in names}
     algebraic = {name: algebraic_equations(name) for name in names if kinds[name] == "residual"}
     planned_maps = {name: planned_map(name) for name in map_names}
