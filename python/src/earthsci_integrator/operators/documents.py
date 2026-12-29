@@ -129,8 +129,8 @@ def _index_sets(document: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
 
 
 def _initial_names(document: Mapping[str, Any]) -> frozenset[str]:
-    """Return every name in a document's `ic` equations, and in the equations of the observeds
-    that these name."""
+    """Return every name in a document's equations at the start, those of an initialization
+    system included, and in the equations of the observeds that these name."""
     read: dict[str, set[str]] = {}
     pending: set[str] = set()
     models = list(document.get("models", {}).values())
@@ -144,8 +144,8 @@ def _initial_names(document: Mapping[str, Any]) -> frozenset[str]:
             match lhs:
                 case str(name) | {"op": "index", "args": [str(name), *_]}:
                     read.setdefault(name, set()).update(_strings(equation["rhs"]))
-                case {"op": "ic"}:
-                    pending.update(_strings(equation["rhs"]))
+                case dict() if _reads_the_start(lhs):
+                    pending.update(_strings(lhs), _strings(equation["rhs"]))
     found: set[str] = set()
     while pending:
         name = pending.pop()
@@ -153,6 +153,17 @@ def _initial_names(document: Mapping[str, Any]) -> frozenset[str]:
             found.add(name)
             pending |= read.get(name, set())
     return frozenset(found)
+
+
+def _reads_the_start(expression: Any) -> bool:
+    match expression:
+        case {"op": "ic"}:
+            return True
+        case dict():
+            return any(_reads_the_start(each) for each in expression.values())
+        case list():
+            return any(_reads_the_start(each) for each in expression)
+    return False
 
 
 def _strings(expression: Any) -> Iterator[str]:
