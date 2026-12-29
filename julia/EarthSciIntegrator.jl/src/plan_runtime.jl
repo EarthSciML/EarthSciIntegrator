@@ -56,10 +56,9 @@ Whether the slots `w.U` and parameters `w.P` just filled, the time `t` and
 the forcing set `set` are those of the workspace's last whole-domain
 evaluation, bit for bit and by the set's epoch (which a change of a run-time
 array parameter, a stored array or an invariant value moves, as each gives a
-new set). The whole slot buffer is compared, not only the blocks the program
-reads, as Julia's EarthSciAST has no counterpart of the Rust `state_reads()`
-to take that set from. Either way `w` then records them as the last inputs:
-the slot buffers are exchanged, so the next call fills the older one.
+new set). The comparison covers the entire state buffer, including blocks
+the program never reads. After either result, `w` records the inputs by
+exchanging state buffers so the next call fills the older one.
 """
 function same_inputs!(w::DocWorkspace, t::Float64, set)
     if w.last === nothing
@@ -423,6 +422,13 @@ struct CellReadBlock
     strides::Vector{Int}
 end
 
+# A document's state blocks at a cell: `all`, those its output holds, and
+# `read`, those whose values its program reads.
+struct CellBlocks
+    all::Vector{CellReadBlock}
+    read::Vector{CellReadBlock}
+end
+
 """
     DocSlots
 
@@ -523,7 +529,7 @@ mutable struct PlanDocument
     # Shared by solves restricted to groups. The inverse depends on the
     # model-to-layout binding, and the block geometry on the cell sets.
     const cell_bindings::Vector{Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}}
-    const cell_blocks::Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}
+    const cell_blocks::Dict{Vector{String}, Union{Nothing, CellBlocks}}
 
     # The fields in order. The default constructor would be compiled for the
     # program's and the Problem's types, again for each document.
@@ -951,7 +957,7 @@ function build_flat_document(
     return PlanDocument(
         String(path), prog, nslots, Int[], Int[], ArrayInputs(), slots, Float64.(u0), threads, DocWorkspace[w], DocWorkspace[], ReentrantLock(), nothing, nothing,
         prob.f!, prob, keep ? flat : nothing, source, projection_prepared, load_builds, baked, fpnames, Int[], Ref{Any}(nothing), builds,
-        Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, Vector{CellReadBlock}}}()
+        Tuple{Union{Nothing, Vector{Int}}, Vector{Int}}[], Dict{Vector{String}, Union{Nothing, CellBlocks}}()
     )
 end
 
