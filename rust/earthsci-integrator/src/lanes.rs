@@ -1482,8 +1482,8 @@ pub(crate) struct CellLanes {
     /// not known), in fill order: its slot at the cell origin and
     /// its block (an index into `axes`).
     gather: Vec<(usize, usize)>,
-    /// Per element of a written block: its lane element, its slot at the
-    /// cell origin and its block.
+    /// Per element of a written block that the document's reader takes: its
+    /// lane element, its slot at the cell origin and its block.
     scatter: Vec<(usize, usize, usize)>,
     /// Per lane block, the whole-domain stride and storage origin of each
     /// lane set's axis.
@@ -1925,7 +1925,7 @@ impl CellLanes {
                     gather.push((slot, k));
                     fill.push((b.offset + e, Source::Leaf(0)));
                 }
-                if written {
+                if written && doc.hands_back(slot) {
                     scatter.push((b.offset + e, slot, k));
                 }
             }
