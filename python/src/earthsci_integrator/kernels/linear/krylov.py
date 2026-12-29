@@ -3,7 +3,6 @@ a leaf (§4.5)."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import Any, NamedTuple, Protocol
 
 import jax
@@ -374,22 +373,25 @@ class LeafGMRES:
         solvers = tuple(replace(own, rtol=min(own.rtol, limit)) for own in self.solvers)
         return replace(self, solvers=solvers)
 
-    def factor(self, matrix: jax.Array) -> tuple[tuple[_Attempt, ...], jax.Array]:
-        """Factor the preconditioners, and say for each cell whether one can be used."""
+    def factor(self, matrix: jax.Array) -> tuple[_Attempt, jax.Array]:
+        """Factor the primary preconditioner and report whether either attempt is usable."""
         cells = matrix.T[:, :, None]
-        made = tuple(_Attempt(*self._each(own.factor)(cells)) for own in self.solvers)
-        return made, jnp.any(jnp.stack([own.usable for own in made]), axis=0)
+        primary = _Attempt(*self._each(self.solvers[0].factor)(cells))
+        # Only the identity can rescue an unusable ILU, and it is always usable.
+        if len(self.solvers) == 2 and isinstance(self.solvers[1].preconditioner, Unpreconditioned):
+            return primary, jnp.ones_like(primary.usable)
+        return primary, primary.usable
 
-    def solve(self, factors: tuple[_Attempt, ...], b: jax.Array) -> jax.Array:
+    def solve(self, factors: _Attempt, b: jax.Array) -> jax.Array:
         """Return the solution x of A x = b, or NaN in the cells that miss the tolerance."""
         return self.attempt(factors, b).x
 
-    def solve_transposed(self, factors: tuple[_Attempt, ...], b: jax.Array) -> jax.Array:
+    def solve_transposed(self, factors: _Attempt, b: jax.Array) -> jax.Array:
         """Return the solution x of Aᵀ x = b, or NaN in the cells that miss the tolerance."""
         return self.attempt(factors, b, transposed=True).x
 
     def attempt(
-        self, factors: tuple[_Attempt, ...], b: jax.Array, *, transposed: bool = False
+        self, factors: _Attempt, b: jax.Array, *, transposed: bool = False
     ) -> KrylovSolution:
         """Return the same as `solve` or `solve_transposed`, with the iterations in each cell,
         those of the fallback included, and whether it converged."""
@@ -406,12 +408,19 @@ class LeafGMRES:
 
             return self._each(cell)(*attempt, needed, by_cell)
 
-        found = run(self.solvers[0], factors[0], jnp.ones(self.layout.cells, bool))
-        for own, attempt in zip(self.solvers[1:], factors[1:], strict=True):
+        first = self.solvers[0]
+        found = run(first, factors, jnp.ones(self.layout.cells, bool))
+        if len(self.solvers) == 2:
+            fallback = self.solvers[1]
             missed = ~found.converged
-            again = lax.cond(
-                jnp.any(missed), partial(run, own, attempt, missed), lambda found=found: found
-            )
+
+            def retry() -> KrylovSolution:
+                attempt = factors
+                if type(first.preconditioner) is not type(fallback.preconditioner):
+                    attempt = _Attempt(*self._each(fallback.factor)(factors.factors.matrix))
+                return run(fallback, attempt, missed)
+
+            again = lax.cond(jnp.any(missed), retry, lambda: found)
             found = KrylovSolution(
                 x=jnp.where(missed[:, None], again.x, found.x),
                 iterations=found.iterations + jnp.where(missed, again.iterations, 0),

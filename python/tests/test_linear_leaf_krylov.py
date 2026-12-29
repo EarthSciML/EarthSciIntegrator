@@ -172,6 +172,27 @@ def test_the_fallback_solves_what_the_first_preconditioner_does_not(first, fallb
     np.testing.assert_array_equal(attempt(rescued, entries, b)[0], named)
 
 
+def test_fallback_ilu_is_factored_only_on_a_miss(monkeypatch):
+    layout, entries = stored(np.diag([2.0, 3.0]))
+    solver = solver_of(layout, precond="none", fallback="bjacobi_ilu0", maxiter=1)
+    ilu = type(solver.solvers[1].preconditioner)
+    factor = ilu.factor
+    calls = []
+
+    def counted(self, matrix):
+        calls.append(None)
+        return factor(self, matrix)
+
+    monkeypatch.setattr(ilu, "factor", counted)
+    # Count executed calls, avoiding tracing of both branches of lax.cond.
+    with jax.disable_jit():
+        factors, _ = solver.factor(jnp.asarray(entries))
+        solver.solve(factors, jnp.array([2.0, 0.0]))
+        assert not calls
+        solver.solve(factors, jnp.array([2.0, 3.0]))
+        assert len(calls) == 1
+
+
 def test_a_matrix_is_singular_if_no_preconditioner_can_be_used():
     layout, _ = stored(np.zeros((3, 3)))
     entries, b = np.zeros((3, 1)), np.ones(3)
