@@ -165,14 +165,15 @@ def test_one_macro_step_whose_adjoint_is_nan(number, monkeypatch):
     made = gradient(spec)
     steps = adjoint_checks.dot_product_mismatch(spec, made).macro_steps
     assert steps > 2
-    products, calls = adjoint_checks._products, []
+    products, calls = adjoint_checks._times, []
 
-    def with_nan(of, du, dp):
+    def with_nan(of, change):
         calls.append(of)
-        found = products(of, du, dp)
-        return [each * np.nan for each in found] if len(calls) - 1 == number % steps else found
+        found = products(of, change)
+        # Each step has two, those of the state and of the parameters.
+        return found * np.nan if len(calls) - 1 == 2 * (number % steps) else found
 
-    monkeypatch.setattr(adjoint_checks, "_products", with_nan)
+    monkeypatch.setattr(adjoint_checks, "_times", with_nan)
     mismatch = adjoint_checks.dot_product_mismatch(spec, made)
     assert mismatch.macro_step == np.inf and mismatch.whole_run <= 1e-12
 
