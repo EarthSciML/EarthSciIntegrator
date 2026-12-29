@@ -678,6 +678,7 @@ end
             subcycle = only(m for m in AR.allnodes(run.root) if m isa AR.GroupedSubcycleNode)
             solves = [m for g in subcycle.children for m in AR.allnodes(g) if m isa AR.SolveNode]
             @test length(solves) == 2
+            @test all(m -> m.cells !== nothing, solves)
             @test all(m -> all(at -> length(at) == 3, m.take[].at), solves)
             AR.forward!(run; history = true)
             @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 0.0, 9.933, 0.0, 0.0]; atol = 1.0e-12)
