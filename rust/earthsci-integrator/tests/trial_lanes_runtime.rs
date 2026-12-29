@@ -13,12 +13,16 @@ use earthsci_integrator::lanes::{
 };
 use earthsci_integrator::leaf::jacobian_reuse_stats;
 use earthsci_integrator::planned::load_plan;
-use earthsci_integrator::schedule::{direct_served, NodeRounds, RunSpec};
+use earthsci_integrator::schedule::{direct_served, ForwardRun, NodeRounds, RunSpec};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::Ordering;
+
+#[path = "common/trial_toy.rs"]
+mod trial_toy;
+use trial_toy::{config, toy};
 
 const CELLS: usize = 7;
 
@@ -32,55 +36,9 @@ fn record(width: usize, _: usize, _: usize) {
     WIDTHS.with_borrow_mut(|w| w.insert(width));
 }
 
-fn config(chord: Value, reuse: Value, lead: bool, bound: bool) -> Value {
-    let mut leaf = json!({"id": "leaf", "leaf": "dyn", "alg": "ROS2", "dt": "step",
-        "linsolve": "dense_lu", "control": {"dt_scope": "global"}});
-    if bound {
-        leaf["bind_dt"] = json!({"Box.h": "node"});
-    }
-    let solve = json!({"id": "solve", "solve": "alg", "unknowns": ["Box.z"], "method": {
-        "newton": {"chord": chord}, "converged": {"residual": 1e-12}, "maxiter": 20}});
-    let sequence = if lead { [solve, leaf] } else { [leaf, solve] };
-    let mut node = json!({
-        "id": "sub", "group": ["cell"], "subcycle": {"sequence": sequence},
-        "limits": [{"max": 2.5}], "resolution": "none",
-        "tolerance": {"reltol": 1e-3, "abstol": 1e-5, "locate": ["Box.poor"],
-                      "hold": ["Box.poor"], "reuse_jacobian": reuse}
-    });
-    if lead {
-        node["after"] = json!("solve");
-    }
-    json!({
-        "esm_integrator": "0.1.0",
-        "model": "model.esm",
-        "operators": {
-            "dyn": {"select": {"variables": ["Box.x", "Box.s"], "locality": "pointwise"}},
-            "alg": {"select": {"variables": ["Box.z"]}}
-        },
-        "time": {"start": 0, "end": 10},
-        "step": {"dt": 5},
-        "schedule": {"sequence": [node]}
-    })
-}
-
 #[test]
 fn every_number_of_places_gives_each_group_alone() {
-    let toy =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys/kept_chord.esm");
-    let mut model: Value = serde_json::from_slice(&std::fs::read(toy).unwrap()).unwrap();
-    model["index_sets"]["cell"]["size"] = json!(CELLS);
-    let k: Vec<f64> = (0..CELLS).map(|i| 0.05 + 0.06 * i as f64).collect();
-    model["models"]["Box"]["variables"]["k"]["default"] = json!(k);
-    // The leaf reads the regime, which its trials hold: x' = -k x (1 + poor).
-    let factors = &mut model["models"]["Box"]["equations"][2]["rhs"]["expr"]["args"];
-    let poor = json!({"op": "index", "args": ["poor", "i"]});
-    let factor = json!({"op": "+", "args": [1, poor]});
-    factors.as_array_mut().unwrap().push(factor);
-    // A cubic residual, c z + z^3 = 1, whose solves take different numbers of
-    // iterations.
-    let sum = &mut model["models"]["Box"]["equations"][4]["lhs"]["expr"]["args"][0];
-    let z = json!({"op": "index", "args": ["z", "i"]});
-    *sum = json!({"op": "+", "args": [sum.take(), {"op": "^", "args": [z, 3]}]});
+    let model = toy(CELLS);
     // The same with a rate that depends on the length of the leaf's step.
     let mut stepped = model.clone();
     stepped["models"]["Box"]["variables"]["h"] =
@@ -168,6 +126,21 @@ fn every_number_of_places_gives_each_group_alone() {
                 );
             }
         }
+        // Resumed from the checkpoint between its macro steps, the run ends in
+        // the same state.
+        spec.set_node_rounds(NodeRounds::Direct);
+        spec.set_lanes(CELLS);
+        spec.set_threads(1);
+        let whole = spec
+            .forward_with_history(&spec.u0(), &spec.problem.p)
+            .unwrap();
+        assert_eq!(whole.checkpoints.len(), 3, "{name}");
+        let rest = spec
+            .forward_from_with_history(&whole.checkpoints[1])
+            .unwrap();
+        let bits = |u: &[f64]| u.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let end = |r: &ForwardRun<f64>| bits(&r.checkpoints.last().unwrap().u);
+        assert_eq!(end(&rest), end(&whole), "{name}: resumed");
         // A call that fails where none of its lanes fails alone ends the run.
         if bound {
             // Debug builds count them.
