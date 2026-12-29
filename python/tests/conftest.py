@@ -15,3 +15,34 @@ import pytest
 def rng() -> np.random.Generator:
     """A random generator with a fixed seed."""
     return np.random.default_rng(20261224)
+
+
+@pytest.fixture
+def modes(monkeypatch):
+    """Collect the mode at the start of each invocation and after each accepted step."""
+    import jax
+    import numpy as np
+
+    from earthsci_integrator.program import switching
+
+    seen = []
+
+    def collect(taken, side, sliding):
+        if taken:
+            seen.append((side.tolist(), np.flatnonzero(sliding).tolist()))
+
+    begin, settle = switching.Watcher.begin, switching.Watcher.settle
+
+    def begun(self, *args):
+        watch, hindrance = begin(self, *args)
+        jax.debug.callback(collect, True, *watch.mode, ordered=True)
+        return watch, hindrance
+
+    def settled(self, watch, ending, u, t, advances, moved):
+        after = settle(self, watch, ending, u, t, advances, moved)
+        jax.debug.callback(collect, advances, *after[0].mode, ordered=True)
+        return after
+
+    monkeypatch.setattr(switching.Watcher, "begin", begun)
+    monkeypatch.setattr(switching.Watcher, "settle", settled)
+    return seen

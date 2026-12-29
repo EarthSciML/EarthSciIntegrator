@@ -8752,7 +8752,8 @@ impl<T: Scalar> RunSpec<T> {
             crate::profile::macro_steps(columns.len());
         }
         let arrays = has_array_parameters(&self.problem.param_names);
-        let mut lanes = Vec::with_capacity(columns.len());
+        let chunk = columns.len();
+        let mut lanes = Vec::with_capacity(chunk);
         let mut every = Vec::with_capacity(columns.len());
         for ((c, guesses), seen) in columns.iter_mut().zip(initial.1).zip(&mut *seen) {
             let mut ex = self.macro_exec(
@@ -8765,7 +8766,7 @@ impl<T: Scalar> RunSpec<T> {
             );
             ex.occ = std::mem::take(seen);
             lanes.push(ColumnLane {
-                params: crate::planned::ParamCache::new(&c.p, arrays),
+                params: crate::planned::ParamCache::new(&c.p, arrays, chunk),
                 ex,
                 u: &mut c.u,
                 handed: Default::default(),
@@ -8922,6 +8923,7 @@ fn solves_of_columns<T: Scalar>(
             cells.expect("checked by columns_together").0.n_cells()
         };
         let batch = (!compact).then(|| lanes.iter().map(|lane| cells(&lane.ex)).sum());
+        let _params = enter_all(lanes);
         let mut jobs: Vec<_> = (lanes.iter_mut())
             .filter_map(|lane| lane.ex.started.as_mut()?.job())
             .collect();
@@ -8934,6 +8936,14 @@ fn solves_of_columns<T: Scalar>(
         }
         ex.exec_node(node, u, t0, t1, false, entries[c].params.as_deref())
     })
+}
+
+/// The parameter scopes of every lane, for a node whose calls hold lanes of
+/// several columns: each finds the forcing sets of its own column's
+/// parameters. Between such nodes only the running column's scope is live
+/// ([`each_lane`]).
+fn enter_all<'a, T: Scalar>(lanes: &[ColumnLane<'a, T>]) -> crate::planned::ParamScope<'a> {
+    crate::planned::ParamScope::enter_columns(lanes.iter().map(|lane| &lane.params))
 }
 
 /// Runs the grouped subcycle `node` for every lane as [`Exec::exec_node`]
@@ -8959,19 +8969,19 @@ fn groups_of_columns<T: Scalar>(
     let _node = crate::profile::node(id);
     let paths: Vec<String> = lanes.iter_mut().map(|lane| lane.ex.path(id)).collect();
     let _profile = crate::profile::group(id, groups.len());
+    let _params = enter_all(lanes);
     // As for one column: the parameters a map has changed get a scope.
     let params: Vec<_> = lanes.iter().map(|lane| lane.ex.p.clone()).collect();
-    let _scopes: Vec<_> = (params.iter().zip(&*lanes))
+    let owned: Vec<_> = (params.iter().zip(&*lanes))
         .filter_map(|(p, lane)| match p {
             ExecParams::Owned(p) if !crate::planned::ParamScope::has_binding_buffers(p) => {
                 let arrays = has_array_parameters(&lane.ex.problem.param_names);
-                Some(crate::planned::ParamScope::enter_with_binding_buffers(
-                    p, arrays,
-                ))
+                Some(crate::planned::ParamCache::new(p, arrays, 1))
             }
             _ => None,
         })
         .collect();
+    let _scopes = crate::planned::ParamScope::enter_columns(owned.iter());
     let failed: Vec<_> = (lanes.iter())
         .map(|_| AtomicUsize::new(usize::MAX))
         .collect();

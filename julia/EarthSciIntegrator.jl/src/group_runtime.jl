@@ -812,13 +812,13 @@ function repeats_cell_set(layout, sets)
 end
 
 """
-The state blocks read by a document's cell program over `sets` (EarthSciAST
-API_SPEC §5.8). A block carrying every cell set contributes its elements at
-the selected cell. Cache the slots at coordinate zero and the cell strides
-once for all evaluations and restricted solves using these sets. A repeated
-cell set requires a whole-buffer fill (`nothing`).
+The state blocks of a document's cell program over `sets` (EarthSciAST
+API_SPEC §5.8), as [`CellBlocks`](@ref). A block carrying every cell set
+contributes its elements at the selected cell. Cache the slots at coordinate
+zero and the cell strides once for all evaluations and restricted solves using
+these sets. A repeated cell set requires a whole-buffer fill (`nothing`).
 """
-function cell_read_blocks(d::PlanDocument, sets::Vector{String})
+function cell_state_blocks(d::PlanDocument, sets::Vector{String})
     return lock(d.lock) do
         get!(d.cell_blocks, sets) do
             layout = EarthSciAST.tile_layout(d.prog)
@@ -836,9 +836,24 @@ function cell_read_blocks(d::PlanDocument, sets::Vector{String})
                 end
                 push!(blocks, CellReadBlock(b.base, slots, strides))
             end
-            return blocks
+            # A document that computes a Jacobian holds each entry as a state,
+            # which its equations write and never read.
+            reads = EarthSciAST.state_reads(d.prog)
+            reads === nothing && return CellBlocks(blocks, blocks)
+            # state_reads returns ascending ranges, merging adjacent blocks.
+            selected = filter(blocks) do b
+                i = searchsortedlast(reads, b.base; by = first)
+                i > 0 && b.base in reads[i]
+            end
+            return CellBlocks(blocks, selected)
         end
     end
+end
+
+"""Those of the [`cell_state_blocks`](@ref) whose values the program reads: what an evaluation at a cell fills."""
+function cell_read_blocks(d::PlanDocument, sets::Vector{String})
+    b = cell_state_blocks(d, sets)
+    return b === nothing ? nothing : b.read
 end
 
 @inline function cell_read_shift(b::CellReadBlock, cells::AbstractMatrix{Int32}, c::Integer)

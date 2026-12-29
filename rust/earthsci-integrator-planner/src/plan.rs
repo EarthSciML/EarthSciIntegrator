@@ -622,7 +622,7 @@ fn plan_read(
     let Some(mut lift) = info.lift.clone().filter(|l| l.has_host()) else {
         return plan_side(rc, info, options, bands, Vec::new(), BTreeSet::new());
     };
-    lift.check_outputs(&info)?;
+    lift.check_outputs(&info, &rc)?;
     let owners = |model: &ModelInfo| -> BTreeSet<String> {
         let flat = &model.flat;
         let names = flat
@@ -1096,6 +1096,7 @@ fn plan_side(
     schedule::check(
         &root,
         &CheckContext {
+            crossing_sources: &crossing_sources,
             rc: &rc,
             info: &info,
             ops: &ops,

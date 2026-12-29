@@ -2018,7 +2018,13 @@ impl CellLanes {
         for (k, slot) in prog.forcing_slots().iter().enumerate() {
             let (x, y) = (a.inputs.fs.buffer(k), b.inputs.fs.buffer(k));
             // copy_lane_inputs requires shared arrays to have the same backing buffer.
-            if !std::ptr::eq(x, y) {
+            let shared = std::ptr::eq(x, y);
+            COLUMN_BUFFER_OBSERVER.with(|observer| {
+                if let Some(record) = observer.get() {
+                    record(&slot.name, shared);
+                }
+            });
+            if !shared {
                 names.push(slot.name.clone());
             }
         }
@@ -2403,9 +2409,15 @@ impl CellLanes {
     }
 }
 
+type ColumnBufferObserver = fn(&str, bool);
 type GroupCallObserver = fn(usize, usize, usize);
 
 thread_local! {
+    /// Test hook for array buffer identity across column requests.
+    #[doc(hidden)]
+    pub static COLUMN_BUFFER_OBSERVER: std::cell::Cell<Option<ColumnBufferObserver>> =
+        const { std::cell::Cell::new(None) };
+
     /// Test hook for the request count, served lanes and actual program capacity.
     #[doc(hidden)]
     pub static GROUP_CALL_OBSERVER: std::cell::Cell<Option<GroupCallObserver>> =

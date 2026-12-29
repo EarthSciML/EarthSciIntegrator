@@ -30,8 +30,11 @@ class PlainNewton:
         return self.outcome in ("first", "rate", "limit")
 
 
-def plain_newton(f, matrix, known, gamma, t, h, u, guess, rate, tolerances, adaptive, most=10):
-    """Solve z = h f(known + gamma z, t), with `matrix` for sigma I - J (§5.2)."""
+def plain_newton(
+    f, matrix, known, gamma, t, h, u, guess, rate, tolerances, adaptive, most=10, mass=1.0
+):  # fmt: skip
+    """Solve M z = h f(known + gamma z, t), with `matrix` for sigma M - J (§5.2, §14.3). `mass` is
+    the diagonal of M."""
     sigma = 1.0 / (h * gamma)
     z, before, iterates = np.array(guess, dtype=float), None, []
 
@@ -40,7 +43,7 @@ def plain_newton(f, matrix, known, gamma, t, h, u, guess, rate, tolerances, adap
 
     for m in range(1, most + 1):
         at = known + gamma * z
-        increment = np.linalg.solve(matrix, (h * f(at, t) - z) * sigma)
+        increment = np.linalg.solve(matrix, (h * f(at, t) - mass * z) * sigma)
         size = plain_norm(increment, u, at, *tolerances)
         iterates.append(z)
         if not math.isfinite(size):
@@ -79,17 +82,18 @@ class PlainStep:
 
 
 class _Step:
-    def __init__(self, jacobian, u, t, h, gamma, tolerances, adaptive):
+    def __init__(self, jacobian, u, t, h, gamma, tolerances, adaptive, mass=1.0):
         self.u, self.t, self.h, self.gamma = u, t, h, gamma
         self.tolerances, self.adaptive = tolerances, adaptive
-        self.matrix = np.eye(u.size) / (h * gamma) - jacobian(u, t)
+        self.mass = mass
+        self.matrix = mass * np.eye(u.size) / (h * gamma) - jacobian(u, t)
         self.rate, self.made = 1.0, PlainStep(None)
 
     def stage(self, f, known, t, guess):
         """Return the stage's unknown, or `None` if Newton's method fails."""
         solved = plain_newton(
             f, self.matrix, known, self.gamma, t, self.h, self.u, guess, self.rate,
-            self.tolerances, self.adaptive,
+            self.tolerances, self.adaptive, mass=self.mass,
         )  # fmt: skip
         self.rate = solved.rate
         self.made.rhs += len(solved.iterates)
@@ -102,12 +106,14 @@ class _Step:
         return None
 
 
-def plain_sdirk_step(tab, f, jacobian, u, t, h, tolerances, adaptive=False, previous=None):
+def plain_sdirk_step(
+    tab, f, jacobian, u, t, h, tolerances, adaptive=False, previous=None, mass=1.0
+):  # fmt: skip
     """Take one step of a method of §5, with its error estimate if it is adaptive.
 
     `previous` is the state and the time at the start of the last accepted step.
     """
-    step = _Step(jacobian, u, t, h, tab.A[-1][-1], tolerances, adaptive)
+    step = _Step(jacobian, u, t, h, tab.A[-1][-1], tolerances, adaptive, mass)
     made, z, guess = step.made, [], np.zeros_like(u)
     if np.linalg.matrix_rank(step.matrix) < u.size:
         made.failure = "singular"
@@ -125,7 +131,9 @@ def plain_sdirk_step(tab, f, jacobian, u, t, h, tolerances, adaptive=False, prev
     made.u = u + sum(b * value for b, value in zip(tab.b, z, strict=True))
     if adaptive and tab.btilde is not None:
         raw = sum(b * value for b, value in zip(tab.btilde, z, strict=True))
-        made.error = np.linalg.solve(np.eye(u.size) - h * step.gamma * jacobian(u, t), raw)
+        made.error = np.linalg.solve(
+            mass * np.eye(u.size) - h * step.gamma * jacobian(u, t), mass * raw
+        )
     elif adaptive and previous is not None:
         u0, t0 = previous
         slope = (made.u - u) / (h * (t + h - t0)) - (u - u0) / ((t - t0) * (t + h - t0))

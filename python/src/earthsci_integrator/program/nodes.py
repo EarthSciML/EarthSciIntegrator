@@ -1,6 +1,5 @@
 """From a schedule node to the function that advances the model over its interval."""
 
-from ..errors import UnsupportedError
 from ..schedule import (
     CoupledNode,
     EveryNode,
@@ -17,10 +16,6 @@ from . import composite, leaf, solve_node, split_explicit, subcycle
 from .carry import NodeFunction
 from .context import BuildContext
 
-_NOT_IMPLEMENTED = {
-    CoupledNode: "coupled",
-}
-
 
 def build_node(node: ScheduleNode, context: BuildContext) -> NodeFunction:
     """Return the function of a node and everything below it.
@@ -33,7 +28,7 @@ def build_node(node: ScheduleNode, context: BuildContext) -> NodeFunction:
     cannot run.
     """
     match node:
-        case LeafNode():
+        case LeafNode() | CoupledNode():
             return leaf.build_leaf(node, context)
         case SequenceNode():
             return composite.build_sequence(node, context)
@@ -49,5 +44,3 @@ def build_node(node: ScheduleNode, context: BuildContext) -> NodeFunction:
             return solve_node.build_solve(node, context)
         case SplitExplicitNode():
             return split_explicit.build_split_explicit(node, context)
-        case _:
-            raise UnsupportedError(f"the {_NOT_IMPLEMENTED[type(node)]} node", node.id)

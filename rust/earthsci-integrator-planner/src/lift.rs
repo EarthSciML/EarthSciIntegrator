@@ -251,18 +251,30 @@ impl Lift {
     }
 
     /// Every value the host reads of a cell stays what it is while the host
-    /// runs: it reads no time, and no input whose source the host changes.
-    /// `cell` is the cell's model.
-    pub(crate) fn check_outputs(&self, cell: &ModelInfo) -> Result<()> {
+    /// runs: it reads no time, and no input whose source the host changes, a
+    /// state or a parameter that a node sets. `cell` is the cell's model.
+    pub(crate) fn check_outputs(&self, cell: &ModelInfo, rc: &RunConfig) -> Result<()> {
+        let operators = rc.at("/operators").and_then(Value::as_object);
+        let operators = operators.into_iter().flatten();
+        let set = crate::kept::changeable_parameters(
+            &self.host,
+            &rc.value,
+            &Value::Null,
+            &operators.map(|(n, e)| (n.clone(), e.clone())).collect(),
+        );
         let of_cell = crate::kept::observed_reads(cell);
         let of_host = crate::kept::observed_reads(&self.host);
         for x in &self.outputs {
             for read in Self::closure([x.clone()], &of_cell) {
                 let moving = self.inputs.get(&read).and_then(|input| {
                     let reads = Self::reads(input, &of_host);
-                    reads.into_iter().find(|n| self.host.is_state(n))
+                    let moves = |n: &String| self.host.is_state(n) || set.contains(n);
+                    reads.into_iter().find(moves)
                 });
                 let why = match moving {
+                    Some(name) if set.contains(&name) => {
+                        format!("{read}, which follows the parameter {name}, to which a node gives another value")
+                    }
                     Some(state) => format!(
                         "{read}, which follows the state {state} of a component that is not lifted"
                     ),

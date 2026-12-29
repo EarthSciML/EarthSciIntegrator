@@ -18,7 +18,14 @@ from ..operators.interface import no_document_fault
 from ..program.linearization import Linearization
 from ..tableau import Tableau
 from ..time_arithmetic import stage_time
-from .equations import AdjointEquations, Cotangents, combined, state_shapes
+from .equations import (
+    AdjointEquations,
+    Cotangents,
+    Unsolved,
+    combined,
+    first_unsolved,
+    state_shapes,
+)
 from .rosenbrock import transposed_solver
 from .stages import Number, Stages
 
@@ -49,7 +56,7 @@ class SdirkAdjoint:
         readers = stages.readers(a)
 
         def stage(i: Number, done: tuple, *, implicit: bool = True) -> tuple:
-            of_state, of_parameters, fault, singular = done
+            of_state, of_parameters, fault, unsolved = done
             direct = stages.scaled(b, i, h, equations.integrand)
             of_slope = [*stages.scaled(b, i, h, w), *stages.weighted(readers, i, h, of_state)]
             if implicit:
@@ -57,26 +64,29 @@ class SdirkAdjoint:
             omega = add_up(of_slope)
             if implicit:
                 solve, matrix = transposed_solver(
-                    self.linearization, equations, kept[i], times[i], sigma
+                    self.linearization, equations, kept[i], times[i], sigma, of_stage=True
                 )
-                omega = solve(omega * sigma)
-                fault, singular = first_failed(fault, matrix.fault), singular | matrix.singular
+                omega, missed = solve(omega * sigma)
+                unsolved = first_unsolved(fault, unsolved, matrix.unsolved)
+                fault = first_failed(fault, matrix.fault)
+                unsolved = first_unsolved(fault, unsolved, missed)
             made = equations.vjp(kept[i], times[i], omega)
             return (
                 stages.put(of_state, i, add_up([made.u, *direct])),
                 stages.put(of_parameters, i, made.p),
                 first_failed(fault, made.fault),
-                singular,
+                unsolved,
             )
 
-        start = stages.none(w), stages.none(equations.p), no_document_fault(), jnp.bool_(False)
+        nothing = no_document_fault(), jnp.int32(Unsolved.NONE)
+        start = stages.none(w), stages.none(equations.p), *nothing
         if self.table.explicit_first_stage:
             after_first = [i for i in stages.used if i > 0]
             end = stage(0, stages.backwards(stage, start, after_first), implicit=False)
         else:
             end = stages.backwards(stage, start)
-        of_state, of_parameters, fault, singular = end
-        return Cotangents(w + stages.total(of_state), stages.total(of_parameters), fault, singular)
+        of_state, of_parameters, fault, unsolved = end
+        return Cotangents(w + stages.total(of_state), stages.total(of_parameters), fault, unsolved)
 
 
 @dataclass(frozen=True)
@@ -110,11 +120,12 @@ class OneStageAdjoint:
         parts, omega, size = [], w, h * self.theta
         if self.linearization is not None:
             solve, matrix = transposed_solver(
-                self.linearization, equations, after, t + h, 1.0 / size
+                self.linearization, equations, after, t + h, 1.0 / size, of_stage=True
             )
             if equations.integrand is not None:
                 omega = omega + size * equations.integrand
-            omega = solve(omega * (1.0 / size))
+            omega, missed = solve(omega * (1.0 / size))
+            matrix = matrix._replace(unsolved=first_unsolved(matrix.fault, matrix.unsolved, missed))
             parts += [matrix, implicit.vjp(after, t + h, size * omega, of_state=False)]
         if weight != 0.0 and explicit.operators:
             made = explicit.vjp(before, t, (h * weight) * omega)
@@ -150,6 +161,7 @@ class LinearizedAdjoint:
         if equations.integrand is not None:
             # The integral over the step is its size times the integrand after it.
             w = w + h * equations.integrand
-        mu = solve(w)
+        mu, missed = solve(w)
+        matrix = matrix._replace(unsolved=first_unsolved(matrix.fault, matrix.unsolved, missed))
         jacobian = implicit.of_jacobian(before, t, mu[None], change[None])
         return combined([matrix, equations.vjp(before, t, mu), jacobian], w)
