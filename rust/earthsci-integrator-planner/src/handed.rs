@@ -375,25 +375,26 @@ struct Position {
 
 /// Schedule strings except keys and metadata of frozen `every` entries.
 fn strings(node: &Value, out: &mut impl Extend<String>) {
-    match node {
-        Value::String(s) => out.extend([s.clone()]),
-        Value::Object(m) if m.get("every").is_some_and(Value::is_string) => {
-            strings(&m["every"], out)
-        }
-        Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
-        Value::Object(m) => m.values().for_each(|v| strings(v, out)),
-        _ => {}
-    }
+    schedule_names(node, out, false, true);
 }
 
-/// Every key in `node`: a schedule node names states by key too, as a relax
-/// method's `last_pass` does the states it sets (spec/methods.md §15.9).
-fn keys(node: &Value, out: &mut BTreeSet<String>) {
+fn schedule_names(node: &Value, out: &mut impl Extend<String>, keys: bool, values: bool) {
     match node {
-        Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+        Value::String(s) if values => out.extend([s.clone()]),
+        Value::Array(a) => a.iter().for_each(|v| schedule_names(v, out, keys, values)),
         Value::Object(m) => {
-            out.extend(m.keys().cloned());
-            m.values().for_each(|v| keys(v, out))
+            // Frozen entries contribute only the operator as a value, but
+            // write sets still include all keys, even in nested metadata.
+            let frozen = m.get("every").is_some_and(Value::is_string);
+            for (k, v) in m {
+                if keys {
+                    out.extend([k.clone()]);
+                }
+                let read_value = values && (!frozen || k == "every");
+                if keys || read_value {
+                    schedule_names(v, out, keys, read_value);
+                }
+            }
         }
         _ => {}
     }
@@ -408,8 +409,7 @@ fn node_writes(
     writes_of: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    strings(node, &mut names);
-    keys(node, &mut names);
+    schedule_names(node, &mut names, true, true);
     let mut out = BTreeSet::new();
     for n in &names {
         if info.is_state(n) {
@@ -1135,6 +1135,18 @@ pub(crate) fn rewrite(
 mod tests {
     use super::*;
     use crate::kept::wire_defined;
+
+    #[test]
+    fn schedule_keys_only_contribute_to_writes() {
+        let node = json!([{"last_pass": {"W": "x"}}, {"every": "op", "meta": {"id": "skip"}}]);
+        let mut names = Vec::new();
+        strings(&node, &mut names);
+        assert_eq!(names, ["x", "op"]);
+        names.clear();
+        schedule_names(&node, &mut names, true, true);
+        names.sort();
+        assert_eq!(names, ["W", "every", "id", "last_pass", "meta", "op", "x"]);
+    }
 
     #[test]
     fn read_strings_are_replaced_outside_reference_names() {

@@ -82,8 +82,9 @@ using Test
         rc["model"] = "model.esm"
         plan_on = planned(rc; edit = model)
         rc["passes"] = Dict("handed_observeds" => false)
-        @test outputs(plan_on) == outputs(planned(rc; edit = model))
-        u = outputs(plan_on)[end][2]
+        enabled = outputs(plan_on)
+        @test enabled == outputs(planned(rc; edit = model))
+        u = enabled[end][2]
         _, pp = MP.build_plan_run(plan_on)
         at_end(v) = u[MP.layout_dofs(pp, [v])]
         # Set before the solve, from W = 0; after it, from the W it left.

@@ -147,9 +147,10 @@ fn a_last_pass_write_closes_the_span() {
     let on = planned_with("last_pass_on", &rc, |m| *m = model.clone());
     rc["passes"] = json!({"handed_observeds": false});
     let off = planned_with("last_pass_off", &rc, |m| *m = model.clone());
-    assert_eq!(outputs(&on), outputs(&off));
+    let enabled = outputs(&on);
+    assert_eq!(enabled, outputs(&off));
     let lp = load_plan::<f64>(&on).unwrap();
-    let u = outputs(&on).0.pop().unwrap().1;
+    let u = &enabled.0.last().unwrap().1;
     let end = |v: &str| -> Vec<f64> { lp.state_dofs[v].iter().map(|&j| u[j]).collect() };
     // Set before the solve, from W = 0; after it, from the W it left.
     assert_eq!(end("Salt.A"), [1.0; 3]);
