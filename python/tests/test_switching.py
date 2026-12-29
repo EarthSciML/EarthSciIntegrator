@@ -16,8 +16,10 @@ import pytest
 from earthsci_integrator import Capacities, UnsupportedError, replay, run
 from earthsci_integrator.host.replay import Spans
 from earthsci_integrator.host.tape import LeafRecord
+from earthsci_integrator.operators.sites import discover, independent_cells
 from earthsci_integrator.program import leaf as leaf_module
 from earthsci_integrator.program import switching
+from earthsci_integrator.program.carry import initial_carry
 from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.method import Equations
@@ -27,7 +29,8 @@ from earthsci_integrator.schedule import (
     FrozenOperator,
     SequenceNode,
 )
-from hand_built import leaf
+from hand_built import failing, leaf
+from made_plans import at, cellwise, derivative_of, document, op, unknown
 from plain_run import spec_of
 from plain_switching import CannotGoOn, plain_path
 from switching_problem import Switching, lowered, problem_of, spec_for, steps_of
@@ -497,3 +500,114 @@ def test_surfaces_inside_a_composite_node():
         run(replace(spec, problem=problem, config=replace(spec.config, schedule=both))),
     )
     np.testing.assert_allclose(pair.final_state, alone.final_state, rtol=1e-13)
+
+
+def test_only_aligned_array_reads_prove_independence():
+    variables = {"x": unknown(0.0, "cell")}
+    rate = op("ifelse", op("<", at("M.x"), 0.0), 1.0, at("M.x"))
+    grid = op("makearray", regions=[[[1, 4]]], values=[cellwise(rate)])
+    equations = [derivative_of("M.x", grid)]
+    model = document({"M": {"variables": variables, "equations": equations}})
+    (site,) = discover(model)
+    assert independent_cells(model, site)
+    # The comparison is unchanged, but every cell now reads the first cell's state.
+    rate["args"][-1] = at("M.x", 1)
+    assert not independent_cells(model, site)
+
+
+@pytest.mark.parametrize("sliding", [False, True])
+def test_independent_cells_take_constant_grid_calls(sliding):
+    def calls(n):
+        seen = []
+
+        def field(xp, u, t, side):
+            jax.debug.callback(seen.append, t)
+            above = xp.arange(n) + 1.0
+            return xp.where(side < 0, 1.0, -above if sliding else above)
+
+        operator = Switching(field, lambda xp, u, t: u, n, n)
+        operator.surfaces = replace(operator.surfaces, independent_cells=True)
+        surfaces, equations = located(operator, n)
+        u, t = jnp.zeros(n), jnp.float64(0)
+        mode, found = surfaces.start(equations, u, u, t)
+        jax.effects_barrier()
+        assert not found.obstacle
+        np.testing.assert_array_equal(mode.sliding, sliding)
+        start = len(seen)
+        if sliding:
+            made = surfaces.slide(equations, surfaces.p, mode, u, t)
+            np.testing.assert_allclose(made.value, 0, atol=1e-14)
+            jax.effects_barrier()
+        return start, len(seen) - start
+
+    assert calls(4) == calls(64) == (2, 2 if sliding else 0)
+
+
+def test_rejected_crossing_below_dtmin(monkeypatch):
+    attempts = []
+    original = switching.Watcher.ending
+
+    def ending(self, watch, sizes, *args):
+        jax.debug.callback(attempts.append, sizes.crosses)
+        return original(self, watch, sizes, *args)
+
+    monkeypatch.setattr(switching.Watcher, "ending", ending)
+    # The full step returns to the domain, but the crossing at 0.1 is outside it.
+    operator = Switching(
+        lambda xp, u, t, side: xp.full_like(u, 2 * (t - 0.1)),
+        lambda xp, u, t: xp.array([t - 0.1]),
+        1,
+        1,
+        state_free=[0],
+    )
+    control = Control(dt0=1.0, dtmin=0.2, maxiters=10)
+    result = run(spec_for(operator, [0.009], control=control, domain=Domain(nonnegative="all")))
+    assert result.retcode == "DtLessThanMin"
+    jax.effects_barrier()
+    assert sum(attempts) == 1
+
+
+def test_rejected_overshoot_does_not_check_the_monitor():
+    operator = Switching(lambda xp, u, t, side: -u, lambda xp, u, t: u + 1, 1, 1)
+    original = operator.switching
+
+    def checked(u, p, t, forcing):
+        return original(u, p, t, forcing)._replace(fault=failing(u[0] > 1.1))
+
+    operator.switching = checked
+    result = run(spec_for(operator, [1.0], dt0=4.0))
+    assert result.succeeded and result.rejected > 0
+    np.testing.assert_allclose(result.final_state, [np.exp(-4)], rtol=1e-5)
+
+
+def test_frozen_fault_at_initial_surface():
+    own = one_surface(lambda t: 1.0, lambda t: -2.0)
+    frozen = one_surface(lambda t: 0.0, lambda t: 3.0, name="frozen")
+    original = frozen.rhs
+    frozen.rhs = lambda *args: original(*args)._replace(fault=failing(True))
+    spec = spec_for(own, [1.0], frozen, frozen=(FrozenOperator("frozen"),))
+    context = build_context(spec)
+    system = leaf_module.LeafSystem.of(spec.config.schedule, context)
+    carry = initial_carry(context, spec.problem.u0, spec.problem.p, 0.0)
+    surfaces, equations = located(own, 1)
+    u, t = jnp.ones(1), jnp.float64(0)
+    added = system.frozen(equations, u, t, surfaces.span, system.start.lasting(carry))
+    _, found = switching.Watcher(surfaces, equations).begin(u, t, added)
+    assert found.fault.check == 4
+
+
+def test_rk4_location_only_evaluates_stages(monkeypatch):
+    searches = []
+    original = switching.Watcher.ending
+
+    def ending(self, watch, sizes, *args):
+        jax.debug.callback(searches.append, sizes.searching)
+        return original(self, watch, sizes, *args)
+
+    monkeypatch.setattr(switching.Watcher, "ending", ending)
+    result = run(crossing("RK4", dt0=4.0))
+    jax.effects_barrier()
+    # Full attempt, located crossing and remaining step each need four stages,
+    # an endpoint and two residuals. The mode change invalidates the endpoint slope.
+    assert result.succeeded and result.accepted == 2 and any(searches)
+    assert result.rhs_calls == 3 * 7 + 4 * sum(searches)

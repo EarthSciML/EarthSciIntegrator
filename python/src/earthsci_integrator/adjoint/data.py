@@ -1,13 +1,15 @@
 """Derivatives with respect to data, one for each record that a source delivered to the run
 (spec/adjoint.md §6.3)."""
 
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
 from ..operators.interface import DataWindow
 from ..problem import RunSpec
+from ..schedule import GradientOutput
+from .stores import GradientStores, StoredData
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -28,13 +30,33 @@ class DataGradient:
     def __init__(self, spec: RunSpec, windows: Sequence[DataWindow]) -> None:
         self._windows, self._buffers = windows, spec.problem.forcing
         self._values = spec.epochs.values
+        self._stores: GradientStores | None = None
         self._records: dict[str, dict[float, np.ndarray]] = {}
+        self._first: dict[str, dict[float, int]] = {}
+        """The first epoch that has each record."""
         for window in windows:
             buffer = self._buffers[window.buffer]
             shape = window.declared if buffer.records_per_sample == 1 else window.declared[1:]
-            numbers = np.unique(self._values[:, window.buffer]).tolist()
-            times = sorted({time for number in numbers for time in buffer.record_times(number)})
-            self._records[window.name] = {time: np.zeros(shape) for time in times}
+            first: dict[float, int] = {}
+            for epoch, number in enumerate(self._values[:, window.buffer].tolist()):
+                for time in buffer.record_times(number):
+                    first.setdefault(time, epoch)
+            self._first[window.name] = first
+            self._records[window.name] = {time: np.zeros(shape) for time in sorted(first)}
+
+    def write_to(self, output: GradientOutput, names: Container[str]) -> None:
+        """Have the derivatives by the named parameters written to stores, and not kept."""
+        data = {
+            window.name: StoredData(
+                window=window,
+                records_per_sample=self._buffers[window.buffer].records_per_sample,
+                units=self._buffers[window.buffer].units,
+                times=tuple(self._records[window.name]),
+            )
+            for window in self._windows
+            if window.name in names
+        }
+        self._stores = GradientStores(output, data)
 
     def add(self, epoch: int, values: np.ndarray) -> None:
         """Add the derivatives by the windows of what the operators read in an epoch.
@@ -55,6 +77,20 @@ class DataGradient:
             for time, record in zip(times, found, strict=True):
                 records[time] += record
 
+    def complete(self, epoch: int) -> None:
+        """Write the records that only epochs from `epoch` on have, to which nothing will be
+        added, if there are stores for them."""
+        if self._stores is None:
+            return
+        for name, first in self._first.items():
+            records = self._records[name]
+            for time in sorted((t for t in records if first[t] >= epoch), reverse=True):
+                values = records.pop(time)
+                if self._stores.has(name):
+                    self._stores.write(name, time, values)
+        if epoch == 0:
+            self._stores.close()
+
     def by_parameter(self) -> dict[str, tuple[RecordGradient, ...]]:
         """Return the derivatives by each data-fed parameter, in the order of the records' times."""
         return {
@@ -63,4 +99,5 @@ class DataGradient:
                 for time, values in records.items()
             )
             for name, records in self._records.items()
+            if self._stores is None
         }

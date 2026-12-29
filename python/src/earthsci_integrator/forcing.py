@@ -30,6 +30,8 @@ class DataBuffer:
     records_per_sample: Literal[1, 2] = 1
     source: str = "memory"
     """What messages call the place the values come from."""
+    units: str = ""
+    """Those the model declares, for what is written about the data."""
     read_record_times: Callable[[int], tuple[float, ...]] | None = None
     """Returns the model times of the records that a value holds, given the value's number, along
     the records' axis. `None`: each value is one record, from the time it is in effect."""

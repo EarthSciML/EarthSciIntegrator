@@ -1,4 +1,24 @@
 {
+  "abstol-axes": {
+    "code": "abstol_invalid",
+    "at": "/schedule/sequence/1/control/abstol"
+  },
+  "abstol-group-coupled": {
+    "code": "subcycle_group_coupled",
+    "at": "/schedule/sequence/1/subcycle/control/abstol"
+  },
+  "abstol-names-state": {
+    "code": "name_wrong_kind",
+    "at": "/schedule/sequence/1/control/abstol/Box.x"
+  },
+  "abstol-tolerance-unresolved": {
+    "code": "name_unresolved",
+    "at": "/schedule/sequence/1/tolerance/abstol"
+  },
+  "abstol-unresolved": {
+    "code": "name_unresolved",
+    "at": "/schedule/sequence/1/control/abstol"
+  },
   "adaptive-without-error-estimate": {
     "code": "adaptive_without_error_estimate",
     "at": "/schedule/alg"
@@ -122,6 +142,18 @@
   "ic-adjoint-chain": {
     "code": "unsupported_ic_adjoint",
     "at": "/adjoint/wrt"
+  },
+  "initialization-adjoint": {
+    "code": "unsupported_ic_adjoint",
+    "at": "/adjoint/wrt"
+  },
+  "initialization-reads-tendency": {
+    "code": "unsupported_initialization",
+    "at": "/model"
+  },
+  "initialization-with-algebraic-equation": {
+    "code": "unsupported_initialization",
+    "at": "/model"
   },
   "lift-of-nothing": {
     "code": "unsupported_lift",

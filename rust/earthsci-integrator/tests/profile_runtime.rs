@@ -524,6 +524,7 @@ fn profile_counts() {
     for k in [
         "steps",
         "rejected",
+        "singular",
         "jacobians",
         "jacobian_reuses",
         "factorizations",
@@ -531,6 +532,8 @@ fn profile_counts() {
         assert_eq!(la[k], lb[k], "{k}");
     }
     assert!(la["rejected"].as_u64().unwrap() > 0);
+    // An attempt after a rejection takes the rejected one's Jacobian.
+    assert_eq!(la["jacobians"], la["steps"]);
     assert_eq!(
         la["factorizations"].as_u64().unwrap(),
         la["steps"].as_u64().unwrap() + la["rejected"].as_u64().unwrap()
@@ -605,7 +608,9 @@ fn profile_counts() {
         let attempts = l["steps"].as_u64().unwrap() + l["rejected"].as_u64().unwrap();
         assert!(attempts > 0);
         assert_eq!(l["factorizations"], json!(attempts));
-        assert_eq!(l["jacobians"], json!(attempts));
+        // One Jacobian a step: an attempt after a rejection keeps it.
+        assert!(l["rejected"].as_u64().unwrap() > 0);
+        assert_eq!(l["jacobians"], l["steps"]);
         let lanes_served = |name| {
             r["documents"]
                 .as_array()
@@ -617,8 +622,20 @@ fn profile_counts() {
                 .unwrap()
         };
         assert!(lanes_served("chem.rhs") > 0);
-        assert_eq!(lanes_served("chem.jacobian"), attempts);
+        assert_eq!(json!(lanes_served("chem.jacobian")), l["steps"]);
     }
+
+    // Rodas4 has gamma = 1/4. At h = 1 only the first cell has W = 4 - 4.
+    // Both states stay zero, so the shortened step and the remainder pass.
+    let rc = fixtures().join("../../../profile/singular.run.json");
+    let (run, r) = profiled(&rc, &scratch("singular"), Some(2), 1);
+    agrees_with_tape(&run, &r, "singular", None);
+    let l = row(&r, "leaves", "chem_leaf");
+    assert_eq!(l["singular"], 1);
+    assert_eq!(l["rejected"], 1);
+    assert_eq!(l["steps"], 3);
+    assert_eq!(l["jacobians"], 3);
+    assert_eq!(l["factorizations"], 4);
 
     #[cfg(feature = "xla")]
     xla_profile();

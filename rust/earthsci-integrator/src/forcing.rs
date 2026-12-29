@@ -19,6 +19,7 @@
 //! step that ends on a boundary does not lend its last stage to the next
 //! (the leaf's `no_reuse`).
 
+use crate::Error;
 #[cfg(feature = "esio")]
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
@@ -147,6 +148,13 @@ impl HoldMasks {
 /// (the steps of the half substeps) takes the kept ones instead.
 pub(crate) struct TrialHoldScope {
     prev: Option<TrialHolds>,
+}
+
+/// Whether the thread is where an operator's held inputs may be other than
+/// their document's values at the step's start: in a step-doubling trial or a
+/// `split_explicit` stage.
+pub(crate) fn holds_pinned() -> bool {
+    TRIAL.with(|c| c.borrow().is_some()) || StageHoldScope::current().is_some()
 }
 
 impl TrialHoldScope {
@@ -828,6 +836,27 @@ impl ForcingTimeline {
         let _ = self.inputs.named.set((names, declared));
     }
 
+    /// Refuses names that no document of the loaded plan declares as an
+    /// array parameter.
+    pub(crate) fn check_array_inputs<'n>(
+        &self,
+        names: impl IntoIterator<Item = &'n String>,
+    ) -> Result<(), Error> {
+        let declared = self.inputs.named.get().map(|(_, declared)| declared);
+        let missing: BTreeSet<&str> = (names.into_iter())
+            .filter(|n| !declared.is_some_and(|d| d.contains(*n)))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let missing: Vec<&str> = missing.into_iter().collect();
+        Err(Error::Config(format!(
+            "the array parameters {} are named as set at run time, and no document of the plan declares one as a shaped parameter with a value and no `update`",
+            missing.join(", ")
+        )))
+    }
+
     pub(crate) fn register_parameter_fields(&self, fields: BTreeSet<String>) {
         let _ = self.inputs.fields.set(fields);
     }
@@ -1073,21 +1102,50 @@ pub struct ModelData {
     doc: serde_json::Value,
     /// The model's time origin, in Unix seconds (D74).
     pub origin: f64,
+    /// Whether its lifts are recorded ([`load_recording_lifts`](Self::load_recording_lifts)).
+    recorded: bool,
 }
 
 impl ModelData {
     /// Loads the model at `path` with EarthSciAST.
     pub fn load(path: &Path) -> Result<ModelData, String> {
-        let file = earthsci_ast::load_path(path)
-            .map_err(|e| format!("EarthSciAST load of {}: {e}", path.display()))?;
+        Self::load_with(path, false)
+    }
+
+    /// [`load`](Self::load) for a plan with a recorded lift: the lifts stay
+    /// recorded, as the planner read them (spec/run-config.md §7.7). A lifted
+    /// component may hold what the written form cannot express, and its data
+    /// needs nothing of the written form.
+    pub(crate) fn load_recording_lifts(path: &Path) -> Result<ModelData, String> {
+        Self::load_with(path, true)
+    }
+
+    fn load_with(path: &Path, recorded: bool) -> Result<ModelData, String> {
+        let file = if recorded {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            earthsci_integrator_planner::model::load_recording(&text, path)
+        } else {
+            earthsci_ast::load_path(path)
+        };
+        let file = file.map_err(|e| format!("EarthSciAST load of {}: {e}", path.display()))?;
         let file = match earthsci_integrator_planner::model::resolve_parameter_chains(&file)
             .map_err(|e| e.to_string())?
         {
             std::borrow::Cow::Borrowed(_) => file,
             std::borrow::Cow::Owned(normalized) => normalized,
         };
-        let doc = serde_json::to_value(&file)
-            .map_err(|e| format!("serializing the loaded model: {e}"))?;
+        // The providers are built from the document's data sources and
+        // parameters, which a lift does not change: a recorded one is left
+        // out of what they read, not written into the equations.
+        let doc = if file.lifted_mounts.is_empty() {
+            serde_json::to_value(&file)
+        } else {
+            let mut plain = file.clone();
+            plain.lifted_mounts.clear();
+            serde_json::to_value(&plain)
+        };
+        let doc = doc.map_err(|e| format!("serializing the loaded model: {e}"))?;
         let origin = earthsci_ast::time_origin(&file)
             .map_err(|e| format!("the model's time origin: {e}"))?;
         Ok(ModelData {
@@ -1095,6 +1153,7 @@ impl ModelData {
             file,
             doc,
             origin,
+            recorded,
         })
     }
 
@@ -1298,11 +1357,11 @@ impl ModelData {
         opts: &DataOptions,
         shift: f64,
     ) -> Arc<crate::forcing_adjoint::RecordInfoFn> {
-        let path = self.path.clone();
+        let (path, recorded) = (self.path.clone(), self.recorded);
         let read = read.clone();
         let opts = opts.clone();
         Arc::new(move |names: &[String], bounds: &[f64]| {
-            let md = ModelData::load(&path)?;
+            let md = ModelData::load_with(&path, recorded)?;
             let flat = earthsci_ast::flatten(&md.file)
                 .map_err(|e| format!("EarthSciAST flatten of the model: {e}"))?;
             let want: BTreeMap<String, PlanForcing> = names

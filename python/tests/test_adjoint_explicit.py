@@ -111,7 +111,7 @@ def test_a_step_that_was_not_computed():
     computed = steps.computed.copy()
     computed[4] = False
     clock = replace(clock, leaves=(replace(steps, computed=computed),))
-    result = sweep.run(clock, made.run.checkpoints)
+    result, _ = sweep.run(clock, made.run.checkpoints)
 
     records, row = [], 0
     for record in made.run.tape.records:
@@ -260,7 +260,7 @@ def test_configurations_that_are_refused(nothing_runs):
     with pytest.raises(ConfigError, match="'params:q' matches no parameter"):
         gradient(with_adjoint(wrt=("params:q",)))
     for entry in ("fields:x", "forcing:x"):
-        with pytest.raises(UnsupportedError, match=entry):
+        with pytest.raises(ConfigError, match=f"{entry}' matches no"):
             gradient(with_adjoint(wrt=(entry,)))
     with pytest.raises(ConfigError, match="no state 'z'"):
         functional = replace(spec.config.adjoint.functional, variable="z")

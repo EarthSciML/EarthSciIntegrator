@@ -168,13 +168,15 @@ class StepStart:
         end = t + (h if extent is None else extent)
 
         given: dict[str, Mapping[str, jax.Array]] = {}
-        trial, known = list(last.trial.values), list(last.trial.known)
+        holds = last.trial
 
-        def ready(operator: Operator) -> Operator:
+        def ready(
+            operator: Operator, holds: TrialHolds, fault: DocumentFault, *, frozen: bool = False
+        ) -> tuple[Operator, TrialHolds, DocumentFault]:
             """Return the operator with the observeds that the leaf holds for it."""
-            nonlocal fault
             if operator.name not in self.held:
-                return operator
+                return operator, holds, fault
+            trial, known = list(holds.values), list(holds.known)
             sampling = cast(SamplingOperator, operator)
 
             def sample(*names: str) -> Samples:
@@ -200,12 +202,16 @@ class StepStart:
                 )
                 trial[place], known[place] = values[name], jnp.bool_(True)
                 fault = first_failed(fault, failed)
-            given[operator.name] = values
-            return sampling.given(values)
+            if not frozen:
+                given[operator.name] = values
+            return sampling.given(values), TrialHolds(tuple(trial), tuple(known)), fault
 
-        operators = tuple(map(ready, equations.operators))
+        active = []
+        for op in equations.operators:
+            bound, holds, fault = ready(op, holds, fault)
+            active.append(bound)
+        operators = tuple(active)
         if not self.frozen:
-            holds = TrialHolds(tuple(trial), tuple(known))
             return (
                 replace(equations, operators=operators, given=given),
                 last._replace(trial=holds),
@@ -216,28 +222,29 @@ class StepStart:
         kept = iter(last.tendencies)
         now: list[jax.Array] = []
         for entry, operator, part in self.frozen:
-            operator = ready(operator)
 
-            def evaluated(operator: Operator = operator) -> tuple[jax.Array, DocumentFault]:
-                made = call_operator(operator.rhs, model, p, t, forcing)
-                return made.value, made.fault
+            def evaluated(
+                holds: TrialHolds, fault: DocumentFault, operator: Operator = operator
+            ) -> tuple[jax.Array, TrialHolds, DocumentFault]:
+                bound, holds, fault = ready(operator, holds, fault, frozen=True)
+                made = call_operator(bound.rhs, model, p, t, forcing)
+                return made.value, holds, first_failed(fault, made.fault)
 
             if entry.period is None:
-                value, failed = evaluated()
+                value, holds, fault = evaluated(holds, fault)
             else:
                 before = next(kept)
                 fires = jnp.any(jnp.isnan(before)) | fires_in(
                     jnp, entry.period, entry.phase, t, end
                 )
-                value, failed = lax.cond(
-                    fires, evaluated, lambda before=before: (before, no_document_fault())
+                value, holds, fault = lax.cond(
+                    fires, evaluated, lambda h, f, before=before: (before, h, f), holds, fault
                 )
                 now.append(value)
             added = added.at[part].add(value)
-            fault = first_failed(fault, failed)
         return (
             replace(equations, operators=operators, given=given, added=added),
-            Lasting(tuple(now), TrialHolds(tuple(trial), tuple(known))),
+            Lasting(tuple(now), holds),
             fault,
         )
 

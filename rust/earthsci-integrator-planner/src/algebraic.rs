@@ -2320,7 +2320,7 @@ pub fn frozen_declaration(info: &ModelInfo, o: &str) -> Value {
     let mut d = Map::new();
     d.insert("type".into(), json!("unknown"));
     d.insert("default".into(), json!(0.0));
-    let shape = observed_shape(info, o);
+    let shape = crate::abstol::value_shape(info, o);
     if !shape.is_empty() {
         d.insert("shape".into(), json!(shape));
     }
@@ -2329,7 +2329,7 @@ pub fn frozen_declaration(info: &ModelInfo, o: &str) -> Value {
 
 /// `D(frozen_k) = O_k`, an array observed read cell by cell (§6.5).
 pub fn frozen_rhs(info: &ModelInfo, o: &str) -> Value {
-    read_cells(&json!(o), &observed_shape(info, o))
+    read_cells(&json!(o), &crate::abstol::value_shape(info, o))
 }
 
 /// The array variable `o` of shape `shape`, read cell by cell; a scalar as

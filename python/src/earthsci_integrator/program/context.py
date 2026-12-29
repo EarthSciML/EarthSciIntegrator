@@ -31,6 +31,7 @@ from ..schedule import (
     walk,
 )
 from .integrands import Integrand
+from .storage import unique_indices
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -135,7 +136,7 @@ class BuildContext:
         """
         names = node.evaluated if isinstance(node, StepOptions) else node.operators
         writes = [self.problem.operators[name].writes for name in names]
-        return np.unique(np.concatenate(writes))
+        return unique_indices(np.concatenate(writes))
 
     def algebraic_rows(self, node: StepOptions) -> np.ndarray | None:
         """Return which of the `positions` of a node are algebraic unknowns, as bool, or `None`

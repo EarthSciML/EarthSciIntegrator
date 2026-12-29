@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 from typing import Any
 
@@ -116,12 +117,12 @@ class Stream:
 
         path, group = destination(self.sink), self.sink.group
         path.mkdir(parents=True, exist_ok=True)
+        schema = _schema(self.sink, self.time_units)
         # Claimed before the writer makes anything, and in one step, so of two runs one fails.
-        with open(path / CLAIM, "x"):
-            pass
+        with open(path / CLAIM, "x") as claim:
+            json.dump(_nodes(schema), claim)
         try:
             self._writer = ZarrWriter()
-            schema = _schema(self.sink, self.time_units)
             if group:
                 self._handle = self._writer.write_open(self.sink.path, schema, group=group)
             else:
@@ -136,36 +137,44 @@ class Stream:
         EarthSciIO's writer empties the directory of a root group first, with the claim and
         any other group in it. So it writes to a directory of its own, whose nodes are moved.
         """
-        staging = path / _STAGING
-        self._writer.write_close(self._writer.write_open(str(staging), schema))
-        manifest = json.loads((staging / _MANIFEST).read_bytes())
-        manifest["base_url"] = str(path)
-        (staging / _MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        for node in sorted(staging.iterdir()):
-            if node.name != "zarr.json" or not (path / node.name).exists():
-                node.rename(path / node.name)
-        shutil.rmtree(staging)
+        with TemporaryDirectory(dir=path, prefix=_STAGING) as directory:
+            staging = Path(directory)
+            self._writer.write_close(self._writer.write_open(str(staging), schema))
+            manifest = json.loads((staging / _MANIFEST).read_bytes())
+            manifest["base_url"] = str(path)
+            (staging / _MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            for node in sorted(staging.iterdir()):
+                if node.name != "zarr.json" or not (path / node.name).exists():
+                    node.rename(path / node.name)
         self._handle = self._writer.write_resume(str(path))
 
-    def resume(self, time: float, records: int) -> None:
-        """Open the store again, and drop its records after `time`, of which it must have
-        `records` left."""
+    def check_resume(self, time: float, records: int) -> None:
+        """Check the committed prefix without truncating later records."""
+        import zarr
         from earthsciio.backends.zarr_stream import committed_records, read_output_manifest
-        from earthsciio.backends.zarr_write import ZarrWriter
 
         path = destination(self.sink)
         if not (path / CLAIM).is_file():
             raise RunError(f"no output stream of this integrator at {path} to resume")
-        self._writer = ZarrWriter()
-        self._handle = self._writer.write_resume(
-            self.sink.path, at=time, group=self.sink.group or None
-        )
-        found = len(committed_records(read_output_manifest(str(path))))
+        if set(_claimed_nodes(path)) != set(_nodes(_schema(self.sink, self.time_units))):
+            raise RunError(f"output arrays have changed at {path}")
+        committed = committed_records(read_output_manifest(str(path)))
+        times = zarr.open_array(str(path / "time"), mode="r")
+        found = int(np.searchsorted(times[: len(committed)], time, side="right"))
         if found != records:
             kind = BehindError if found < records else RunError
             raise kind(
                 f"the store holds {found} records up to the restart, and the run counts {records}"
             )
+
+    def resume(self, time: float, records: int) -> None:
+        """Drop records after a restart that every stream can resume."""
+        from earthsciio.backends.zarr_write import ZarrWriter
+
+        self._writer = ZarrWriter()
+        self._handle = self._writer.write_resume(
+            self.sink.path, at=time, group=self.sink.group or None
+        )
         self.records = records
 
     def append(self, time: float, fields: Sequence[Any]) -> None:
@@ -226,11 +235,12 @@ class Streams:
     def resume(self, time: float, records: Sequence[int]) -> None:
         """Open the stores at `time`, where each has a number of records."""
         check_destinations([stream.sink for stream in self.all])
-        for stream, count in zip(self.all, records, strict=True):
-            try:
-                stream.resume(time, count)
-            except Exception as error:
-                raise stream.failure(time, error) from error
+        for action in (Stream.check_resume, Stream.resume):
+            for stream, count in zip(self.all, records, strict=True):
+                try:
+                    action(stream, time, count)
+                except Exception as error:
+                    raise stream.failure(time, error) from error
 
     def append(self, number: int, time: float, fields: Sequence[Any]) -> None:
         """Write one record of stream `number`."""
@@ -270,21 +280,46 @@ class Streams:
                 raise stream.failure(time, error, committed) from error
 
 
+def _nodes(schema: Any) -> list[str]:
+    """Only written coordinates and variables, excluding dimensions without arrays."""
+    return [name for name, _ in (*schema.coords, *schema.vars)]
+
+
+def _claimed_nodes(path: Path) -> list[str]:
+    """A claim can only name direct children of its directory."""
+    claim = path / CLAIM
+    if claim.is_symlink():
+        raise RunError(f"invalid output claim at {path}")
+    names = json.loads(claim.read_bytes())
+    if (
+        not isinstance(names, list)
+        or "time" not in names
+        or not all(
+            isinstance(name, str) and name and Path(name).name == name and not name.startswith(".")
+            for name in names
+        )
+    ):
+        raise RunError(f"invalid output claim at {path}")
+    return names
+
+
 def discard(sink: OutputSink) -> None:
     """Remove the stream that this integrator wrote at a destination, if there is one.
 
     The `zarr.json` of its group stays, and so does every node that is not the stream's.
     """
     path = destination(sink)
-    if not (path / CLAIM).is_file():
+    claim = path / CLAIM
+    if not claim.is_file():
         return
-    for name in (*array_nodes(sink), _MANIFEST, _STAGING):
+    for name in _claimed_nodes(path):
         node = path / name
         if node.is_dir() and not node.is_symlink():
             shutil.rmtree(node)
         else:
             node.unlink(missing_ok=True)
-    (path / CLAIM).unlink()
+    (path / _MANIFEST).unlink(missing_ok=True)
+    claim.unlink()
 
 
 def _check_destination(sink: OutputSink) -> None:

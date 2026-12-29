@@ -7,7 +7,7 @@ import hashlib
 import json
 import tempfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 from pathlib import Path
@@ -28,9 +28,8 @@ def plan_data(files: "PlanFiles", options: DataOptions) -> dict[str, DataBuffer]
     """Return the data of each data-fed parameter of a plan, as its source delivers it.
 
     The first value is in effect at the start of the run, and there is another from each time in
-    the run at which the source has a new record. The first and the last are read here, so that
-    a run does not start whose data does not reach its end. Raises `ConfigError` for those that
-    cannot be read.
+    the run at which the source has a new record. Read the first value here. Binding the documents
+    checks end coverage for parameters used during the run.
     """
     declared: Mapping[str, Any] = files.raw.get("forcing", {})
     if not declared:
@@ -64,8 +63,18 @@ def plan_data(files: "PlanFiles", options: DataOptions) -> dict[str, DataBuffer]
                 f"the plan says that the cadence of {name!r} is {entry['cadence']!r}, and its "
                 f"source {entry['source']!r} in the model has another"
             )
-        data[name] = _buffer(name, entry["source"], provider, origin, files.tspan, lock, cache)
+        made = _buffer(name, entry["source"], provider, origin, files.tspan, lock, cache)
+        data[name] = replace(made, units=_units(model, name))
     return data
+
+
+def _units(model: Mapping[str, Any], name: str) -> str:
+    """Return the units that a model gives a parameter, whose name begins with its component's."""
+    component, *inner, variable = name.split(".")
+    declared = model["models"].get(component, {})
+    for part in inner:
+        declared = declared.get("subsystems", {}).get(part, {})
+    return declared.get("variables", {}).get(variable, {}).get("units") or ""
 
 
 @dataclass(frozen=True, eq=False)
@@ -112,7 +121,7 @@ def _buffer(
     lock: Lock,
     cache: object,
 ) -> DataBuffer:
-    """Return the data that a provider delivers during a run, after reading its two ends."""
+    """Return the data that a provider delivers during a run, after reading its first value."""
     zero = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=origin)
     t0, tf = tspan
     # The instants are the source's own, so that rounding a time cannot select another record.
@@ -122,18 +131,14 @@ def _buffer(
         for when in sorted(refreshes)
         if t0 < (time := (when - zero).total_seconds()) <= tf
     }
-    times = [t0, *inside]
     read = _Records(provider, (zero + timedelta(seconds=t0), *inside.values()), lock, cache)
-    ends = {}
-    for number in {0, len(inside)}:
-        try:
-            ends[number] = read(number)
-        except Exception as error:
-            raise ConfigError(
-                f"cannot read the data-fed parameter {name!r} from source {source!r} at "
-                f"t = {times[number]}: {error}"
-            ) from error
-    first = ends[0]
+    try:
+        first = read(0)
+    except Exception as error:
+        raise ConfigError(
+            f"cannot read the data-fed parameter {name!r} from source {source!r} at "
+            f"t = {t0}: {error}"
+        ) from error
     return DataBuffer(
         name=name,
         times=np.array([-np.inf if provider.is_const else t0, *inside]),

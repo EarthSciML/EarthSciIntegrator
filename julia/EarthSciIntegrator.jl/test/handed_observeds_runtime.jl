@@ -170,21 +170,78 @@ using Test
     e = load_error(bad)
     @test occursin(jname, e) && occursin("after the substitution", e)
 
-    # An operator with no held inputs whose right-hand side has an `ifelse`
-    # locates its switching surfaces from it as written: it is not a reader.
+    # An operator with no held inputs whose right-hand side has an `ifelse`:
+    # a leaf with a `dt` locates no surface, so it is a reader; an adaptive
+    # leaf locates them from the right-hand side as written, so its operator
+    # is not, nor is one that a fixed-step leaf advances and an adaptive leaf
+    # holds `frozen`.
     function switch_y!(eqs, y)
         e = eqs[findfirst(e -> e["lhs"] isa AbstractDict && e["lhs"]["op"] == "D" && e["lhs"]["args"][1] == y, eqs)]
         e["rhs"] = Dict("op" => "ifelse", "args" => Any[Dict("op" => ">", "args" => Any[y, 0.5]), e["rhs"], 0.0])
         return eqs
     end
     sw(m) = (switch_y!(m["models"]["Y"]["equations"], "y"); m)
-    swon = planned(run_config("handed"); edit = sw)
-    readers = JSON.parsefile(joinpath(swon, "plan.json"))["handed"][1]["readers"]
-    @test !haskey(readers, "derived/dy.rhs.esm")
-    @test haskey(readers, "derived/dz.rhs.esm") && haskey(readers, "derived/hold.map.esm")
-    @test outputs(swon) == outputs(planned(run_config("unhanded"); edit = sw))
-    # A plan whose reader has switching surfaces it locates is refused.
-    bad = copied(on)
+    readers_of(dir) = JSON.parsefile(joinpath(dir, "plan.json"))["handed"][1]["readers"]
+    adaptive_leaf(op) = Dict{String, Any}("leaf" => op, "alg" => "Tsit5", "control" => Dict("reltol" => 1.0e-8, "abstol" => 1.0e-10))
+
+    @testset "frozen hold mode is not an adaptive operator" begin
+        schedule = Dict(
+            "sequence" => Any[
+                Dict("leaf" => "tendency", "dt" => "step"),
+                Dict("leaf" => "flow", "frozen" => [Dict("every" => "radiation", "period" => 600, "hold" => "tendency")]),
+            ]
+        )
+        @test MP.adaptive_operators(schedule) == Set(["flow", "radiation"])
+    end
+
+    @testset "adaptive comparison sets the shared surface zero side" begin
+        rc = run_config("unhanded")
+        rc["schedule"]["sequence"][3] = adaptive_leaf("dz")
+        function shared_surface(m)
+            # At the initial z, fixed dy takes the negative side, adaptive dz
+            # takes the positive side and advances z at unit speed (§16.1).
+            for (component, op, z) in (("Y", ">", "Z.z"), ("Z", ">=", "z"))
+                condition = Dict("op" => op, "args" => Any[z, 0.2])
+                m["models"][component]["equations"][1]["rhs"] = Dict("op" => "ifelse", "args" => Any[condition, 1.0, 0.0])
+            end
+            return m
+        end
+        run, pp = MP.build_plan_run(planned(rc; edit = shared_surface))
+        @test isempty(MP.switch_zero_sides(pp.prob.operators["dy"]))
+        @test MP.switch_zero_sides(pp.prob.operators["dz"]) == [1 => 1]
+        z = only(MP.state_dofs(pp.layout, ["Z.z"]))
+        MP.forward!(run)
+        @test run.retcode == "Success"
+        @test length(run.outputs) > 1
+        for (t, u) in run.outputs
+            @test u[z] ≈ 0.2 + t atol = 1.0e-12
+        end
+    end
+
+    fixed, fixed_frozen, adaptive, frozen = (run_config("handed") for _ in 1:4)
+    fixed_frozen["schedule"]["sequence"][3]["frozen"] = ["dy"]
+    adaptive["schedule"]["sequence"][2] = adaptive_leaf("dy")
+    frozen["schedule"]["sequence"][3] = merge(adaptive_leaf("dz"), Dict("frozen" => ["dy"]))
+    for (rc, reads) in ((fixed, true), (fixed_frozen, true), (adaptive, false), (frozen, false))
+        swon = planned(rc; edit = sw)
+        # Nothing is handed on for the one reader left when dz holds dy
+        # frozen and dy is none.
+        spans = get(JSON.parsefile(joinpath(swon, "plan.json")), "handed", [])
+        @test isempty(spans) == (rc === frozen)
+        readers = isempty(spans) ? nothing : readers_of(swon)
+        if readers !== nothing
+            @test haskey(readers, "derived/dy.rhs.esm") == reads
+            # A leaf with frozen operators has no reader documents (§6.14).
+            @test haskey(readers, "derived/dz.rhs.esm") == !haskey(rc["schedule"]["sequence"][3], "frozen")
+            @test haskey(readers, "derived/hold.map.esm")
+        end
+        rcoff = merge(rc, Dict("passes" => Dict("handed_observeds" => false)))
+        @test outputs(swon) == outputs(planned(rcoff; edit = sw))
+    end
+    # A plan whose reader has switching surfaces an adaptive leaf locates is
+    # refused.
+    bad = planned(adaptive)
+    @test haskey(readers_of(bad), "derived/dy.rhs.esm")
     rp = joinpath(bad, "derived", "dy.rhs.esm")
     rewrite(rd -> (switch_y!(rd["models"]["Y"]["equations"], "Y.y"); rd), rp)
     rewrite(joinpath(bad, "plan.json")) do pj

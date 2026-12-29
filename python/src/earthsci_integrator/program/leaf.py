@@ -7,7 +7,7 @@ right-hand side.
 """
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial, reduce
 from typing import Any, NamedTuple
 
@@ -32,7 +32,7 @@ from ..kernels.linearized import Work, no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..numerics import maximum_with_nan
 from ..operators.interface import DocumentFault, Operator, no_document_fault
-from ..schedule import Control, CoupledNode, LeafNode, StepOptions, SubcycleTolerance
+from ..schedule import Control, CoupledNode, LeafNode, StepOptions, SubcycleTolerance, names_a_value
 from ..tableau import tableau
 from ..time_arithmetic import clamp_step, eps, stop_rule
 from .bindings import ParameterBinding, as_index, bind_parameters
@@ -57,7 +57,16 @@ from .initialization import (
 )
 from .integrands import Integrand
 from .linearization import UNSUPPORTED_PRECISIONS
-from .method import Carried, Equations, StepMethod, StepResult, step_method
+from .method import (
+    Carried,
+    Equations,
+    ExplicitMethod,
+    RosenbrockMethod,
+    SdirkMethod,
+    StepMethod,
+    StepResult,
+    step_method,
+)
 from .records import STEPS, Records, StepRecords, append_clip, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
 from .step_counts import FixedStepCalls, counted_by_host
@@ -163,7 +172,7 @@ class LeafSystem:
 
     def frozen(
         self, equations: Equations, u: jax.Array, t: jax.Array, extent: jax.Array, held: Lasting
-    ) -> Callable[[], jax.Array] | None:
+    ) -> Callable[[], tuple[jax.Array, DocumentFault]] | None:
         """Return what evaluates the leaf's frozen tendencies at `t`, if it has any.
 
         One with a period is evaluated if it fires within `extent` from there.
@@ -171,10 +180,10 @@ class LeafSystem:
         if not self.start.frozen:
             return None
 
-        def added() -> jax.Array:
-            own, _, _ = self.start.equations(equations, u, t, extent, held)
+        def added() -> tuple[jax.Array, DocumentFault]:
+            own, _, fault = self.start.equations(equations, u, t, extent, held)
             assert own.added is not None
-            return own.added
+            return own.added, fault
 
         return added
 
@@ -260,6 +269,7 @@ def _step_if(
     h: jax.Array,
     carried: Carried,
     held: Lasting,
+    searching: jax.Array | None = None,
 ) -> tuple[StepResult, Lasting, jax.Array | None]:
     """Return a method's step if `taken` holds, and otherwise one that leaves `u` as it is.
 
@@ -273,14 +283,14 @@ def _step_if(
     other, and what is left would be rounded differently.
     """
 
-    def whole() -> tuple[StepResult, Lasting, jax.Array | None]:
+    def whole(using: StepMethod) -> tuple[StepResult, Lasting, jax.Array | None]:
         own, now, fault = start.equations(equations, u, t, h, held)
-        made = method.step(own, u, t, h, carried)
+        made = using.step(own, u, t, h, carried)
         added = None if own.mode is None else own.added
         return made._replace(fault=first_failed(fault, made.fault)), now, added
 
     # Traced once, because the other branch needs the shapes and an operator can be large.
-    traced, shapes = jax.make_jaxpr(whole, return_shape=True)()
+    traced, shapes = jax.make_jaxpr(lambda: whole(method), return_shape=True)()
 
     def step() -> tuple[StepResult, Lasting, jax.Array | None]:
         values = eval_jaxpr(traced.jaxpr, traced.consts)
@@ -291,7 +301,19 @@ def _step_if(
         stays = nothing._replace(u=u, fault=no_document_fault(), carried=method.start(u))
         return stays, held, added
 
-    return lax.cond(taken, step, stay)
+    if searching is None:
+        return lax.cond(taken, step, stay)
+
+    assert isinstance(method, ExplicitMethod | RosenbrockMethod | SdirkMethod)
+    locator = replace(method, settings=replace(method.settings, estimates=False, locating=True))
+
+    def locate() -> tuple[StepResult, Lasting, jax.Array | None]:
+        made, now, added = whole(locator)
+        # The controller result is discarded. Match the ordinary branch's shapes.
+        empty = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes[0])
+        return made._replace(error=empty.error, least_error=empty.least_error), now, added
+
+    return lax.cond(taken, lambda: lax.cond(searching, locate, step), stay)
 
 
 # Steps of a given size
@@ -400,7 +422,7 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
         def clip(row: jax.Array, made: StepResult) -> tuple[jax.Array, jax.Array]:
             """Return the states that a step clips, as bool, and whether it clips any."""
             if table is None or table.clip is None:
-                states = bounded & (made.u < 0.0)
+                states = jnp.logical_and(bounded, made.u < 0.0)
                 return states, jnp.any(states)
             assert table.clipped is not None
             entry = table.clip[row]
@@ -821,6 +843,7 @@ def _with_chosen_steps(
                 h,
                 lane.carried,
                 lane.held,
+                None if sizes is None else sizes.searching,
             )
             status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
             status = first_document_fault(status, made.fault, **where, node_t=lane.t)
@@ -864,7 +887,7 @@ def _with_chosen_steps(
                 advances = accepted | skipped
             u, clipped, states_clipped = made.u, jnp.bool_(False), None
             if clips:
-                states_clipped = bounded & (u < 0.0)
+                states_clipped = jnp.logical_and(bounded, u < 0.0)
                 clipped = jnp.any(states_clipped)
                 u = jnp.where(states_clipped, 0.0, u)
             u = jnp.where(accepted, u, lane.u)
@@ -1025,6 +1048,7 @@ def _refuse_unsupported(node: StepOptions, context: BuildContext) -> None:
         f"dt_scope {scope!r} of a leaf that chooses its own steps": (
             node.is_adaptive and scope != "global"
         ),
+        "an abstol that names a model value": names_a_value(node.control.abstol),
         "domain.check_stages of a method that is not a Rosenbrock method": (
             bool(node.domain.nonnegative) and node.domain.check_stages and family != "rosenbrock"
         ),

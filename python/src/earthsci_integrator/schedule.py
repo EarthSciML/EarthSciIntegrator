@@ -25,8 +25,15 @@ type StepSize = Literal["leaf", "node", "macro"]
 type Bindings = Mapping[str, StepSize]
 """The parameters of a `bind_dt`, each with the step size it takes."""
 
-type Tolerances = float | Mapping[str, float]
-"""One absolute tolerance, or one per state."""
+type Tolerances = float | str | Mapping[str, float | str]
+"""One absolute tolerance, or one per state. A string names a model value
+(spec/run-config.md §4.2)."""
+
+
+def names_a_value(abstol: Tolerances) -> bool:
+    """Return whether an absolute tolerance names a model value."""
+    values = abstol.values() if isinstance(abstol, Mapping) else (abstol,)
+    return any(isinstance(value, str) for value in values)
 
 
 # Step limits (spec/run-config.md §3.4)
@@ -414,6 +421,8 @@ class SubcycleTolerance:
     reuse_jacobian: bool | Literal["trial"] = False
     """`True` allows a step to use the Jacobian of another from the same state and time, which
     this runtime forms again. `"trial"` asks for that of the trial's start in all its steps."""
+    first_step: float | None = None
+    """The first pair's size in seconds; `None` estimates it."""
     error_outputs: bool = False
     uncontrolled: tuple[str, ...] = ()
 
@@ -669,6 +678,16 @@ class Adjoint:
 
 
 @dataclass(frozen=True, kw_only=True)
+class GradientOutput:
+    """Where the derivatives by data go, as a plan resolves it (spec/plan.md §7.6)."""
+
+    path: str
+    time_units: str
+    stores: Mapping[str, tuple[str, ...]]
+    """The data-fed parameters of each Zarr store, by its path in `path`."""
+
+
+@dataclass(frozen=True, kw_only=True)
 class OutputAxis:
     """One dimension of an output stream."""
 
@@ -736,6 +755,7 @@ class RunConfig:
     precision: Mapping[str, PrecisionRoles] = field(default_factory=dict)
     """Keyed by operator name, node id or `"default"`."""
     adjoint: Adjoint | None = None
+    gradient_output: GradientOutput | None = None
     output: Output | None = None
     restart: Restart | None = None
     backend: Literal["host", "xla_step"] = "host"

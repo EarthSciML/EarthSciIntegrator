@@ -437,6 +437,47 @@ def _comparisons(
             yield from within(equation["rhs"], path, None)
 
 
+def independent_cells(document: Mapping[str, Any], site: Site) -> bool:
+    """Prove that all equations act pointwise on the same grid as a single array site."""
+    if site.cells <= 1:
+        return False
+    names = _Names(document)
+
+    def aligned(expression: Expression, indices: tuple[str, ...] = ()) -> bool:
+        if not isinstance(expression, Mapping):
+            return True
+        if _operator(expression) == "index":
+            array, *places = expression["args"]
+            return bool(indices) and isinstance(array, str) and places == list(indices)
+        if _operator(expression) == "faq" and not indices:
+            cells = names.cells(expression, offsets=False)
+            return bool(
+                cells and cells.last == site.shape and aligned(expression["expr"], cells.names)
+            )
+        return (
+            _is_plain(expression)
+            and expression["op"] in _SCALAR_OPERATORS
+            and all(aligned(argument, indices) for argument in expression["args"])
+        )
+
+    for model in document["models"].values():
+        for equation in model.get("equations", ()):
+            lhs = equation["lhs"]
+            if _operator(lhs) == "D":
+                lhs = lhs["args"][0]
+            rhs = equation["rhs"]
+            if _operator(rhs) == "makearray":
+                if rhs.get("regions") != _region(site.shape) or len(rhs["values"]) != 1:
+                    return False
+                rhs = rhs["values"][0]
+            if not isinstance(lhs, str) or not aligned(rhs):
+                return False
+            shape = tuple(names.sizes.get(dim) for dim in names.shapes.get(lhs, ()))
+            if shape != site.shape:
+                return False
+    return True
+
+
 def discover(document: Mapping[str, Any]) -> list[Site]:
     """Return the sites of a right-hand-side document, each once, in order of appearance."""
     found = Sites()

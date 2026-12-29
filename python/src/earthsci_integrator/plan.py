@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 
 from .data import plan_data
-from .errors import ConfigError, UnsupportedError
+from .errors import ConfigError
 from .numerics import require_64_bit
 from .operators.plan_problem import plan_problem, scheduled_operators
 from .parse_schedule import (
@@ -161,7 +161,8 @@ def load_plan(
     `adjoint` is what `gradient` is to differentiate, written as the `adjoint` of a run
     configuration. A plan holds its own only if it has output streams (spec/plan.md §7.3), and
     this takes the place of that one. The plan has the derivatives by those parameters alone
-    that the run configuration it was made from named.
+    that the run configuration it was made from named. Where `gradient` writes those by data is
+    the plan's: `adjoint.output` of either is not read again.
 
     Both values of the plan's `backend` load, and both run on this runtime's one stepper.
 
@@ -174,8 +175,6 @@ def load_plan(
     """
     require_64_bit()
     files = load_plan_files(directory)
-    if "gradient_output" in files.raw:
-        raise UnsupportedError("the plan entry gradient_output")
     if adjoint is not None:
         files = _with_adjoint(files, adjoint)
     require_supported(files.config)
@@ -188,7 +187,8 @@ def _with_adjoint(files: PlanFiles, adjoint: Mapping[str, Any]) -> PlanFiles:
     defect = schema_problem(raw, "run-config", "/$defs/adjoint")
     if defect is not None:
         raise ConfigError(f"adjoint: {defect}")
-    parsed = parse_adjoint(raw, files.raw.get("checkpoint_schedule"))
+    planned = files.raw.get("checkpoint_schedule")
+    parsed = parse_adjoint(raw, planned, has_stores="gradient_output" in files.raw)
     return replace(files, config=replace(files.config, adjoint=parsed))
 
 

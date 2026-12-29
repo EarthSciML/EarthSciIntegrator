@@ -172,6 +172,27 @@ def test_the_fallback_solves_what_the_first_preconditioner_does_not(first, fallb
     np.testing.assert_array_equal(attempt(rescued, entries, b)[0], named)
 
 
+def test_fallback_ilu_is_factored_only_on_a_miss(monkeypatch):
+    layout, entries = stored(np.diag([2.0, 3.0]))
+    solver = solver_of(layout, precond="none", fallback="bjacobi_ilu0", maxiter=1)
+    ilu = type(solver.solvers[1].preconditioner)
+    factor = ilu.factor
+    calls = []
+
+    def counted(self, matrix):
+        calls.append(None)
+        return factor(self, matrix)
+
+    monkeypatch.setattr(ilu, "factor", counted)
+    # Count executed calls, avoiding tracing of both branches of lax.cond.
+    with jax.disable_jit():
+        factors, _ = solver.factor(jnp.asarray(entries))
+        solver.solve(factors, jnp.array([2.0, 0.0]))
+        assert not calls
+        solver.solve(factors, jnp.array([2.0, 3.0]))
+        assert len(calls) == 1
+
+
 def test_a_matrix_is_singular_if_no_preconditioner_can_be_used():
     layout, _ = stored(np.zeros((3, 3)))
     entries, b = np.zeros((3, 1)), np.ones(3)
@@ -233,3 +254,87 @@ def test_the_memory_of_a_cycle_does_not_grow_with_the_iterations():
     assert "f64[30,144]" in shapes() and "f64[300," not in shapes()
     assert shapes().replace("300", "_") == shapes(maxiter=5000).replace("5000", "_")
     assert "f64[200,144]" in shapes(restart=200, maxiter=200)
+
+
+def test_stencil_layout_uses_integer_deduplication(monkeypatch):
+    from types import SimpleNamespace
+
+    from earthsci_integrator.program.storage import by_entries
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("comparison sort or binary search in layout construction")
+
+    positions = np.arange(0, 200, 2)
+    operator = SimpleNamespace(entries=(positions[::-1], positions[::-1] + 2))
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "union1d", unexpected)
+        patch.setattr(np, "searchsorted", unexpected)
+        layout = by_entries(positions, [operator, operator])
+    np.testing.assert_array_equal(layout.rows, np.arange(199) // 2)
+    np.testing.assert_array_equal(layout.columns, (np.arange(199) + 1) // 2)
+
+
+def test_leaf_product_uses_the_stored_order(monkeypatch):
+    layout, entries = stored(grid(3))
+    solver = solver_of(layout, precond="none")
+    monkeypatch.setattr(np, "lexsort", lambda *args: pytest.fail("already ordered"))
+    x, _, _ = attempt(solver, entries, np.ones(9))
+    agrees(grid(3), np.ones(9), x)
+
+
+def test_final_residual_needs_no_preconditioning():
+    from earthsci_integrator.kernels.linear.krylov import gmres
+
+    calls = []
+
+    def precondition(x):
+        jax.debug.callback(calls.append, x)
+        return x
+
+    def solve(b):
+        return gmres(lambda x: x, precondition, b, tolerance=1e-12, by_residual=True).x
+
+    b = jnp.eye(2)
+    np.testing.assert_array_equal(jax.jit(jax.vmap(solve))(b), b)
+    jax.effects_barrier()
+    assert len(calls) == 4  # One iteration and one correction per cell.
+
+
+def test_tangent_preserves_sparse_blocks():
+    from earthsci_integrator.conformance.adjoint_checks import _with_exact_tangent_of_solve
+
+    layout, entries = in_cells([np.diag([2.0, 4.0])] * 100)
+    solver = solver_of(layout, precond="none", rtol=0.5)
+    matrix = jnp.asarray(entries)
+    x = jnp.ones(200)
+
+    def tangent(b):
+        def solution(right):
+            return _with_exact_tangent_of_solve(layout, solver, matrix, right, x)
+
+        return jax.jvp(solution, (b,), (b,))[1]
+
+    assert "f64[200,200]" not in str(jax.make_jaxpr(tangent)(x))
+    np.testing.assert_allclose(tangent(x), np.repeat([0.5, 0.25], 100))
+
+
+def test_finite_difference_of_a_stage_with_loose_gmres():
+    from earthsci_integrator.conformance.adjoint_checks import _solved_to_rounding
+    from earthsci_integrator.kernels.linearized import Linearized
+    from earthsci_integrator.kernels.newton import Stage
+    from earthsci_integrator.operators.interface import ok
+
+    layout, entries = stored(np.diag([-1.0, -5.0]))
+    solver = solver_of(layout, precond="none", rtol=0.6, maxiter=1)
+    linear = Linearized(lambda u, t: ok(jnp.asarray(entries)), None, layout, solver)
+    stage = Stage(jnp.zeros(2), 1.0, jnp.float64(0), jnp.float64(1), jnp.float64(1))
+
+    def replay(p):
+        def rhs(u, t):
+            return ok(p + jnp.array([-1.0, -5.0]) * u)
+
+        return _solved_to_rounding(rhs, linear, stage, jnp.zeros(2))
+
+    delta = 1e-5
+    difference = (replay(delta) - replay(-delta)) / (2 * delta)
+    np.testing.assert_allclose(difference, [0.5, 1 / 6], rtol=1e-12)

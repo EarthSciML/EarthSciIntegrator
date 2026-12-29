@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..errors import ConfigError, UnsupportedError
+from ..errors import ConfigError, ForcingReadError, UnsupportedError
 from ..forcing import DataBuffer
 from ..problem import Problem, StateLayout
 from ..schedule import (
@@ -72,6 +72,7 @@ from .sites import (
     Sites,
     discover,
     function_name,
+    independent_cells,
     read_by_sites,
     shift_name,
     switching_document,
@@ -341,6 +342,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 shifted[document.path] = made
         path = _path(files, name, "rhs")
         content = json.loads(files.documents[path].content)
+        grid = [sites.sites[i] for i in own if not sites_of[name][i]]
         return SwitchingDocuments(
             surfaces=Surfaces(
                 slots=np.concatenate(
@@ -355,6 +357,10 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 state_free=np.concatenate(
                     [np.full(sites.sites[number].cells, sites_of[name][number]) for number in own]
                 ),
+                independent_cells=bool(grid)
+                and all(site.shape == grid[0].shape for site in grid)
+                and independent_cells(content, grid[0]),
+                sites_per_cell=len(grid),
                 buffers=frozenset(read_by_sites(content, sites, own, data_names)),
             ),
             functions=rewritten(
@@ -680,12 +686,17 @@ def _as_read(data: DataBuffer, documents: Iterable[BoundDocument]) -> DataBuffer
     What none of them reads is data for initial values alone. It is taken at the start of the
     run, and when it changes later is of no concern.
     """
-    from earthsci_ast import forcing_from_sample
-
     slots = (slot for document in documents for slot in document.program.forcing_slots)
     slot = next((slot for slot in slots if slot.name == data.name), None)
     if slot is None:
         return DataBuffer.constant(data.name, data.value(0), data.source)
+    if data.times.size > 1:
+        try:
+            data.value(data.times.size - 1)
+        except ForcingReadError as error:
+            raise ConfigError(str(error)) from error
+    from earthsci_ast import forcing_from_sample
+
     return replace(
         data,
         read=lambda number: forcing_from_sample(data.read(number), slot),
@@ -878,6 +889,12 @@ def _windows(
         for document in documents
         for slot in document.program.forcing_slots
     }
+    declared = {
+        f"{component}.{name}": variable
+        for document in documents
+        for component, model in json.loads(files.documents[document.path].content)["models"].items()
+        for name, variable in model["variables"].items()
+    }
     entries = [*files.raw["operators"].values(), files.raw.get("initial_condition", {})]
     products = [entry["vjp_forcing"] for entry in entries if "vjp_forcing" in entry]
     windows = []
@@ -897,6 +914,7 @@ def _windows(
                 declared=shapes[name],
                 offset=tuple(first.tolist()),
                 shape=tuple((last - first).tolist()),
+                axes=tuple(map(str, declared[name]["shape"])),
             )
         )
     return tuple(windows)

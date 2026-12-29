@@ -327,8 +327,24 @@ function reads_from(flat::EarthSciAST.FlattenedSystem, roots::Vector{ASTExpr})
     return seen
 end
 
+"""
+    start_expressions(flat) -> Vector{ASTExpr}
+
+Every expression the initial state is computed from: the right-hand sides of
+the explicit initial conditions, then both sides of the equations of the
+initialization system (esm-spec §11.4.3).
+"""
+function start_expressions(flat::EarthSciAST.FlattenedSystem)
+    out = ASTExpr[e for (_, e) in flat.field_ics]
+    for eq in flat.initialization_equations
+        push!(out, eq.lhs, eq.rhs)
+    end
+    return out
+end
+
 function any_ic_read(predicate, flat::EarthSciAST.FlattenedSystem, seen = nothing)
-    isempty(flat.field_ics) && return false
+    starts = start_expressions(flat)
+    isempty(starts) && return false
     seen === nothing && (seen = Set{String}())
     # Derived documents can declare an assigned field as an unknown until
     # EarthSciAST builds the program. Follow its equation in either case.
@@ -338,7 +354,7 @@ function any_ic_read(predicate, flat::EarthSciAST.FlattenedSystem, seen = nothin
         n === nothing || push!(get!(defs, n, ASTExpr[]), eq.rhs)
     end
     stack = String[]
-    for (_, e) in flat.field_ics
+    for e in starts
         append!(stack, EarthSciAST.free_variables(e))
     end
     while !isempty(stack)

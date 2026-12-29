@@ -32,6 +32,7 @@ from earthsci_integrator.schedule import (
     StepOptions,
     StrangNode,
     SubcycleNode,
+    names_a_value,
     walk,
 )
 from earthsci_integrator.tableau import tableau
@@ -123,6 +124,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
             case LeafNode():
                 stages = node.domain.check_stages and tableau(node.alg).family != "rosenbrock"
                 bounded = node.domain.nonnegative and stages
+                named = names_a_value(node.control.abstol)
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
                 solvable = node.linsolve is None or (
                     node.jacobian == "symbolic"
@@ -131,13 +133,16 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 in_blocks = node.linsolve is not None and node.linsolve.kind == "block_lu"
                 precisions = [PrecisionRoles()] + [PrecisionRoles(factors="f32")] * in_blocks
                 precise = config.precision[node.id] in precisions
-                return solvable and precise and not scoped and not bounded
-            case SequenceNode() | StrangNode() | MapNode() | CoupledNode():
+                return solvable and precise and not scoped and not bounded and not named
+            case CoupledNode():
+                return not names_a_value(node.control.abstol)
+            case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
                 tolerance = node.tolerance
                 located = tolerance is not None and tolerance.locate
-                return not node.group and not located
+                named = tolerance is not None and names_a_value(tolerance.abstol)
+                return not node.group and not located and not named
             case EveryNode():
                 return node.hold == "none"
             case SolveNode():
@@ -215,15 +220,6 @@ def test_an_entry_that_is_not_known_is_refused_by_name(plan):
 def test_the_known_entries_are_those_of_the_schema():
     schema = PLANS.parents[2] / "spec" / "schemas" / "plan.schema.json"
     assert set(json.loads(schema.read_text())["properties"]) == KNOWN_ENTRIES
-
-
-def test_a_plan_that_writes_gradients_by_data_is_refused(plan):
-    stores = {"Wind": {"path": "Wind.zarr", "parameters": ["A.w"]}}
-    entry = {"path": "/data/gradients", "time_units": "seconds since 1970-01-01", "stores": stores}
-    edit(plan, lambda raw: raw.update(gradient_output=entry))
-    load_plan_files(plan)
-    with pytest.raises(UnsupportedError, match="gradient_output"):
-        load_plan(plan)
 
 
 def test_an_empty_interval_is_refused(plan):

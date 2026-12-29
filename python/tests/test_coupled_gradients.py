@@ -15,13 +15,16 @@ import pytest
 from algebraic_problem import METHODS, algebraic_problem, by_cell
 from algebraic_problem import coupled as node_of
 from earthsci_integrator import RunError, UnsupportedError, gradient, run
-from earthsci_integrator.adjoint import prepare
+from earthsci_integrator.adjoint import nodes, prepare
+from earthsci_integrator.conformance import adjoint_checks
 from earthsci_integrator.conformance.adjoint_checks import (
     dot_product_mismatch,
     finite_difference_error,
 )
 from earthsci_integrator.host.replay import clock_of_run
-from earthsci_integrator.schedule import Control, ScaleParameter, SubcycleNode
+from earthsci_integrator.kernels.linear import LeafGMRES
+from earthsci_integrator.operators.interface import CellBlockLayout, SparseBlockLayout
+from earthsci_integrator.schedule import Control, LinsolveSpec, ScaleParameter, SubcycleNode
 from plain_adjoint import EPSILONS, differentiating
 from plain_run import spec_of
 
@@ -146,3 +149,42 @@ def test_a_transposed_system_without_a_solution_names_its_node_and_place(whole, 
     carry = sweep.take_back(sweep.cotangents(np.ones(spec.problem.u0.size)), replayed)
     with pytest.raises(RunError, match=f"singular matrix in schedule node 'root', in {where}"):
         sweep.on_host(carry)
+
+
+@pytest.mark.parametrize("restart,maxiter", [(None, None), (5, 17)])
+def test_reverse_initialization_keeps_gmres(monkeypatch, restart, maxiter):
+    original = nodes.transposed_solver
+    seen = []
+
+    def checked(linearization, *args):
+        assert isinstance(linearization.solver, LeafGMRES)
+        assert isinstance(linearization.layout, SparseBlockLayout)
+        (solver,) = linearization.solver.solvers
+        assert solver.restart == (restart or 30)
+        assert solver.maxiter == (maxiter or 300)
+        seen.append(linearization.layout.shape)
+        return original(linearization, *args)
+
+    monkeypatch.setattr(nodes, "transposed_solver", checked)
+    node = coupled("Rodas4")
+    spec = LinsolveSpec(kind="gmres", precond="none", restart=restart, maxiter=maxiter)
+    method = replace(node.initialize, linsolve=spec)
+    assert_right(differentiated(replace(node, initialize=method)))
+    assert seen
+
+
+def test_gradient_checks_keep_initialization_blocks(monkeypatch):
+    original = adjoint_checks._correction
+    seen = set()
+
+    def checked(f, linear, stage, z, *, tangent):
+        assert isinstance(linear.layout, CellBlockLayout)
+        assert linear.layout.shape == (1, 1, 2)
+        seen.add(tangent)
+        return original(f, linear, stage, z, tangent=tangent)
+
+    monkeypatch.setattr(adjoint_checks, "_correction", checked)
+    node = coupled("Rodas4")
+    method = replace(node.initialize, linsolve=LinsolveSpec(kind="block_lu"))
+    assert_right(differentiated(replace(node, initialize=method)))
+    assert seen == {True, False}

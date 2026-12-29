@@ -104,7 +104,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
             )
             # The equations 0 = f(z), written as those of a stage.
             one, nothing = jnp.float64(1.0), jnp.zeros(z.size)
-            z = correct(f, Stage(nothing, 1.0, interval.t0, one, one, jnp.zeros_like), z)
+            z = correct(f, None, Stage(nothing, 1.0, interval.t0, one, one, jnp.zeros_like), z)
         if kept is not None:
             carry = with_kept_state(carry, kept, context)
         carry = assigned(carry, carry.status.code == ReturnCode.Success, z, given.last_pass)

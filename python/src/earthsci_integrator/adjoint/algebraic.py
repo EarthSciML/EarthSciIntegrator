@@ -21,7 +21,11 @@ from ..program.bindings import as_index
 from ..program.carry import Interval
 from ..program.context import BuildContext
 from ..program.forcing import ForcingEpochs
-from ..program.linearization import BLOCK_SOLVERS, build_solve_linearization
+from ..program.linearization import (
+    BLOCK_SOLVERS,
+    build_solve_linearization,
+    initialization_derivative,
+)
 from ..program.solve_attempts import Invocation, Quantity
 from ..program.solve_node import active_sets, recovery_scaling
 from ..schedule import CoupledNode, LinsolveSpec, Relax, ScaleParameter, SolveNode
@@ -33,7 +37,9 @@ from .rosenbrock import transposed_solver
 type _TransposedSolve = Callable[..., tuple[Cotangents, Cotangents]]
 
 
-def _transposed_solve(solve: SolveNode, context: BuildContext, wanted: Wanted) -> _TransposedSolve:
+def _transposed_solve(
+    solve: SolveNode, context: BuildContext, wanted: Wanted, *, holds_unknowns: bool
+) -> _TransposedSolve:
     """Return the reverse of a solve at its solution.
 
     With 0 = g(y) the equations, y the model state after the solve and z the unknowns, it solves
@@ -46,11 +52,15 @@ def _transposed_solve(solve: SolveNode, context: BuildContext, wanted: Wanted) -
     parameters. The second has m, and what failed before the products.
     """
     unknowns = context.positions(solve)
-    linsolve = solve.method.linsolve
-    if linsolve is None or linsolve.kind not in BLOCK_SOLVERS:
-        linsolve = LinsolveSpec(kind="dense_lu")
     operators = tuple(context.problem.operators[name] for name in solve.operators)
-    linearization = build_solve_linearization(solve, linsolve, context, operators)
+    if holds_unknowns:
+        # The rows of the held unknowns are changed in the blocks of the matrix.
+        linsolve = solve.method.linsolve
+        if linsolve is None or linsolve.kind not in BLOCK_SOLVERS:
+            linsolve = LinsolveSpec(kind="dense_lu")
+        linearization = build_solve_linearization(solve, linsolve, context, operators)
+    else:
+        linearization = initialization_derivative(solve, context, operators)
     size = context.problem.u0.size
 
     def take(
@@ -113,7 +123,7 @@ def reverse_initialization(
             "not say was used",
             node.id,
         )
-    take = _transposed_solve(solve, context, wanted)
+    take = _transposed_solve(solve, context, wanted, holds_unknowns=False)
     binding = ReverseBinding.of(node, context)
     place = context.map_cursors + context.map_numbers[node.id], 0
     number, node_number = context.map_numbers[node.id], context.node_numbers[node.id]
@@ -158,7 +168,7 @@ def reverse_solve(node: SolveNode, context: BuildContext, wanted: Wanted) -> Rev
             node.id,
         )
     sizes = {} if observeds is None else observeds.sizes
-    take = _transposed_solve(node, context, wanted)
+    take = _transposed_solve(node, context, wanted, holds_unknowns=True)
     binding, scaling = ReverseBinding.of(node, context), recovery_scaling(node, context)
     unknowns = as_index(context.positions(node))
     size = context.positions(node).size

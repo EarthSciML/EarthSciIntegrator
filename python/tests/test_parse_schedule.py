@@ -339,6 +339,7 @@ def test_a_subcycle():
                 "locate": ["on"],
                 "switching": ["on"],
                 "reuse_jacobian": True,
+                "first_step": "1 min",
                 "error_outputs": True,
                 "uncontrolled": ["y"],
             },
@@ -358,6 +359,7 @@ def test_a_subcycle():
         locate=("on",),
         switching=("on",),
         reuse_jacobian=True,
+        first_step=60.0,
         error_outputs=True,
         uncontrolled=("y",),
     )
@@ -674,7 +676,9 @@ def test_adjoint_output_requires_forcing_and_is_unsupported():
         build_run(problem(), config_of(ONE, adjoint=adjoint))
 
     adjoint["wrt"].append("forcing:*")
-    with pytest.raises(UnsupportedError, match="adjoint output"):
+    with pytest.raises(
+        UnsupportedError, match="adjoint output without the stores that a plan names"
+    ):
         build_run(problem(), config_of(ONE, adjoint=adjoint))
 
 
@@ -956,6 +960,18 @@ NOT_IMPLEMENTED = [
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
     ),
+    *(
+        (
+            "an abstol that names a model value",
+            parse_node(raw),
+        )
+        for abstol in ("m.scale", {"x": "m.scale"})
+        for raw in (
+            {"leaf": "a", "alg": "Tsit5", "control": {"abstol": abstol}},
+            {"coupled": "a", "control": {"abstol": abstol}},
+            {"subcycle": LEAF, "tolerance": {"abstol": abstol}},
+        )
+    ),
     (
         "domain.check_stages of a method that is not a Rosenbrock method",
         parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
@@ -1044,17 +1060,20 @@ def test_factors_of_block_lu_in_f32_are_supported():
 
 
 @pytest.mark.parametrize("role", ["jacobian", "factors"])
-def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role):
+@pytest.mark.parametrize("source", ["default", "a", "chemistry"])
+def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role, source):
     def parsed(alg):
         return parse(
             {**ROSENBROCK, "alg": alg, "linsolve": "block_lu", "id": "chemistry"},
-            precision={"chemistry": {role: "f32"}},
+            precision={source: {role: "f32"}},
         )
 
     for alg in ("Rodas4", "Rodas5P", "ROS3P"):
         with pytest.raises(ConfigError, match=r"chemistry.*f64") as error:
             parsed(alg)
-        assert "precision_low_with_classical_rosenbrock" in str(error.value)
+        assert str(error.value).startswith(
+            f"/precision/{source}: precision_low_with_classical_rosenbrock"
+        )
     for alg in ("Rosenbrock23", "TRBDF2"):
         assert getattr(parsed(alg).precision["chemistry"], role) == "f32"
 
@@ -1133,3 +1152,16 @@ def test_the_supported_cases_are_all_here():
     # five stiff runs, five of Robertson's problem, three of the photostationary cells, four
     # split runs of advection and reaction, one with substeps, and one map.
     assert len(CASES) == 51
+
+
+@pytest.mark.parametrize("scope", ["cell", "shard"])
+@pytest.mark.parametrize("step", [{"dt": 1}, {}])
+def test_coupled_steps_are_global(scope, step):
+    with pytest.raises(ConfigError, match="dt_scope_not_local"):
+        parse({"coupled": "a", "control": {"dt_scope": scope}, **step})
+
+
+@pytest.mark.parametrize("target", ["one", "b"])
+def test_coupled_nodes_cannot_be_sharded(target):
+    with pytest.raises(ConfigError, match=f"/partition/shards/{target}"):
+        parse({"id": "one", "coupled": ["a", "b"]}, partition={"shards": {target: 2}})

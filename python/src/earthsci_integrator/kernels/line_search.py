@@ -88,6 +88,7 @@ class _State(NamedTuple):
     """What the loop over the trials carries."""
 
     row: jax.Array
+    previous_bound: jax.Array
     decided: jax.Array
     chosen: _Lengths
     second: SecondStep
@@ -114,20 +115,15 @@ def search(
     groups, box, z = problem.groups, problem.box, problem.z
     spread = groups.spread
     merit = _merit(problem, z, problem.g)
-    lengths = [jnp.broadcast_to(jnp.asarray(LENGTHS)[:, None], (TRIALS, groups.count))]
-    if second_step is not None:
-        lengths = lengths * 2
-    before_bounds = TRIALS * len(lengths)
-    if bounded:
-        lengths.append(_lengths_to_bounds(problem, step))
-    table = jnp.concatenate(lengths)
+    before_bounds = TRIALS if second_step is None else 2 * TRIALS
+    total = before_bounds + (TRIALS if bounded else 0)
 
     def tried_at(lengths: _Lengths, second: jax.Array) -> jax.Array:
         used = jnp.where(spread(lengths.second), second, step)
         return jnp.where(problem.moving, box.project(z + spread(lengths.length) * used), z)
 
     def keep_going(state: _State) -> jax.Array:
-        return (state.row < table.shape[0]) & ~jnp.all(state.decided)
+        return (state.row < total) & ~jnp.all(state.decided)
 
     def trial(state: _State) -> _State:
         row, second = state.row, state.second
@@ -135,7 +131,16 @@ def search(
         if second_step is not None:
             second = lax.cond(row == TRIALS, second_step, lambda _: second, state.decided)
             in_second = (row >= TRIALS) & (row < 2 * TRIALS)
-        length = table[row]
+        length = jnp.broadcast_to(jnp.asarray(LENGTHS)[row % TRIALS], (groups.count,))
+        if bounded:
+            previous = lax.cond(
+                row >= before_bounds,
+                lambda old: _next_bound(problem, step, old),
+                lambda old: old,
+                state.previous_bound,
+            )
+            state = state._replace(previous_bound=previous)
+            length = jnp.where(row >= before_bounds, previous, length)
         trying = ~state.decided & jnp.isfinite(length) & (~in_second | second.usable)
         lengths = _Lengths(
             jnp.where(state.decided, state.chosen.length, jnp.where(trying, length, 0.0)),
@@ -173,9 +178,7 @@ def search(
         # Where no group has this length, none has a later one of its kind either.
         def next_kind(state: _State) -> _State:
             ends = row < before_bounds
-            return state._replace(
-                row=jnp.where(ends, before_bounds, table.shape[0]).astype(jnp.int32)
-            )
+            return state._replace(row=jnp.where(ends, before_bounds, total).astype(jnp.int32))
 
         return lax.cond(jnp.any(trying), evaluate, next_kind, state)
 
@@ -186,6 +189,7 @@ def search(
         trial,
         _State(
             row=jnp.int32(0),
+            previous_bound=jnp.full(groups.count, SMALLEST),
             decided=~groups.any(problem.moving),
             chosen=nothing,
             second=SecondStep(jnp.zeros_like(step), jnp.bool_(False), jnp.int64(0)),
@@ -238,20 +242,11 @@ def _merit(problem: Search, z: jax.Array, g: jax.Array) -> jax.Array:
     return 0.5 * problem.groups.total(r * r)
 
 
-def _lengths_to_bounds(problem: Search, step: jax.Array) -> jax.Array:
-    """Return [trial, group]: the lengths at which a free unknown of each group reaches a
-    bound, ascending and without repeats, with NaN where there are no more."""
+def _next_bound(problem: Search, step: jax.Array, previous: jax.Array) -> jax.Array:
+    """Return each group's next distinct bound length, or infinity if exhausted."""
     z, box, groups = problem.z, problem.box, problem.groups
     bound = jnp.where(step > 0, box.upper, box.lower)
     length = (bound - z) / jnp.where(step == 0, 1.0, step)
-    counts = problem.moving & ~problem.held & (step != 0) & (length > SMALLEST) & (length < 1.0)
-    length = jnp.where(counts, length, jnp.inf)
-    order = jnp.lexsort((length, groups.number))
-    length, group = length[order], jnp.asarray(groups.number)[order]
-    repeats = (length[1:] == length[:-1]) & (group[1:] == group[:-1])
-    new = jnp.isfinite(length) & ~jnp.concatenate([jnp.zeros(1, bool), repeats])
-    count = jax.ops.segment_sum(new.astype(jnp.int32), group, groups.count)
-    before = jnp.cumsum(count) - count
-    rank = jnp.cumsum(new) - 1 - before[group]
-    table = jnp.full((TRIALS, groups.count), jnp.nan)
-    return table.at[jnp.where(new, rank, TRIALS), group].set(length, mode="drop")
+    free = problem.moving & ~problem.held & (step != 0)
+    counts = free & (length > groups.spread(previous)) & (length < 1.0)
+    return jax.ops.segment_min(jnp.where(counts, length, jnp.inf), groups.number, groups.count)
