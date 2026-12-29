@@ -1096,6 +1096,7 @@ fn plan_side(
     schedule::check(
         &root,
         &CheckContext {
+            crossing_sources: &crossing_sources,
             rc: &rc,
             info: &info,
             ops: &ops,
