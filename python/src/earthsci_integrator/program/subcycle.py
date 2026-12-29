@@ -214,6 +214,7 @@ def _with_doubled_substeps(
                 carry,
             )
             is_first = taken == 0
+            size = jnp.where(is_first, doubling.usable_first_size(size, t, most), size)
             left = MOST_SUBSTEPS - taken
             if locating is None:
                 made = doubling.accepted_pair(

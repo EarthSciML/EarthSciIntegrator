@@ -12,7 +12,7 @@ import numpy as np
 from earthsci_integrator.schedule import LeafNode, SequenceNode
 from earthsci_integrator.tableau import tableau
 from plain_control import plain_norm
-from plain_schedule import PlainFailure, PlainSchedule, _walk, lands_on
+from plain_schedule import PlainFailure, PlainSchedule, PlainUnstable, _walk, lands_on
 
 SHARE = 1e-8
 
@@ -25,18 +25,38 @@ def usable(phi, switched):
     return math.isfinite(phi) and (phi < 0 if switched else phi > 0)
 
 
-def plain_location(h, tol, attempt, phi_start, phi_end, monitored):
+def tolerances(a, h, reltol):
+    """Return the location tolerance and the fine one."""
+    least = 4 * spacing(a, h)
+    coarse = max(least, reltol * h)
+    return coarse, min(coarse, max(least, min(100 * spacing(a, h), SHARE * h)))
+
+
+def plain_location(h, coarse, fine, attempt, past, phi_start, phi_end, monitored, several):
     """Return the bracket of the smallest size that has switched, and the sizes tried.
 
-    `attempt(x)` returns whether a run of size x has switched, and its phi.
+    `attempt(x)` returns whether a run of size x has switched, its phi, and whether it shows
+    `several` switches. `past(hi)` returns whether a run a margin past `hi` does, with that of
+    size `hi`.
     """
     unswitched, switched = [(0.0, phi_start)], [(h, phi_end)]
     widths, misled, tried = [h], False, []
-    while switched[-1][0] - unswitched[-1][0] > tol and len(tried) < 200:
+    tol, starts, near = coarse, not monitored, False
+    while True:
         lo, hi = unswitched[-1][0], switched[-1][0]
+        if hi - lo <= (tol if several or near else coarse):
+            if hi - lo <= fine:
+                break
+            if not several:
+                near = past(hi)
+                if not near:
+                    break
+            tol, starts = fine, lo == 0
+        if len(tried) == 200:
+            break
         halved = len(tried) < 2 or widths[-1] <= widths[-3] / 2
         x = None
-        if not monitored and not tried:
+        if starts:
             x = tol
         elif not monitored and len(tried) == 1 and lo > 0:
             x = h - tol
@@ -45,8 +65,9 @@ def plain_location(h, tol, attempt, phi_start, phi_end, monitored):
         if x is None:
             x = math.sqrt(lo * hi) if lo > 0 and hi > 4 * lo else (lo + hi) / 2
         x = min(max(x, lo + tol / 4), hi - tol / 4)
-        has_switched, phi = attempt(x)
+        has_switched, phi, more = attempt(x)
         tried.append(x)
+        starts, several = False, more if has_switched else several
         misled |= monitored and math.isfinite(phi) and (phi > 0 if has_switched else phi < 0)
         (switched if has_switched else unswitched).append((x, phi))
         widths.append(switched[-1][0] - unswitched[-1][0])
@@ -123,7 +144,7 @@ class _Invocation:
         names = run.variables()
         self.counted = np.array([names[j] not in tolerance.uncontrolled for j in self.writes])
         self.abstol = np.broadcast_to(tolerance.abstol, self.writes.shape)
-        self.live = None
+        self.live = self.unstable = None
 
     # The regimes
 
@@ -203,7 +224,7 @@ class _Invocation:
 
     def run(self, t0):
         run, node, substeps = self.all, self.node, []
-        self.a, proposal, event = t0, None, None
+        self.a, proposal, event = t0, self.tolerance.first_step, None
         while self.a != self.t1:
             a, before = self.a, len(run.records)
             self.states = self.lead(a)
@@ -215,8 +236,8 @@ class _Invocation:
             if node.limits:
                 most = min(most, run.limit(node.limits, node.resolution, a)[0])
             self.start = run._saved()
-            is_first = proposal is None
-            if is_first:
+            is_first = a == t0
+            if proposal is None:
                 counted = self.writes[self.counted], self.abstol[self.counted]
                 proposal = run.first_pair(
                     self.leaves, *counted, self.tolerance.reltol, self.order, a, most
@@ -252,7 +273,7 @@ class _Invocation:
         run, a = self.all, self.a
         m = a + (b - a) / 2
         if not a < m < b or (rejected_end is not None and b >= rejected_end):
-            raise PlainFailure("DtLessThanMin")
+            raise self.unstable or PlainFailure("DtLessThanMin")
         run.trial = self.held()
         self.rest(self.states, a, b)
         one, whole = run.u[self.writes], (run.u.copy(), run.p.copy())
@@ -264,13 +285,42 @@ class _Invocation:
         run.trials.append((a, b, error))
         return error, m, middle, whole
 
+    def crosses_several(self, *states):
+        """Return whether more than one threshold is between the start and any of the states."""
+        start = self.regimes
+        changed = [
+            (k, i)
+            for k in range(len(self.tolerance.locate))
+            for i in np.flatnonzero(self.live[k])
+            if any(differ(start[k], state[k])[i] for state in states)
+        ]
+        if len(changed) != 1:
+            return len(changed) > 1
+        ((k, i),) = changed
+
+        def passed(j, e):
+            before, after = start[j][e], [state[j][e] for state in states]
+            return self.live[j][e] and any(
+                (x > 0, x < 0) != (before > 0, before < 0) for x in after
+            )
+
+        def crossed(j):
+            same = start[j].size == start[k].size
+            return any(passed(j, e) for e in ([i] if same else range(start[j].size)))
+
+        return sum(map(crossed, self.functions_of(k))) > 1
+
     def pair(self, h, most, event):
         """Return the middle and the end of the next pair, the size proposed after it, and the
         regimes left and entered if it ends at a switch."""
         run, a, rejected_end = self.all, self.a, None
         while True:
             b = self.t1 if rejected_end is None and lands_on(a, h, self.t1) else a + h
-            error, m, middle, _ = self.trial(b, rejected_end)
+            unstable = None
+            try:
+                error, m, middle, _ = self.trial(b, rejected_end)
+            except PlainUnstable as failure:
+                unstable, error = failure, math.nan
             if error <= 1:
                 after = run._saved()
                 self.lead(b)
@@ -287,19 +337,24 @@ class _Invocation:
                 self.back()
                 lo, stop, entered = self.locate(b, changed, middle, end)
                 b = a + lo
-                error = self.error_before(b, rejected_end) if a < a + lo / 2 < b else 0.0
+                try:
+                    error = self.error_before(b, rejected_end) if a < a + lo / 2 < b else 0.0
+                    if error <= 1:
+                        b = stop
+                        m = a + (b - a) / 2
+                        run.trial = self.held()
+                        self.halves(b, m)
+                        run.trial = None
+                except PlainUnstable as failure:
+                    unstable, error = failure, math.nan
                 if error <= 1:
-                    b = stop
-                    m = a + (b - a) / 2
-                    run.trial = self.held()
-                    self.halves(b, m)
-                    run.trial = None
                     halves = run.u[self.writes]
                     error = 0.0 if np.all(np.isfinite(halves)) else math.nan
                     if error == 0.0:
                         run.events.append((a, b, self.regimes, entered))
                         return m, b, self.crossed_size, (self.regimes, entered)
             self.back()
+            run.trial, self.unstable = None, unstable
             run.rejected_trials += 1
             rejected_end, h = b, min(self.shorter(b - a, error), most)
 
@@ -320,29 +375,37 @@ class _Invocation:
             values = [sign * state[j][i] for state in states for j, i, sign in monitors]
             return math.nan if any(map(math.isnan, values)) else min(values, default=math.inf)
 
-        entered = {h: end}
+        seen, beyond = {h: (middle, end)}, {}
 
         def attempt(x):
             before = run.rhs
-            middle, end = self.looked_at(x)
+            middle, end = seen[x] = self.looked_at(x)
             run.iterate_rhs.add(run.rhs - before)
-            entered[x] = end
             switched = bool(self.changes(start, middle) or self.changes(start, end))
-            return switched, phi(middle, end)
+            return switched, phi(middle, end), self.crosses_several(middle, end)
 
-        tol = max(4 * spacing(a, h), min(100 * spacing(a, h), SHARE * h))
+        coarse, fine = tolerances(a, h, self.tolerance.reltol)
+
+        def past(hi):
+            """Return whether the regimes a margin past `hi` show several switches."""
+            x = min(h, hi + max(SHARE * h, fine))
+            beyond[hi] = x, self.looked_at(x)[1] if x < h else end
+            return self.crosses_several(*seen[hi], beyond[hi][1])
+
         lo, hi, tried = plain_location(
-            h, tol, attempt, phi(start), phi(middle, end), bool(monitors)
-        )
-        if hi - lo > tol:
+            h, coarse, fine, attempt, past, phi(start), phi(middle, end), bool(monitors),
+            self.crosses_several(middle, end),
+        )  # fmt: skip
+        if hi not in beyond:
+            past(hi)
+        if hi - lo > coarse:
             raise PlainFailure("LocationFailure")
-        run.sizes.append(tried)
-        x, there = min(h, hi + max(SHARE * h, tol)), end
-        if x < h:
-            run.margins += 1
-            there = self.looked_at(x)[1]
+        x, there = beyond.pop(hi)
+        run.margins += x < h
+        # A run past a switch after which the search went on is one of its sizes.
+        run.sizes.append(tried + [x for x, _ in beyond.values() if x < h])
         if not self.changes(start, there):
-            x, there = hi, entered[hi]
+            x, there = hi, seen[hi][1]
         return lo, b if x == h else a + x, there
 
     def error_before(self, b, rejected_end):

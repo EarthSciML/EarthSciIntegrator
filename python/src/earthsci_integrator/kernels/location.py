@@ -13,8 +13,8 @@ import jax.numpy as jnp
 from ..time_arithmetic import eps, landing_tolerance
 
 LOCATION_SHARE = 1e-8
-"""The share of a trial that bounds the location tolerance, that an event trial ends past its
-switch, and that the run after a start on a threshold takes."""
+"""The share of a trial that bounds the fine tolerance, that an event trial ends past its switch,
+and that the run after a start on a threshold takes."""
 
 LEAST_SPACINGS = 4.0
 """The least location tolerance, and the least such run, in spacings of the times there."""
@@ -22,23 +22,32 @@ LEAST_SPACINGS = 4.0
 MOST_ITERATES = 200
 
 
-def location_tolerance(a: jax.Array, h: jax.Array) -> jax.Array:
-    """Return the width at which the bracket of a trial of size `h` from `a` is narrow enough."""
-    end = a + h
-    least = LEAST_SPACINGS * eps(jnp, jnp.maximum(jnp.abs(a), jnp.abs(end)))
-    return jnp.maximum(least, jnp.minimum(landing_tolerance(jnp, a, end), LOCATION_SHARE * h))
+def location_tolerance(a: jax.Array, h: jax.Array, reltol: float) -> jax.Array:
+    """Return the width at which the bracket of one switch, in a trial of size `h` from `a`, is
+    narrow enough: the share `reltol` of the trial."""
+    return jnp.maximum(_least_tolerance(a, h), reltol * h)
 
 
-def size_past(switched: jax.Array, h: jax.Array, tolerance: jax.Array) -> jax.Array:
+def fine_tolerance(a: jax.Array, h: jax.Array, reltol: float) -> jax.Array:
+    """Return the width to which a bracket is narrowed when several switches are in it."""
+    most = jnp.minimum(landing_tolerance(jnp, a, a + h), LOCATION_SHARE * h)
+    fine = jnp.maximum(_least_tolerance(a, h), most)
+    return jnp.minimum(fine, location_tolerance(a, h, reltol))
+
+
+def _least_tolerance(a: jax.Array, h: jax.Array) -> jax.Array:
+    return LEAST_SPACINGS * eps(jnp, jnp.maximum(jnp.abs(a), jnp.abs(a + h)))
+
+
+def size_past(switched: jax.Array, h: jax.Array, fine: jax.Array) -> jax.Array:
     """Return the size that is a margin past the `switched` end of a bracket, at most `h`."""
-    return jnp.minimum(h, switched + jnp.maximum(LOCATION_SHARE * h, tolerance))
+    return jnp.minimum(h, switched + jnp.maximum(LOCATION_SHARE * h, fine))
 
 
 def entering_size(a: jax.Array, h: jax.Array) -> jax.Array:
     """Return the size of the run that finds the regimes entered from a threshold at `a`, before
     a trial of size `h`."""
-    spacing = eps(jnp, jnp.maximum(jnp.abs(a), jnp.abs(a + h)))
-    return jnp.maximum(LOCATION_SHARE * h, LEAST_SPACINGS * spacing)
+    return jnp.maximum(LOCATION_SHARE * h, _least_tolerance(a, h))
 
 
 class LocationCounts(NamedTuple):
@@ -74,7 +83,18 @@ class Location(NamedTuple):
     before_lo: Point
     """The end that `lo` replaced last and that had a usable `phi`. NaN if there was none."""
     before_hi: Point
+    coarse: jax.Array
+    """f64: the `location_tolerance`."""
+    fine: jax.Array
+    """f64: the `fine_tolerance`."""
     tolerance: jax.Array
+    """f64: the one of the two that the sizes to try are chosen by."""
+    several: jax.Array
+    """bool: whether several thresholds are crossed at `hi`."""
+    close: jax.Array
+    """bool: whether the run a margin past `hi` crossed another one."""
+    at_start: jax.Array
+    """bool: whether to try `tolerance` itself next, for a switch at the start of the trial."""
     monitored: jax.Array
     """bool: whether switching functions tell where the switch is."""
     misled: jax.Array
@@ -89,10 +109,13 @@ class Location(NamedTuple):
     def of(
         cls,
         h: jax.Array,
-        tolerance: jax.Array,
+        coarse: jax.Array,
+        fine: jax.Array,
         phi_start: jax.Array,
         phi_end: jax.Array,
+        *,
         monitored: jax.Array,
+        several: jax.Array,
     ) -> "Location":
         """Return the location of a switch in a trial of size `h`."""
         nan = jnp.float64(jnp.nan)
@@ -102,7 +125,12 @@ class Location(NamedTuple):
             hi=Point(h, _usable(phi_end, jnp.bool_(True), monitored)),
             before_lo=none,
             before_hi=none,
-            tolerance=tolerance,
+            coarse=coarse,
+            fine=fine,
+            tolerance=coarse,
+            several=several,
+            close=jnp.bool_(False),
+            at_start=~monitored,
             monitored=monitored,
             misled=jnp.bool_(False),
             iterates=jnp.int32(0),
@@ -116,12 +144,34 @@ class Location(NamedTuple):
 
     @property
     def found(self) -> jax.Array:
-        return self.width <= self.tolerance
+        """Whether the bracket is as narrow as what is in it asks for."""
+        return self.width <= jnp.where(self.several | self.close, self.tolerance, self.coarse)
 
     @property
     def goes_on(self) -> jax.Array:
         """Whether another size is to be tried."""
         return ~self.found & (self.iterates < MOST_ITERATES)
+
+    @property
+    def is_fine(self) -> jax.Array:
+        """Whether the bracket is too narrow to tell switches in it apart."""
+        return self.width <= self.fine
+
+    def tightened(self, which: jax.Array) -> "Location":
+        """Return the location with the fine tolerance, if `which` holds."""
+        return self._replace(
+            tolerance=jnp.where(which, self.fine, self.tolerance),
+            at_start=jnp.where(which, self.lo.x == 0.0, self.at_start),
+        )
+
+    def without_doubt(self) -> "Location":
+        """Return the location with the fine tolerance if the bracket has been found at the
+        other one and holds several switches."""
+        return self.tightened(self.found & self.several & ~self.is_fine)
+
+    def closer(self) -> "Location":
+        """Return the location after the run a margin past `hi` crossed another threshold."""
+        return self._replace(close=jnp.bool_(True)).tightened(jnp.bool_(True))
 
     def next_size(self) -> jax.Array:
         """Return the next size to try."""
@@ -132,8 +182,8 @@ class Location(NamedTuple):
         split = jnp.where((lo > 0.0) & (hi > 4.0 * lo), jnp.sqrt(lo * hi), 0.5 * (lo + hi))
         x = jnp.select(
             [
+                self.at_start,
                 # A switch without monitors is often at the start of the trial, or at its end.
-                ~self.monitored & (n == 0),
                 ~self.monitored & (n == 1) & (lo > 0.0),
                 follows,
             ],
@@ -163,8 +213,11 @@ class Location(NamedTuple):
         moved = jnp.where(toward * (c.x - moved) < nearest, near_c, moved)
         return jnp.where(inside, moved, jnp.nan)
 
-    def tried(self, x: jax.Array, switched: jax.Array, phi: jax.Array) -> "Location":
-        """Return the location after a trial of size `x`, which had `switched` or not."""
+    def tried(
+        self, x: jax.Array, switched: jax.Array, phi: jax.Array, several: jax.Array
+    ) -> "Location":
+        """Return the location after a trial of size `x`, which had `switched` or not, and which
+        crossed `several` thresholds or not."""
         opposite = self.monitored & jnp.where(switched, phi > 0.0, phi < 0.0)
         opposite = opposite & jnp.isfinite(phi)
         point = Point(x, _usable(phi, switched, self.monitored))
@@ -183,6 +236,8 @@ class Location(NamedTuple):
             hi=hi,
             before_lo=before_lo,
             before_hi=before_hi,
+            several=jnp.where(switched, several, self.several),
+            at_start=jnp.bool_(False),
             misled=self.misled | opposite,
             iterates=self.iterates + 1,
             width_before=self.width,

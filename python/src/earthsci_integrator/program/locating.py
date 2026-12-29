@@ -22,7 +22,13 @@ import numpy as np
 from jax import lax
 
 from ..errors import ConfigError
-from ..kernels.location import Location, entering_size, location_tolerance, size_past
+from ..kernels.location import (
+    Location,
+    entering_size,
+    fine_tolerance,
+    location_tolerance,
+    size_past,
+)
 from ..kernels.norms import error_norm
 from ..numerics import call_operator
 from ..operators.interface import SwitchingValues
@@ -31,7 +37,7 @@ from ..time_arithmetic import midpoint, stop_rule
 from .carry import Carry, Interval, Local, SegmentInputs, TrialHolds, make_interval
 from .context import BuildContext
 from .doubling import Pair, StepDoubling, restored
-from .status import ReturnCode
+from .status import ReturnCode, Status, no_fault
 
 if TYPE_CHECKING:
     from .composite import Passed
@@ -172,6 +178,8 @@ class _Search(NamedTuple):
     one_u: jax.Array
     """The model state after its one substep."""
     one_p: jax.Array
+    failure: Status
+    """The fault that ended the last trial, if a leaf could not take its step."""
     middle_regimes: Regimes
     """Those at the middle of the last trial."""
     crossed_end: jax.Array
@@ -184,6 +192,8 @@ class _Search(NamedTuple):
     switch is, and otherwise zero."""
     switched: Regimes
     """Those at the end of the smallest size known to be past the switch."""
+    switched_middle: Regimes
+    """Those at its middle."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -199,6 +209,7 @@ class Locating:
     """For each switching function, the number of its regime."""
     held: Mapping[int, int]
     """From the entries of `Carry.trial` to the number of the regime that a leaf holds there."""
+    reltol: float
     context: BuildContext
 
     @classmethod
@@ -226,6 +237,7 @@ class Locating:
                 for number, (leaf, name) in enumerate(context.trial_observeds)
                 if leaf in leaves and name in tolerance.locate
             },
+            reltol=tolerance.reltol,
             context=context,
         )
         shapes = list(context.trial_observeds.values())
@@ -297,6 +309,30 @@ class Locating:
 
     def any_changed(self, a: Regimes, b: Regimes, live: Live) -> jax.Array:
         return jnp.any(jnp.stack(self.changed(a, b, live)))
+
+    def crosses_several(self, a: Regimes, at: tuple[Regimes, ...], live: Live) -> jax.Array:
+        """Return whether more than one threshold is between `a` and the regimes `at` some states.
+
+        It is so if more than one element of the regimes has changed. A regime of several values
+        can also pass over one of them, and then more than one of its switching functions has
+        another sign.
+        """
+        elements, passed_over = jnp.int32(0), jnp.bool_(False)
+        for k in range(self.count):
+            differs = jnp.zeros(a[k].shape, bool)
+            for each in at:
+                differs |= _differ(a[k], each[k])
+            differs &= live[k]
+            elements += jnp.sum(differs, dtype=jnp.int32)
+            functions = jnp.int32(0)
+            for j in self._functions_of(k):
+                crossed = jnp.zeros(a[j].shape, bool)
+                for each in at:
+                    crossed |= _side(a[j]) != _side(each[j])
+                own = differs if crossed.size == differs.size else jnp.any(differs)
+                functions += jnp.any(crossed & live[j] & own)
+            passed_over |= functions > 1
+        return (elements > 1) | passed_over
 
     def without_repeats(self, begin: Begin, now: Regimes) -> Live:
         """Return the elements to compare without those that the event before switched and that
@@ -388,12 +424,16 @@ class _Pairs:
             halves=start.u[self.doubling.positions],
             one_u=start.u,
             one_p=start.p,
+            failure=no_fault(),
             middle_regimes=nothing,
             crossed_end=zero,
             crossed=nothing,
-            location=Location.of(size, zero, zero, zero, jnp.bool_(False)),
+            location=Location.of(
+                size, zero, zero, zero, zero, monitored=jnp.bool_(False), several=jnp.bool_(False)
+            ),
             signs=nothing[self.locating.count :],
             switched=nothing,
+            switched_middle=nothing,
         )
         steps: Mapping[_Run, Callable[[_Search, _Done], _Search]] = {
             _Run.ENTER: lambda search, done: self._entered(search, done, first_end),
@@ -417,14 +457,25 @@ class _Pairs:
             is_trial = _is(search.run, _Run.TRIAL, _Run.PROBE, _Run.EVENT)
             stuck = ~((t < search.middle) & (search.middle < search.end))
             stuck |= search.end >= search.rejected_end
-            limits = self.doubling.limits
-            before = limits.fault(search.carry, t, is_trial & stuck, ReturnCode.DtLessThanMin)
+            before = self.doubling.stopped(search.carry, t, is_trial & stuck, search.failure)
             search = search._replace(carry=before, trials=search.trials + is_trial)
             done = self._run(search)
-            return lax.switch(search.run, [steps[run] for run in _Run], search, done)
+            shorter, failure = self.doubling.without_unstable_step(done.carry, before)
+            fails = is_trial & (failure.code != ReturnCode.Success)
+
+            def again(search: _Search, _: _Done) -> _Search:
+                search = search._replace(carry=shorter, error=jnp.float64(jnp.nan))
+                return self._rejected(search)._replace(failure=failure)
+
+            return lax.switch(
+                jnp.where(fails, len(_Run), search.run),
+                [*(steps[run] for run in _Run), again],
+                search,
+                done,
+            )
 
         found = lax.while_loop(keep_going, step, search)
-        pair = Pair(found.carry, found.end, found.size, found.trials, found.accepted)
+        pair = Pair(found.carry, found.end, found.size, found.trials, found.accepted, found.failure)
         return pair, found.begin
 
     def _run(self, search: _Search) -> _Done:
@@ -533,10 +584,12 @@ class _Pairs:
             has_monitors = [jnp.any(each != 0.0) for each in signs]
             location = Location.of(
                 size,
-                location_tolerance(self.t, size),
+                location_tolerance(self.t, size, locating.reltol),
+                fine_tolerance(self.t, size, locating.reltol),
                 locating.least(signs, begin.regimes),
                 locating.least(signs, middle, end),
-                jnp.any(jnp.array(has_monitors, bool)),
+                monitored=jnp.any(jnp.array(has_monitors, bool)),
+                several=locating.crosses_several(begin.regimes, (middle, end), begin.live),
             )
             search = search._replace(
                 carry=done.carry,
@@ -544,6 +597,7 @@ class _Pairs:
                 crossed_end=search.end,
                 crossed=end,
                 switched=end,
+                switched_middle=middle,
                 signs=signs,
             )
             return self._located(search, location)
@@ -565,6 +619,13 @@ class _Pairs:
 
     def _located(self, search: _Search, location: Location) -> _Search:
         """Try the next size of a location, or leave it."""
+        location = location.without_doubt()
+        whole = search.crossed_end - self.t
+        size = size_past(location.hi.x, whole, location.fine)
+        # The trial that crossed is the run past a switch at its end.
+        ends = size >= whole
+        closer = ends & location.found & self._crosses_another(search, location, search.crossed)
+        location = jax.tree.map(lambda x, y: jnp.where(closer, x, y), location.closer(), location)
         search = search._replace(location=location)
 
         def attempt(search: _Search, run: _Run, size: jax.Array) -> _Search:
@@ -581,12 +642,10 @@ class _Pairs:
             return search._replace(carry=carry)
 
         def past(search: _Search) -> _Search:
-            whole = search.crossed_end - self.t
-            size = size_past(location.hi.x, whole, location.tolerance)
             return lax.cond(
-                size < whole,
-                lambda search: attempt(search, _Run.MARGIN, size),
+                ends,
                 lambda search: self._switches(search, size, search.crossed),
+                lambda search: attempt(search, _Run.MARGIN, size),
                 search,
             )
 
@@ -609,17 +668,38 @@ class _Pairs:
         search = search._replace(
             carry=_counted(done.carry, iterates=1),
             switched=_either(switched, end, search.switched),
+            switched_middle=_either(switched, middle, search.switched_middle),
         )
         # The size is that of the run, which `end` has only to rounding.
         tried = search.location.next_size()
-        location = search.location.tried(tried, switched, locating.least(signs, middle, end))
+        location = search.location.tried(
+            tried,
+            switched,
+            locating.least(signs, middle, end),
+            locating.crosses_several(begin.regimes, (middle, end), begin.live),
+        )
         return self._located(search, location)
 
     def _past(self, search: _Search, done: _Done) -> _Search:
-        whole = search.crossed_end - self.t
-        size = size_past(search.location.hi.x, whole, search.location.tolerance)
-        search = search._replace(carry=_counted(done.carry, margins=1))
-        return self._switches(search, size, done.at(2))
+        location, regimes = search.location, done.at(2)
+        size = size_past(location.hi.x, search.crossed_end - self.t, location.fine)
+        search = search._replace(carry=done.carry)
+        return lax.cond(
+            self._crosses_another(search, location, regimes),
+            # Under the old rates the trial can cross a threshold that the switch would have
+            # kept it from.
+            lambda search: self._located(_with(search, iterates=1), location.closer()),
+            lambda search: self._switches(_with(search, margins=1), size, regimes),
+            search,
+        )
+
+    def _crosses_another(self, search: _Search, location: Location, regimes: Regimes) -> jax.Array:
+        """Return whether the regimes a margin past the switch show several, which a narrower
+        bracket can tell apart."""
+        begin = search.begin
+        at = (search.switched_middle, search.switched, regimes)
+        several = self.locating.crosses_several(begin.regimes, at, begin.live)
+        return ~location.is_fine & several
 
     def _switches(self, search: _Search, size: jax.Array, regimes: Regimes) -> _Search:
         """Choose the end of the event, which is `size` past the start if the regimes there have
@@ -736,7 +816,7 @@ class _Pairs:
         size = self.doubling.next_size(search.end - self.t, search.error)
         size = jnp.minimum(size, self.most)
         # The landing tolerance could take a shorter trial back to the end of the last.
-        search = search._replace(size=size, rejected_end=search.end)
+        search = search._replace(size=size, rejected_end=search.end, failure=no_fault())
         return self._next(search, _Run.TRIAL, self.t + size)
 
     def _with_error(self, search: _Search, done: _Done) -> _Search:
@@ -774,8 +854,17 @@ def _differ(a: jax.Array, b: jax.Array) -> jax.Array:
     return _bits(a) != _bits(b)
 
 
+def _side(x: jax.Array) -> jax.Array:
+    """Return the sign, zero for NaN too."""
+    return (x > 0.0).astype(jnp.int8) - (x < 0.0).astype(jnp.int8)
+
+
 def _either(which: jax.Array, a: Regimes, b: Regimes) -> Regimes:
     return tuple(jnp.where(which, x, y) for x, y in zip(a, b, strict=True))
+
+
+def _with(search: _Search, **more: jax.Array | int) -> _Search:
+    return search._replace(carry=_counted(search.carry, **more))
 
 
 def _counted(carry: Carry, **more: jax.Array | int) -> Carry:

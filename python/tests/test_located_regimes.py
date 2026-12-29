@@ -22,7 +22,7 @@ import pytest
 
 from earthsci_integrator import ConfigError, Spans, UnsupportedError, replay, run
 from earthsci_integrator.kernels import location
-from earthsci_integrator.kernels.location import Location, location_tolerance
+from earthsci_integrator.kernels.location import Location, fine_tolerance, location_tolerance
 from earthsci_integrator.problem import Capacities
 from earthsci_integrator.schedule import (
     MacroStep,
@@ -32,7 +32,7 @@ from earthsci_integrator.schedule import (
     StrangNode,
 )
 from hand_built import with_operators
-from plain_locating import plain_location, spacing
+from plain_locating import plain_location, tolerances
 from plain_schedule import assert_same_run
 from regime_problem import located, one_leaf, plain_of, spec_with
 from run_files import resumed_from_each_file
@@ -72,46 +72,67 @@ def compared(spec, stops=None):
 # The search alone
 
 
-def searched(h, tol, attempt, phi_start, phi_end, monitored):
+def searched(h, coarse, fine, attempt, past, phi_start, phi_end, monitored, several):
     """Return what `plain_location` does, from the program's rule."""
     sizes = []
-    found = Location.of(*map(jnp.float64, (h, tol, phi_start, phi_end)), jnp.bool_(monitored))
-    while found.goes_on:
-        sizes.append(float(found.next_size()))
-        switched, phi = attempt(sizes[-1])
-        found = found.tried(found.next_size(), jnp.bool_(switched), jnp.float64(phi))
-    return float(found.lo.x), float(found.hi.x), sizes
+    found = Location.of(
+        *map(jnp.float64, (h, coarse, fine, phi_start, phi_end)),
+        monitored=jnp.bool_(monitored),
+        several=jnp.bool_(several),
+    )
+    while True:
+        found = found.without_doubt()
+        if found.goes_on:
+            sizes.append(float(found.next_size()))
+            switched, phi, more = attempt(sizes[-1])
+            found = found.tried(
+                found.next_size(), jnp.bool_(switched), jnp.float64(phi), jnp.bool_(more)
+            )
+        elif found.found and not found.is_fine and past(float(found.hi.x)):
+            found = found.closer()
+        else:
+            return float(found.lo.x), float(found.hi.x), sizes
 
 
-@pytest.mark.parametrize(
-    ("root", "function"),
-    [
-        (0.3, lambda x: 0.3 - x),
-        (0.3, lambda x: math.exp(0.6) - math.exp(2 * x)),
-        (0.01, lambda x: 0.1 - math.sqrt(x)),
-        (0.2, lambda x: 1.0 if x < 0.2 else -30.0),
-        (0.2, lambda x: 0.2 - x if x < 0.2 else math.nan),
-        (0.2, lambda x: 0.2 - x if x < 0.2 else 0.0),
-        # It crosses zero apart from the regime.
-        (0.2, lambda x: 0.25 - x),
-        (0.4999999, lambda x: (0.4999999 - x) ** 3),
-        *((root, None) for root in (1e-16, 1e-9, 0.31, 0.5)),
-    ],
-)
+ROOTS = [
+    (0.3, lambda x: 0.3 - x),
+    (0.3, lambda x: math.exp(0.6) - math.exp(2 * x)),
+    (0.01, lambda x: 0.1 - math.sqrt(x)),
+    (0.2, lambda x: 1.0 if x < 0.2 else -30.0),
+    (0.2, lambda x: 0.2 - x if x < 0.2 else math.nan),
+    (0.2, lambda x: 0.2 - x if x < 0.2 else 0.0),
+    # It crosses zero apart from the regime.
+    (0.2, lambda x: 0.25 - x),
+    (0.4999999, lambda x: (0.4999999 - x) ** 3),
+    *((root, None) for root in (1e-16, 1e-9, 0.31, 0.5)),
+]
+
+
+@pytest.mark.parametrize(("root", "function"), ROOTS)
 @pytest.mark.parametrize("a", [0.0, 3e4])
-def test_the_sizes_tried(a, root, function):
+@pytest.mark.parametrize("reltol", [1e-3, 1e-13])
+@pytest.mark.parametrize("second", [math.inf, 1e-5, 1e-9, 0.0])
+def test_the_sizes_tried(a, reltol, root, function, second):
+    """Another threshold is `second` past the first."""
     h = 0.5
 
     def attempt(x):
-        return x >= root, math.inf if function is None else function(x)
+        return x >= root, math.inf if function is None else function(x), x >= root + second
 
-    tol = float(location_tolerance(jnp.float64(a), jnp.float64(h)))
-    assert tol == max(4 * spacing(a, h), min(100 * spacing(a, h), 1e-8 * h))
+    def past(hi):
+        return min(h, hi + max(1e-8 * h, fine)) >= root + second
+
+    coarse, fine = tolerances(a, h, reltol)
+    assert coarse == location_tolerance(*map(jnp.float64, (a, h)), reltol)
+    assert fine == fine_tolerance(*map(jnp.float64, (a, h)), reltol)
     ends = attempt(0.0)[1], attempt(h)[1]
-    expected = plain_location(h, tol, attempt, *ends, function is not None)
-    assert searched(h, tol, attempt, *ends, function is not None) == expected
+    given = h, coarse, fine, attempt, past, *ends, function is not None, attempt(h)[2]
+    expected = plain_location(*given)
+    assert searched(*given) == expected
     lo, hi, _ = expected
-    assert hi - lo <= tol and lo < root <= hi
+    assert hi - lo <= coarse and lo < root <= hi
+    # They are told apart unless they are too close.
+    assert hi < root + second or hi - lo <= fine
 
 
 # Runs
@@ -226,18 +247,29 @@ def test_a_switch_that_is_not_found(monkeypatch):
     np.testing.assert_array_equal(result.final_state, result.checkpoints[-1].u)
 
 
-def test_a_rate_that_is_not_finite_past_a_switch():
-    """A leaf of a fixed step ends the run, as it does in a trial that nothing cuts short."""
-    spec = spec_with(located(one_leaf("speeds up", "Heun")))
+def broken_past(least, alg="Heun", **options):
+    """Return a run whose first rate is not finite where its state is above `least`."""
+    spec = spec_with(located(one_leaf("speeds up", alg), **options))
     operator = spec.problem.operators["speeds up"]
     broken = replace(
         operator,
         value=lambda xp, u, p, t, o: (
-            operator.value(xp, u, p, t, o) + xp.where(u[0] > 0.9 + 1e-10, xp.nan, 0.0)
+            operator.value(xp, u, p, t, o) + xp.where(u[0] > least, xp.nan, 0.0)
         ),
     )
-    result = run(replace(spec, problem=with_operators(spec.problem, broken)))
+    return replace(spec, problem=with_operators(spec.problem, broken))
+
+
+def test_a_rate_that_is_not_finite_past_a_switch():
+    """The trials that reach it are rejected until none can be shorter."""
+    result = run(broken_past(0.95))
     assert (result.retcode, result.failure.node) == ("Unstable", "own")
+    assert result.locations.switches > 0
+
+
+def test_a_first_trial_of_a_given_size():
+    result, plain = compared(spec_with(located(one_leaf("speeds up"), first_step=0.02)))
+    assert plain.trials[0][1] == 0.02 and result.locations.switches == 3
 
 
 # What a run is made of
