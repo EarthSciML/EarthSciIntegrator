@@ -28,6 +28,7 @@ from earthsci_integrator.conformance.adjoint_checks import (
     dot_product_mismatch,
     finite_difference_error,
 )
+from earthsci_integrator.data import _Records
 from earthsci_integrator.forcing import DataBuffer
 from earthsci_integrator.host.tape import MacroRecord
 from earthsci_integrator.operators import plan_problem
@@ -106,7 +107,7 @@ def model(origin="2016-01-01T00:00:00Z", initial=None):
     weight = op("-", hours, op("floor", hours))
     blended = op("+", rate_at(1), op("*", weight, op("-", rate_at(2), rate_at(1))))
     decay = op("*", -1, "q", blended, op("index", "u", "i"))
-    right = op("+", decay, op("index", "G", "i"))
+    right = decay if initial == "G" else op("+", decay, op("index", "G", "i"))
     equation = {
         "lhs": op("D", "u", wrt="t"),
         "rhs": op("faq", output_idx=["i"], ranges={"i": [1, CELLS]}, expr=right),
@@ -309,13 +310,26 @@ def test_a_level_that_is_data(tmp_path, monkeypatch, alg, above, expected):
     assert plain.buffers == operator.buffers == {0, 1}
 
 
-def test_a_state_that_starts_from_data(tmp_path):
+def test_a_state_that_starts_from_data(tmp_path, monkeypatch):
     """Data that only an initial value reads is sampled once, and gives no epochs."""
     t0 = 22 * HOUR
-    spec = loaded(tmp_path, (t0, t0 + 3 * HOUR), initial="G")
+    plan = planned(tmp_path, (t0, t0 + 3 * HOUR), initial="G")
+    (tmp_path / "gain_20160102.nc").unlink()
+    reads = []
+    read = _Records.__call__
+
+    def counted(self, number):
+        if self.provider.records_per_sample == 1:
+            reads.append(number)
+        return read(self, number)
+
+    monkeypatch.setattr(_Records, "__call__", counted)
+    spec = load_plan(plan, data=DataOptions(model=tmp_path / "model.esm")).spec
     np.testing.assert_array_equal(spec.problem.u0, gain(11))
     result = run(spec)
     np.testing.assert_array_equal(result.states[0], gain(11))
+    assert result.succeeded
+    assert reads == [0]
 
 
 def test_the_toy_that_starts_from_data(tmp_path):

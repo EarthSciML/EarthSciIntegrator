@@ -418,6 +418,11 @@ Yes. Partitions can change during a run. What may change, and on what signal, de
 
 reseact's per-cell and per-bucket attempts lost to a roughly 3 ms per-call floor in XLA:CPU. Native CPU (D11) has no such floor, so the measured 6× gap is the expected win.
 
+**Groups of a subcycle under `tolerance`, evaluated together.** The groups of a grouped subcycle (levels of a column, say) take steps of their own, but until their steps differ in number they evaluate the same documents in the same order. Julia evaluates those together, with a value per lane where the groups differ in the time or the step length ([`../spec/partitioning.md`](../spec/partitioning.md) §3.5). Rust does the same for subcycles under `limits` and runs the groups of one under `tolerance` alone.
+- *The same in both languages:* the cycle of positions in the child that decides which evaluations meet; each group's control, a function of scalars only; and a batch fixed for the whole subcycle, in which a group with nothing to evaluate at a position is masked. A pass over only the lanes present is a processor's choice with the same results.
+- *Different:* Rust holds each lane's place in the child as data and steps all lanes through it. A Julia child is a tree of nodes that call each other, and a group's place in it is its call stack. So each lane keeps its stack in a task of its own, and an evaluation is where it waits. The driver resumes one lane at a time, in lane order, on its own thread. Tasks here carry no parallelism, and the thread count cannot change an order. The gain is that a group's arithmetic is the code that runs it alone.
+- *For a compiled step on a GPU:* the cycle of positions, the control over scalars, the fixed batch and its masks are what such a step is built from, as arrays with a lane axis and fixed shapes. The tasks are not reused: there the child is one traced program, and no lane waits.
+
 **Cross-rank migration of pointwise work.** A lane is self-contained: its state, gathered forcing, geometry and parameters. An overloaded rank can ship lanes to an idle one and receive the results back. This addresses day/night imbalance between ranks. Planned after M5 (M5b).
 
 **Adjoint impact (§10).**
@@ -495,8 +500,8 @@ Partly. Low precision is safe where its errors are self-correcting (linear algeb
 - **Flux-form mass conservation** needs consistent sums.
 
 **Where 16-bit helps:**
-1. **W factorizations inside Newton (SDIRK, BDF) or Rosenbrock-W methods** (Rosenbrock23, ROS34PW). An inexact W only slows Newton or keeps the W-method's order. Classical Rosenbrock methods (Rodas) assume an exact J, so the planner refuses a low-precision W with them unless overridden.
-2. **Mixed-precision iterative refinement:** factor in f16/f32, compute residuals at state precision, refine 1–3 times. This recovers full accuracy when W is well conditioned, and `I − γhJ` is near identity at chemistry step sizes.
+1. **W factorizations inside Newton (SDIRK, BDF) or Rosenbrock-W methods** (Rosenbrock23, ROS34PW). An inexact W only slows Newton or keeps the W-method's order. Classical Rosenbrock methods (Rodas) assume an exact J, so the planner refuses a low-precision W with them unless overridden. Low-precision *factors* also perturb the identity in W, not only J. Newton corrects that and Rosenbrock23's second stage mostly does, but a linearized one-stage step has nothing after it that would, so its increments keep an error at the factors' precision unless it refines (spec/methods.md §4.5).
+2. **Mixed-precision iterative refinement:** factor in f16/f32, compute residuals at state precision, refine 1–3 times. This recovers full accuracy when W is well conditioned, and `I − γhJ` is near identity at chemistry step sizes. The run config fixes the number of sweeps, and no residual test ends them, so every lane does the same operations and the adjoint's solve is the transpose of the forward one (spec/methods.md §4.5).
 3. **Krylov preconditioners** (ILU, block Jacobi): their accuracy affects only iteration counts.
 4. **Memory:** CBM-Z block Jacobians on d05 drop from about 220 GB at f64 to about 55 GB at f16 *(est.)*.
 
@@ -507,7 +512,7 @@ Partly. Low precision is safe where its errors are self-correcting (linear algeb
 - **Rust:** the `half` crate provides both on stable; the primitive `f16` is not yet stable, as far as I know.
 
 **Adjoint and determinism.**
-- The adjoint transposes the low-precision factors and runs the same refinement. Gradients stay consistent with the computed trajectory to the refinement tolerance, not to 1e-11.
+- The adjoint transposes the low-precision factors and runs the same refinement. Gradients stay consistent with the computed trajectory to the error the refinement leaves, not to 1e-11.
 - Precision conversions are deterministic, so D10 is unaffected.
 
 ## 9. Events, maps and callbacks (v1)
@@ -534,7 +539,7 @@ Partly. Low precision is safe where its errors are self-correcting (linear algeb
 
 **Backward pass, per macro step in reverse:**
 1. Restore the checkpoint.
-2. Replay forward, storing stage states per shard. Because of D10, the controller can stay on: it reproduces the forward sequence bitwise, which the recorded counts or hash verify. Where the tape holds a `(t, dt)` sequence, the controller can be turned off instead.
+2. Replay forward, storing stage states per shard. Because of D10, the controller can stay on: it reproduces the forward sequence bitwise, which the recorded counts or hash verify. Where the tape holds a `(t, dt)` sequence, the controller can be turned off instead. Each runtime can cache up to 2 GiB of additional data per macro step for the adjoint. Both count the Rosenbrock factors of `W` and the Jacobian values at the start of each Rosenbrock step. Julia also counts stage data. Rust always stores stages (`y` and `k`) in `StepRecord` outside this budget. The adjoint recomputes any data that did not fit, yielding a bitwise identical gradient. The limit is a constant of each runtime and not a plan or run-config key, because it changes no result.
 3. Run the family adjoint steps in reverse schedule order.
 
 Under D10 the replay is **bitwise** equal to the forward pass, so the replay-versus-next-checkpoint check becomes an equality test (reseact had to use 1e-6).

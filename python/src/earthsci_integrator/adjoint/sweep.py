@@ -253,6 +253,10 @@ class Sweep:
         """Divide a run into spans. A sweep serves one run."""
         times = sweep_clock(clock, self.context)
         self._times, self.clock, count = times, times.clock, times.clock.macro.count
+        self._output_steps = {
+            "final": np.array([count]),
+            "saveat": self.clock.output_steps[self.clock.reported],
+        }.get(self._over, np.empty(0, int))
         self._longest = self._longest_span()
         kept = kept_boundaries(self.context.config, True, clock.macro.count)
         # Made one at a time when they are needed, because a run can have very many.
@@ -315,32 +319,44 @@ class Sweep:
 
     def _rows(self, macro_steps: int) -> list[int]:
         """Return the most rows of each leaf that so many macro steps in a row have."""
-        tables, _ = table_sizes(self.clock, macro_steps)
+        tables, _, _ = table_sizes(self.clock, macro_steps)
         return [rows for _, rows, _ in tables[: len(self._steps)]]
 
     def backwards(self) -> Iterator[Replayed]:
         """Replay every span, the last first. The next replay reuses the memory of the one before.
 
-        A span that begins at no checkpoint is first reached from the one before it, which is
-        replayed once more when its turn comes.
+        Bisect gaps between saved checkpoints, replaying the right half first. Limit the
+        depth so even a long gap keeps at most eight extra midpoint states on the host.
         """
         spans, numbers = self.spans, self._numbers
-        last = len(spans) - 1
-        while last >= 0:
-            begin = next(k for k in range(last, -1, -1) if spans[k].first in numbers)
+
+        def gap(start: Checkpoint, first: int, end: int, depth: int) -> Iterator[Replayed]:
+            while end - first > 1 and depth:
+                middle = (first + end) // 2
+                carry = self._at(start)
+                for k in range(first, middle):
+                    carry, _ = self._replayed(carry, spans[k])
+                midpoint = Checkpoints([boundary_now(carry)])[0]
+                del carry
+                yield from gap(midpoint, middle, end, depth - 1)
+                del midpoint
+                end = middle
+            # At the depth limit recompute each remaining start from the same checkpoint.
+            for k in range(end - 1, first - 1, -1):
+                carry = self._at(start)
+                for j in range(first, k):
+                    carry, _ = self._replayed(carry, spans[j])
+                own = start if k == first else Checkpoints([boundary_now(carry)])[0]
+                carry, inputs = self._replayed(carry, spans[k])
+                yield Replayed(spans[k], own, carry, inputs)
+
+        end = len(spans)
+        while end:
+            begin = next(k for k in range(end - 1, -1, -1) if spans[k].first in numbers)
             first = spans[begin].first
             checkpoint = self._checkpoints[numbers[first]]
-            reached = {begin: replace(checkpoint, macro_index=first)}
-            carry = self._at(reached[begin])
-            for k in range(begin, last):
-                carry, _ = self._replayed(carry, spans[k])
-                reached[k + 1] = Checkpoints([boundary_now(carry)])[0]
-            carry, inputs = self._replayed(carry, spans[last])
-            yield Replayed(spans[last], reached[last], carry, inputs)
-            for k in range(last - 1, begin - 1, -1):
-                carry, inputs = self._replayed(self._at(reached[k]), spans[k])
-                yield Replayed(spans[k], reached[k], carry, inputs)
-            last = begin - 1
+            yield from gap(replace(checkpoint, macro_index=first), begin, end, 8)
+            end = begin
 
     def _at(self, checkpoint: Checkpoint) -> Carry:
         """Return the carry that goes on from a checkpoint, with the buffers of the last replay."""
@@ -414,13 +430,10 @@ class Sweep:
 
     def outputs(self, span: Span) -> np.ndarray:
         """Return `ReverseInputs.outputs` for a span."""
-        clock, result = self.clock, np.zeros(self._longest)
-        ends = {
-            "final": np.array([clock.macro.count]),
-            "saveat": clock.output_steps[clock.reported],
-        }
-        own = ends.get(self._over, np.empty(0, int)) - 1 - span.first
-        np.add.at(result, own[(own >= 0) & (own < span.last - span.first)], 1.0)
+        result = np.zeros(self._longest)
+        steps = self._output_steps
+        first, last = np.searchsorted(steps, span, side="right")
+        np.add.at(result, steps[first:last] - 1 - span.first, 1.0)
         return result
 
     def _compile[C, I](self, segment: Callable[[C, I], C], carry: C, inputs: I) -> Callable:

@@ -83,6 +83,18 @@ def test_a_stage_at_the_start_of_the_next_epoch():
         np.testing.assert_array_equal(kept, single)
 
 
+def test_ros4_extrapolates_with_the_current_records():
+    # No stage is at the refresh. The second evaluates the time-dependent rate beyond it.
+    node = leaf("root", "forced", alg="KPP_Ros4", linsolve=DENSE)
+    spec = forced_run(node, (0.0, HOUR), HOUR)
+    rate, gain = spec.problem.forcing
+    fixed = DataBuffer.constant("rate", rate.value(0))
+    reference = run(replace(spec, problem=replace(spec.problem, forcing=(fixed, gain))))
+    result = run(spec)
+    assert result.succeeded and reference.succeeded
+    np.testing.assert_allclose(result.final_state, reference.final_state, rtol=RTOL)
+
+
 def test_epochs_are_the_union_of_the_times_of_all_data():
     rate = DataBuffer.of_values("rate", [-1.0, 1.0, 3.0], np.arange(3.0)[:, None])
     gain = DataBuffer.of_values("gain", [0.0, 0.5, 2.0, 4.0], np.arange(4.0)[:, None])
@@ -328,6 +340,33 @@ def test_a_read_that_fails(dt, macro_dt, end, reached):
     bounds = macro_dt * np.arange(macro_steps + 1)
     times, states = plain_forced("BS3", dt, bounds, reached if dt == 0.1 else ())
     np.testing.assert_allclose(result.final_state, states[-1], rtol=len(times) * RTOL)
+
+
+def test_start_only_step_finishes_before_a_failed_read():
+    read, _ = counted(fails=1)
+    node = leaf("root", "forced", alg="ForwardEuler")
+    result = run(forced_run(node, TSPAN, 0.1, read=read))
+    assert result.retcode == "Failure"
+    assert result.final_time == HOUR
+    assert result.failure.macro_step == 5
+    _, states = plain_forced("ForwardEuler", "step", 0.1 * np.arange(6), ())
+    np.testing.assert_allclose(result.final_state, states[-1], rtol=RTOL)
+
+
+def test_forcing_prepared_once_per_attempt(monkeypatch):
+    attempts = []
+    prepare = DeviceForcing.of_call
+
+    def counted_call(self, t, end):
+        attempts.append((t, end))
+        return prepare(self, t, end)
+
+    monkeypatch.setattr(DeviceForcing, "of_call", counted_call)
+    read, _ = counted(fails=1)
+    node = leaf("root", "forced", alg="BS3")
+    result = run(forced_run(node, TSPAN, 0.1, [0.2, 2.6], read=read))
+    assert result.retcode == "Failure"
+    np.testing.assert_allclose(attempts, [(0, 0.2), (0.2, 0.5), (0.2, 0.4), (0.4, 0.5)])
 
 
 def test_a_change_of_a_single_record_that_cannot_be_read():

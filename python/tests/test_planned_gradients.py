@@ -33,7 +33,7 @@ from earthsci_integrator.conformance.adjoint_checks import (
     finite_difference_error,
 )
 from earthsci_integrator.host.replay import clock_of_run
-from earthsci_integrator.operators.documents import BoundDocument
+from earthsci_integrator.operators.documents import BoundDocument, _initial_names
 from earthsci_integrator.problem import DataOptions
 from plain_adjoint import differs
 from planner import needs_compiler, needs_planner
@@ -354,6 +354,43 @@ def test_a_parameter_that_the_plan_was_not_made_for(tmp_path):
     )
     with pytest.raises(ConfigError, match=message):
         gradient(load_plan(directory, adjoint=adjoint("Reaction.B", wrt=["params:Reaction.*"])))
+
+
+def test_initial_parameter_through_pointwise_observeds():
+    equations = [
+        {"lhs": {"op": "ic", "args": ["M.u"]}, "rhs": "M.a"},
+        {"lhs": {"op": "index", "args": ["M.a", 1]}, "rhs": {"op": "index", "args": ["M.b", 1]}},
+        {
+            "lhs": {
+                "op": "faq",
+                "args": [],
+                "ranges": {"i": [1, 3]},
+                "output_idx": ["i"],
+                "expr": {"op": "index", "args": ["M.b", "i"]},
+            },
+            "rhs": "M.c",
+        },
+    ]
+    assert "M.c" in _initial_names({"models": {"M": {"equations": equations}}})
+
+
+def test_nested_initial_parameter_gradient_is_refused(tmp_path):
+    model = json.loads((CONFORMANCE / "toys/forced_decay.esm").read_text())
+    decay = model["models"]["Decay"]
+    decay["equations"].append({"lhs": {"op": "ic", "args": ["u"]}, "rhs": "k"})
+    model["models"] = {"Parent": {"variables": {}, "equations": [], "subsystems": {"Decay": decay}}}
+    path = tmp_path / "model.esm"
+    path.write_text(json.dumps(model))
+    wanted = adjoint("Parent.Decay.u", wrt=["params:Parent.Decay.k"])
+    node = {"leaf": "decay", "alg": "Tsit5", "control": CONTROL}
+    config = toy_config("forced_decay", node, wanted, end=1.0, step={"dt": 0.1})
+    config["model"] = str(path)
+    config["operators"]["decay"]["select"]["components"] = "Parent"
+    plan = load_plan(make_plan(tmp_path, config), adjoint=wanted)
+    with pytest.raises(
+        UnsupportedError, match=r"'Parent\.Decay\.k', which the initial state depends on"
+    ):
+        gradient(plan)
 
 
 INITIAL = FIXTURES / "initial_condition"

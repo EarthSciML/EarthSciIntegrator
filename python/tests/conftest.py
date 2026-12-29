@@ -10,6 +10,29 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 import numpy as np
 import pytest
 
+SKIPS_FAIL = os.environ.get("EARTHSCI_SKIPS_FAIL", "") not in ("", "0")
+"""Whether a test that is skipped fails, which CI asks for where everything is installed."""
+
+
+def _without_skip(report):
+    """Make a skip a failure if `SKIPS_FAIL`, except of a test parametrized over no cases."""
+    if SKIPS_FAIL and report.skipped and not hasattr(report, "wasxfail"):
+        _, _, reason = report.longrepr
+        if "got empty parameter set" not in reason:
+            report.outcome = "failed"
+            report.longrepr = f"EARTHSCI_SKIPS_FAIL is set, and this was skipped: {reason}"
+    return report
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport():
+    return _without_skip((yield))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_make_collect_report():
+    return _without_skip((yield))
+
 
 @pytest.fixture
 def rng() -> np.random.Generator:

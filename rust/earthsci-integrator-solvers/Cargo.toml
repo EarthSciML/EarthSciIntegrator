@@ -18,3 +18,7 @@ harness = false
 [[bench]]
 name = "reduced_scatter"
 harness = false
+
+[[bench]]
+name = "static_lanes"
+harness = false

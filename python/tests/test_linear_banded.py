@@ -18,6 +18,7 @@ from solver_checks import (
     grows_in_proportion,
     operations,
     same_in_lanes_and_loops,
+    seconds,
     solutions,
 )
 
@@ -252,3 +253,18 @@ def test_the_work_grows_as_the_unknowns_do():
 
     assert grows_in_proportion(lambda size: count(size, 32), 64)
     assert grows_in_proportion(lambda columns: count(64, columns), 32)
+
+
+@pytest.mark.solver_timing
+def test_the_time_grows_as_the_unknowns_do(rng):
+    def time_of(size, columns):
+        layout = layout_of((size, 0, 3, 3), columns)
+        whole = np.zeros(layout.shape)
+        whole[layout.diagonal] = 1.0
+        return seconds(solver_of(layout), whole, np.ones(layout.positions.size))
+
+    # 16 times the unknowns. A cost that grew with their square would take 256 times as long,
+    # and a dense factorization 4096 times. The factor 3 is for a busy machine.
+    small, middle, large = (time_of(size, 32) for size in (256, 1024, 4096))
+    assert middle < 3 * 4 * small
+    assert large < 3 * 16 * small

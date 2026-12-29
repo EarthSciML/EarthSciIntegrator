@@ -60,13 +60,31 @@ result was computed with. A restart file records both, and is refused under othe
 
 ## Development
 
+From the root of the repository, as CI does:
+
 ```sh
-cd python
-python -m pip install -e '.[test,dev]'
-JAX_PLATFORMS=cpu python -m pytest -q -n auto
-mypy src
+pip install -r python/requirements-plan.txt -e "./python[plan,test,dev]"
+cargo build --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --example plan_one
+export EARTHSCI_PLANNER=$PWD/rust/target/debug/examples/plan_one
+export JAX_PLATFORMS=cpu
+(cd python && python -m pytest -q -n auto)
+(cd python && mypy src)
 ruff check . && ruff format --check .
 ```
+
+`requirements-plan.txt` takes EarthSciAST from a fixed commit, because no release has the `jax` compiler yet.
+`EARTHSCI_PLANNER` is the example `plan_one` of the Rust planner, which makes the plans. Without the `plan` extra or
+the planner, the tests of plans are skipped. CI sets `EARTHSCI_SKIPS_FAIL=1`, which makes a skipped test fail.
+
+The whole suite takes long, so CI divides the test files into parts of about equal duration, one job each. A new file
+goes into one of them by itself. To run the first part of six, from `python/`:
+
+```sh
+python -m pytest -q -n auto $(python tests/shards.py files 0 6)
+```
+
+When the parts have become too unequal, record the durations again with
+`python -m pytest -q -n 4 --junitxml=report.xml` and `python tests/shards.py record report.xml`.
 
 The conformance cases run from anywhere in a checkout of the repository. `check` makes the checks each case
 lists, and compares what ran with `tests/conformance_expected.json`:
@@ -83,12 +101,9 @@ The result file of a case that asks for a gradient has one, unless the adjoint i
 `tests/conformance/m1/compare_results.py` compares the files with those of the other implementations.
 
 The cases of suite `m2` run from plans, which the Rust planner makes. One whose case of suite `m1` asks for a
-gradient takes the same gradient of its plan. The tests of plans find the planner through
-the environment variable `EARTHSCI_PLANNER`, and are skipped without it or without the `plan` extra:
+gradient takes the same gradient of its plan:
 
 ```sh
-cargo build --manifest-path rust/Cargo.toml --release -p earthsci-integrator-planner --example plan_one
-export EARTHSCI_PLANNER=$PWD/rust/target/release/examples/plan_one
 python -m earthsci_integrator.conformance plan --suite m2 --planner $EARTHSCI_PLANNER --plans PLANS
 python -m earthsci_integrator.conformance run --suite m2 --plans PLANS --out DIR
 python -m earthsci_integrator.conformance check --suite m2 --plans PLANS --out DIR

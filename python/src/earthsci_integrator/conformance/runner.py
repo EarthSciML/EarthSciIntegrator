@@ -233,6 +233,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 default=ROUNDING,
                 help="RunOptions.rounding (default: %(default)s)",
             )
+            command.add_argument(
+                "--with-gradient", action="store_true", help="deprecated, gradients are automatic"
+            )
         command.add_argument("--only", nargs="+", metavar="CASE", help="the ids of some cases")
     options = parser.parse_args(arguments)
     suite = Suite.find(options.suite)

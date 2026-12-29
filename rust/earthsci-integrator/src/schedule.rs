@@ -7,7 +7,7 @@
 
 use crate::algebraic::{
     run_solve, run_solve_with_entries, DaeSpec, InPlace, OutputPool, Recover, Residual,
-    ScaleInputs, SolveMethod, SolveResidual, SolveSpec, SolveState,
+    ScaleInputs, SolveMethod, SolveResidual, SolveSpec, SolveStart, SolveState,
 };
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
@@ -34,6 +34,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The default number of a grouped subcycle's groups run as lanes of one
@@ -44,11 +45,47 @@ use std::sync::Arc;
 pub const DEFAULT_GROUP_LANES: usize = 64;
 
 /// The default fewest groups a lock-step batch must hold for a grouped
-/// subcycle to run in lock-step batches (D232): 8, the smallest lane-program
-/// call above one lane. A smaller batch's calls are of one lane each, so it
-/// would pay for building lane programs and gain nothing; its groups run
-/// alone instead.
+/// subcycle to run in lock-step batches (D232). This threshold is
+/// independent of the configured lane-program call sizes.
 pub const DEFAULT_MIN_LOCKSTEP_LANES: usize = 8;
+
+/// How a grouped subcycle whose groups' children are made of maps, leaves
+/// and solves runs its groups ([`RunSpec::set_node_rounds`]). Every way gives
+/// the same bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NodeRounds {
+    /// Every group alone.
+    Off,
+    /// The groups at a node run it together, each run again for every
+    /// evaluation it waits for (D252): the form before the direct driver.
+    Rerun,
+    /// The direct driver: a node's documents are evaluated for all groups at
+    /// it, then each group runs the node once on its values. A call holds
+    /// the groups still running.
+    #[default]
+    Direct,
+    /// The direct driver with calls as wide as the batch, the groups that
+    /// have ended masked.
+    DirectMasked,
+}
+
+impl NodeRounds {
+    fn from(v: u8) -> Self {
+        [Self::Off, Self::Rerun, Self::Direct, Self::DirectMasked][usize::from(v)]
+    }
+
+    fn lockstep(self) -> Option<lockstep::Lockstep> {
+        match self {
+            Self::Off => None,
+            Self::Rerun => Some(lockstep::Lockstep::Nodes),
+            Self::Direct => Some(lockstep::Lockstep::Direct { compact: true }),
+            Self::DirectMasked => Some(lockstep::Lockstep::Direct { compact: false }),
+        }
+    }
+}
+
+pub use lockstep::direct_served;
 
 /// The size of a grouped subcycle's lock-step batches (D232) with `lanes`
 /// lanes, `groups` groups and `threads` threads: at most the lane count and
@@ -147,6 +184,9 @@ pub struct GroupRun {
     /// pure outputs the plan names (D213), with their `abstol`.
     pub err: Vec<usize>,
     pub abstol: Vec<f64>,
+    /// What a named `tolerance.abstol` gives of `abstol`, evaluated at each
+    /// trial's start (spec/run-config.md §4.2).
+    pub named_abstol: Option<Arc<crate::abstol::NamedAbstol>>,
     /// The group's DOFs of the pure outputs left out of `err` (D213): not
     /// in the norm, but a non-finite value there rejects the trial.
     pub skipped: Vec<usize>,
@@ -184,6 +224,9 @@ pub struct GroupTolerance {
     /// Whether the child's Rosenbrock leaves reuse Jacobians in grouped trials.
     pub reuse_jacobian: bool,
     trial_jacobian: bool,
+    /// The size of an invocation's first pair (`tolerance.first_step`,
+    /// spec/methods.md §18.3), in seconds; `None` estimates it.
+    pub first_step: Option<f64>,
 }
 
 impl GroupTolerance {
@@ -203,9 +246,8 @@ impl GroupTolerance {
 /// (D219, spec/methods.md §18.3).
 const W_METHODS: [&str; 1] = ["ROS2"];
 
-/// The location share of spec/methods.md §18.6: the share of a trial that
-/// bounds the location tolerance ([`location_tol`]) and that an event trial
-/// ends past its located switch (D303).
+/// The location share of spec/methods.md §18.6: the least share of a trial
+/// that an event trial ends past its located switch (D303).
 const LOCATION_SHARE: f64 = 1e-8;
 
 /// The process's counts of located switches (spec/methods.md §18.6,
@@ -408,6 +450,41 @@ impl ActiveGroupLocate<'_> {
             .collect()
     }
 
+    /// Whether the location between `a` and any of `at` has more than one
+    /// threshold to tell apart: more than one element of the located
+    /// observeds differs, bit for bit, or, where one does, more than one of
+    /// its switching functions has changed sign there (a regime with several
+    /// values, which can pass over one of them).
+    fn several(&self, masks: &[Option<Vec<bool>>], a: &Regime, at: &[&Regime]) -> bool {
+        let on = |k: usize, e: usize| masks[k].as_ref().is_none_or(|m| m[e]);
+        let mut one = None;
+        for (k, x) in a.values[..self.located.len()].iter().enumerate() {
+            for (e, x) in x.iter().enumerate() {
+                if on(k, e) && at.iter().any(|b| b.values[k][e].to_bits() != x.to_bits()) {
+                    if one.is_some() {
+                        return true;
+                    }
+                    one = Some((k, e));
+                }
+            }
+        }
+        let Some((k, e)) = one else { return false };
+        let side = |x: f64| i8::from(x > 0.0) - i8::from(x < 0.0);
+        let crossed = |j: usize| {
+            let j = self.located.len() + j;
+            let g = &a.values[j];
+            let at_element =
+                |e: usize| on(j, e) && at.iter().any(|b| side(b.values[j][e]) != side(g[e]));
+            if g.len() == a.values[k].len() {
+                at_element(e)
+            } else {
+                (0..g.len()).any(at_element)
+            }
+        };
+        let functions = self.of.iter().enumerate().filter(|(_, &of)| of == k);
+        functions.filter(|(j, _)| crossed(*j)).nth(1).is_some()
+    }
+
     /// `masks` without the group elements of the located observeds that
     /// differ between `a` and `b` and that the event before changed, from
     /// `pre` to `post` (spec/methods.md §18.6, repeated switches): the
@@ -457,6 +534,17 @@ impl ActiveGroupLocate<'_> {
         out
     }
 
+    /// Whether a switching function the group compares is exactly zero in
+    /// `a`: a regime's condition sits on its threshold there.
+    fn on_threshold(&self, masks: &[Option<Vec<bool>>], a: &Regime) -> bool {
+        let l = self.located.len();
+        a.values[l..].iter().zip(&masks[l..]).any(|(v, mask)| {
+            v.iter()
+                .enumerate()
+                .any(|(e, &g)| g == 0.0 && mask.as_ref().is_none_or(|m| m[e]))
+        })
+    }
+
     /// The monitors of a crossing from `a` to `b` (spec/methods.md §18.6):
     /// `(entry, element, sign)` of each switching function element of a
     /// changed regime at the group with `g_a ≠ 0` and `σ g_b < 0`.
@@ -490,15 +578,33 @@ impl ActiveGroupLocate<'_> {
     }
 }
 
-/// The location tolerance of a trial from `a` to `b` (spec/methods.md
-/// §18.6): `100 eps(T)`, `T = max(|a|, |b|)`, the landing tolerance of §10,
-/// where that is at most `1e-8` of the trial; otherwise `1e-8` of the trial,
-/// but no finer than `4 eps(T)`, the resolution of the times there. A
-/// trial short next to its time is so located to a fraction of itself, not
-/// to a fixed multiple of the time's resolution.
+/// The original time-resolution tolerance for a trial from `a` to `b`.
+#[deprecated(note = "use relative_location_tol(a, b, reltol) for isolated switches")]
 pub fn location_tol(a: f64, b: f64) -> f64 {
+    fine_location_tol(a, b)
+}
+
+pub(crate) fn fine_location_tol(a: f64, b: f64) -> f64 {
     let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
     (100.0 * e).min(LOCATION_SHARE * (b - a)).max(4.0 * e)
+}
+
+/// The location tolerance of a trial from `a` to `b` under the subcycle's
+/// relative tolerance `reltol` (spec/methods.md §18.6, D312): the share
+/// `reltol` of the trial, but no finer than `4 eps(T)`, `T = max(|a|, |b|)`,
+/// the resolution of the times there.
+pub fn relative_location_tol(a: f64, b: f64, reltol: f64) -> f64 {
+    let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max(b.abs()));
+    (reltol * (b - a)).max(4.0 * e)
+}
+
+/// The size of the run that finds the regimes just after the start of an
+/// invocation at `a` whose first trial has the size `h` (spec/methods.md
+/// §18.6, D315): [`LOCATION_SHARE`] of the trial, but no less than the
+/// resolution of the times there.
+pub fn start_run_size(a: f64, h: f64) -> f64 {
+    let e = earthsci_integrator_solvers::scalar::eps_f64(a.abs().max((a + h).abs()));
+    (LOCATION_SHARE * h).max(4.0 * e)
 }
 
 /// `φ` of spec/methods.md §18.6: the smallest monitor at a state, `+∞`
@@ -1053,7 +1159,7 @@ pub struct Schedule<T: Scalar> {
     /// Whether the groups of a grouped subcycle that lock-step batches of
     /// leaves do not serve run in lock-step batches of nodes (D252): a
     /// run-time option, which changes no result. Default false.
-    group_nodes: std::sync::atomic::AtomicBool,
+    group_nodes: std::sync::atomic::AtomicU8,
     /// The fewest groups a lock-step batch must hold for a grouped
     /// subcycle to run in lock-step batches (D232): a run-time option,
     /// which changes no result.
@@ -1131,7 +1237,7 @@ impl<T: Scalar> Schedule<T> {
             solve_outputs: OutputPool::default(),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
-            group_nodes: std::sync::atomic::AtomicBool::new(false),
+            group_nodes: std::sync::atomic::AtomicU8::new(NodeRounds::default() as u8),
             group_min_lockstep: std::sync::atomic::AtomicUsize::new(DEFAULT_MIN_LOCKSTEP_LANES),
             restrict: None,
             restrictions: BTreeMap::new(),
@@ -1615,14 +1721,14 @@ impl<T: Scalar> Schedule<T> {
                         return Err(Error::Config(format!("subcycle {id}: tolerance.hold {v}")))
                     }
                 };
-                let abstol: Vec<f64> = match tol.get("abstol") {
-                    Some(serde_json::Value::Object(m)) => pb
-                        .variables
-                        .iter()
-                        .map(|v| m.get(v).and_then(|x| x.as_f64()).unwrap_or(1e-6))
-                        .collect(),
-                    _ => vec![num("abstol", 1e-6)?; pb.n],
-                };
+                let abstol = tol.get("abstol").cloned();
+                let dims: Option<BTreeMap<String, Vec<usize>>> = tol
+                    .get("abstol_dims")
+                    .map(|d| serde_json::from_value(d.clone()))
+                    .transpose()
+                    .map_err(|e| {
+                        Error::Config(format!("subcycle {id}: tolerance.abstol_dims: {e}"))
+                    })?;
                 // D212: the located regimes, their switching document and
                 // the regime of each switching function.
                 let names = |k: &str| -> Result<Vec<String>, Error> {
@@ -1650,6 +1756,13 @@ impl<T: Scalar> Schedule<T> {
                         )))
                     }
                 };
+                let first_step = (tol.get("first_step"))
+                    .map(|v| {
+                        v.as_f64().filter(|h| *h > 0.0).ok_or_else(|| {
+                            Error::Config(format!("subcycle {id}: tolerance.first_step {v}"))
+                        })
+                    })
+                    .transpose()?;
                 let located = names("locate")?;
                 let locate = if located.is_empty() {
                     None
@@ -1682,12 +1795,12 @@ impl<T: Scalar> Schedule<T> {
                     variable_dofs(pb, n)?;
                 }
                 (
-                    Some((reltol, hold, locate, reuse_jacobian)),
-                    abstol,
+                    Some((reltol, hold, locate, reuse_jacobian, first_step)),
+                    Some((abstol, dims)),
                     uncontrolled,
                 )
             }
-            None => (None, Vec::new(), Vec::new()),
+            None => (None, None, Vec::new()),
         };
         let mut groups = Vec::with_capacity(members.len());
         for (g, member) in members.into_iter().enumerate() {
@@ -1722,10 +1835,15 @@ impl<T: Scalar> Schedule<T> {
                     .into_iter()
                     .partition(|&j| uncontrolled.contains(&pb.variables[j]));
             }
-            let abstol = if abstol.is_empty() {
-                Vec::new()
-            } else {
-                err.iter().map(|&j| abstol[j]).collect()
+            let (abstol, named_abstol) = match &abstol {
+                Some((a, dims)) => crate::abstol::resolve(
+                    a.as_ref(),
+                    dims.as_ref(),
+                    pb,
+                    &err,
+                    &format!("subcycle {id}: tolerance"),
+                )?,
+                None => (Vec::new(), None),
             };
             let writes = self.group_writes(&child);
             groups.push(GroupRun {
@@ -1733,6 +1851,7 @@ impl<T: Scalar> Schedule<T> {
                 cells: Arc::from(cells[g].clone()),
                 err,
                 abstol,
+                named_abstol,
                 skipped,
                 leaves,
                 writes,
@@ -1751,7 +1870,7 @@ impl<T: Scalar> Schedule<T> {
         };
         // D219: a Jacobian reused over a trial's start point keeps the
         // order of a W-method only.
-        if let Some((.., reuse)) = &reltol {
+        if let Some((.., reuse, _)) = &reltol {
             let reused = *reuse != crate::leaf::JacobianReuse::Off;
             for &k in &groups[0].leaves {
                 if let LeafMethod::Ros(m, _) = &self.leaves[k].method {
@@ -1767,11 +1886,12 @@ impl<T: Scalar> Schedule<T> {
             }
         }
         let tolerance = reltol.map(
-            |(reltol, hold, locate, reuse_jacobian): (
+            |(reltol, hold, locate, reuse_jacobian, first_step): (
                 _,
                 Vec<String>,
                 Option<GroupLocate>,
                 crate::leaf::JacobianReuse,
+                Option<f64>,
             )| {
                 let order = self.child_order(child, &groups[0].child, after, &hold);
                 let hold: Arc<[String]> = Arc::from(hold);
@@ -1783,6 +1903,7 @@ impl<T: Scalar> Schedule<T> {
                     locate,
                     reuse_jacobian: reuse_jacobian != crate::leaf::JacobianReuse::Off,
                     trial_jacobian: reuse_jacobian == crate::leaf::JacobianReuse::Trial,
+                    first_step,
                     order,
                 }
             },
@@ -1946,6 +2067,64 @@ impl<T: Scalar> Schedule<T> {
         })
     }
 
+    /// The number of children of the root the walk over columns can take
+    /// separately ([`RunSpec::macro_step_columns`]).
+    pub(crate) fn root_children(&self) -> usize {
+        self.root.children()
+    }
+
+    /// Whether the root's children before `cut` and those from it on can run
+    /// with other work in between that changes parameters or states: no span
+    /// of handed-on values holds children on both sides, and no child reads
+    /// the increment of one on the other side.
+    pub(crate) fn check_cut(&self, cut: usize) -> Result<(), Error> {
+        for r in &self.handed.runs {
+            let s = &r.spec;
+            if s.node == self.root.id() && s.from < cut && cut <= s.to {
+                return Err(Error::Config(format!(
+                    "plan.json: handed: the span of {} over the children {} to {} of {} crosses the start of the child {cut}, before which the other side of a lift runs",
+                    s.document, s.from, s.to, s.node
+                )));
+            }
+        }
+        if let SNode::Sequence {
+            children,
+            increments: Some(increments),
+            ..
+        } = &self.root
+        {
+            for (i, read) in increments.read.iter().enumerate().skip(cut) {
+                if let Some((_, source, _)) = read.iter().find(|(_, source, _)| *source < cut) {
+                    return Err(Error::Config(format!(
+                        "node {}: uses_increment reads the increment of {}, which is not kept while the other side of a lift runs between them",
+                        children[i].id(),
+                        children[*source].id()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The elements of a state of `n` that some solve determines, ascending,
+    /// and per element of the state its place among them
+    /// ([`InitialGuesses::At`]).
+    pub(crate) fn unknowns(&self, n: usize) -> (Vec<usize>, Vec<u32>) {
+        let daes = self.leaves.iter().filter_map(|l| l.dae.as_ref());
+        let solves = self.solves.iter().map(|s| &s.info.dofs);
+        let mut dofs: Vec<usize> = (solves.chain(daes.map(|d| &d.info.dofs)))
+            .flatten()
+            .copied()
+            .collect();
+        dofs.sort_unstable();
+        dofs.dedup();
+        let mut places = vec![u32::MAX; n];
+        for (i, &j) in dofs.iter().enumerate() {
+            places[j] = i as u32;
+        }
+        (dofs, places)
+    }
+
     /// Methods of every leaf, `(id, alg)`.
     pub fn algs(&self) -> Vec<(String, String)> {
         self.leaves
@@ -1956,6 +2135,15 @@ impl<T: Scalar> Schedule<T> {
 }
 
 impl SNode {
+    /// The number of children a sequence has; 1 for any other node, which is
+    /// taken whole.
+    fn children(&self) -> usize {
+        match self {
+            SNode::Sequence { children, .. } => children.len(),
+            _ => 1,
+        }
+    }
+
     /// The node's id.
     pub fn id(&self) -> &str {
         match self {
@@ -2478,7 +2666,7 @@ fn build_leaf_at<T: Scalar>(
 
     let ctl = l.control.clone().unwrap_or_default();
     // Tolerances over the leaf's state vector.
-    let (mut tol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb, &dofs)?;
+    let (mut tol, named_abstol, kind, dt0, dtmin, dtmax) = control(&ctl, id, pb, &dofs)?;
     // D213: the states the plan leaves out of the leaf's error norm, its
     // pure outputs; none when that would leave none in it.
     if let Some(names) = ctl.uncontrolled.as_ref().filter(|v| !v.is_empty()) {
@@ -2655,6 +2843,7 @@ fn build_leaf_at<T: Scalar>(
         ros_end_value: end_value,
         dt_mode,
         tol,
+        named_abstol,
         controller,
         dt0,
         dtmin,
@@ -3247,6 +3436,7 @@ fn scope_plan<T: Scalar>(
         )));
     }
     // Per-species tolerances and domain: equal over a species' cells.
+    // A named one's entries (`named`) are set per cell at each invocation.
     let mut abstol = Vec::with_capacity(n);
     for i in 0..n {
         let a = x.tol.abstol[i * ncells];
@@ -3830,7 +4020,14 @@ fn static_block_pattern<T: Scalar>(
     }
 }
 
-type ControlParts = (Tolerances, ControllerKind, Option<f64>, f64, Option<f64>);
+type ControlParts = (
+    Tolerances,
+    Option<Arc<crate::abstol::NamedAbstol>>,
+    ControllerKind,
+    Option<f64>,
+    f64,
+    Option<f64>,
+);
 
 /// Reads `control`. Defaults where the run config omits a key are
 /// DiffEqBase's: `reltol = 1e-3`, `abstol = 1e-6`.
@@ -3842,37 +4039,13 @@ fn control<T: Scalar>(
     dofs: &[usize],
 ) -> Result<ControlParts, Error> {
     let reltol = c.reltol.unwrap_or(1e-3);
-    let mut abstol = vec![1e-6; dofs.len()];
-    match &c.abstol {
-        None => {}
-        Some(v) if v.is_number() => abstol = vec![v.as_f64().unwrap(); dofs.len()],
-        Some(serde_json::Value::Object(m)) => {
-            for (name, val) in m {
-                val.as_f64().ok_or_else(|| {
-                    Error::Config(format!("leaf {id}: abstol for {name} is not a number"))
-                })?;
-                // The plan's layout indexes its states by name. The
-                // hand-written toys do not have that index.
-                if pb
-                    .extents
-                    .get(name)
-                    .is_none_or(|(j, _)| pb.variables.get(*j) != Some(name))
-                    && !pb.variables.iter().any(|v| v == name)
-                {
-                    return Err(Error::Config(format!(
-                        "{name:?} is not a variable of {}",
-                        pb.name
-                    )));
-                }
-            }
-            for (a, &j) in abstol.iter_mut().zip(dofs) {
-                if let Some(x) = m.get(&pb.variables[j]).and_then(serde_json::Value::as_f64) {
-                    *a = x;
-                }
-            }
-        }
-        Some(v) => return Err(Error::Config(format!("leaf {id}: abstol {v}"))),
-    }
+    let (abstol, named) = crate::abstol::resolve(
+        c.abstol.as_ref(),
+        c.abstol_dims.as_ref(),
+        pb,
+        dofs,
+        &format!("leaf {id}"),
+    )?;
     let kind = match c.controller.as_deref() {
         None | Some("auto") | Some("PI") => ControllerKind::PI,
         Some("I") => ControllerKind::I,
@@ -3887,6 +4060,7 @@ fn control<T: Scalar>(
     let dur = |v: &Option<serde_json::Value>| v.as_ref().map(parse_duration).transpose();
     Ok((
         Tolerances::new(abstol, reltol),
+        named,
         kind,
         dur(&c.dt0)?,
         dur(&c.dtmin)?.unwrap_or(0.0),
@@ -4035,7 +4209,7 @@ fn has_array_parameters(names: &[String]) -> bool {
 struct ExecSeed<'a, T: Scalar> {
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
-    initial_defaults: Option<&'a [T]>,
+    initial_defaults: Option<InitialGuesses<'a, T>>,
     p: &'a [f64],
     macro_index: usize,
     macro_dt: f64,
@@ -4079,16 +4253,54 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             min_map_time: self.min_map_time,
             stop,
             invocation_failure: None,
+            started: None,
         }
     }
 }
 
+/// The guesses a run's solves start from: the state it starts with, or its
+/// values at the solves' unknowns alone.
+#[derive(Clone, Copy)]
+pub(crate) enum InitialGuesses<'a, T> {
+    Whole(&'a [T]),
+    /// Per element of the state its place in the values, which every run of a
+    /// plan shares, and the values ([`Schedule::unknowns`]).
+    At(&'a [u32], &'a [T]),
+}
+
+impl<T: Scalar> InitialGuesses<'_, T> {
+    fn at(&self, j: usize) -> f64 {
+        match self {
+            Self::Whole(u) => u[j].to_f64(),
+            Self::At(places, values) => values[places[j] as usize].to_f64(),
+        }
+    }
+}
+
+/// What a sequence's child leaves from its entry ([`Exec::enter_child`]).
+#[derive(Default)]
+struct ChildEntry {
+    /// The entry values its increment is taken from.
+    before: Vec<f64>,
+    /// The parameters with the increments it reads.
+    params: Option<Vec<f64>>,
+}
+
+/// What a solve node solves with ([`Exec::solve_at`]).
+struct SolveAt<'b, T: Scalar> {
+    r: &'b SolveResidual<'b, T>,
+    warm: &'b [f64],
+    initial: &'b [f64],
+}
+
 struct Exec<'a, 's, T: Scalar> {
+    /// The solve of the next node, when the direct driver has begun it.
+    started: Option<SolveStart>,
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
     /// The revised initial state used as the default for algebraic solves
     /// in a resident run.
-    initial_defaults: Option<&'a [T]>,
+    initial_defaults: Option<InitialGuesses<'a, T>>,
     /// The parameters, owned once a map with parameter targets has run in
     /// this macro step (D146).
     p: ExecParams<'a>,
@@ -4214,9 +4426,10 @@ fn run_pooled_group_batch(
     })
 }
 
-/// Refuse changes to the immutable values baked into a document's build.
-fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Result<(), Error> {
-    let fixed = problem
+pub(crate) fn fixed_parameters<T: Scalar>(
+    problem: &ToyProblem<T>,
+) -> impl Iterator<Item = (&str, &[(usize, f64, String)])> {
+    problem
         .operators
         .iter()
         .map(|op| (op.name(), op.fixed_parameters()))
@@ -4230,9 +4443,17 @@ fn check_fixed_parameters<T: Scalar>(problem: &ToyProblem<T>, p: &[f64]) -> Resu
             problem
                 .limits
                 .iter()
+                .chain(&problem.abstols)
                 .map(|(name, limit)| (name.as_str(), limit.fixed_parameters())),
-        );
-    for (operator, parameters) in fixed {
+        )
+}
+
+/// Refuse changes to the immutable values baked into a document's build.
+pub(crate) fn check_fixed_parameters<T: Scalar>(
+    problem: &ToyProblem<T>,
+    p: &[f64],
+) -> Result<(), Error> {
+    for (operator, parameters) in fixed_parameters(problem) {
         for (i, built, why) in parameters {
             let name = &problem.param_names[*i];
             let Some(&given) = p.get(*i) else {
@@ -4316,6 +4537,13 @@ fn renumber_path(
     *path = invocation_path(macro_index, &id, b + k);
 }
 
+/// Whether `path` is an [`invocation_path`] of the node `id`.
+fn names_leaf(path: &str, id: &str) -> bool {
+    path.split_once('/')
+        .and_then(|(_, rest)| rest.strip_prefix(id))
+        .is_some_and(|k| k.is_empty() || k.starts_with('#'))
+}
+
 fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
     if occurrence == 0 {
         format!("{macro_index}/{id}")
@@ -4341,6 +4569,89 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             integral: self.integral,
             invocation_failure: self.invocation_failure,
         }
+    }
+
+    /// Runs `run` on solve `idx`'s residual at the state `u`, its warm start
+    /// and its initial guess; the state is afterwards as before. With
+    /// `in_place` the solve works on the model state itself.
+    fn solve_at<R>(
+        &self,
+        idx: usize,
+        u: &mut [T],
+        t0: f64,
+        in_place: bool,
+        run: impl FnOnce(SolveAt<'_, T>) -> R,
+    ) -> R {
+        let s = &self.sched.solves[idx];
+        let initial = self.solve_initial(&s.info.dofs, &s.initial);
+        let warm = if s.warm_initial {
+            Cow::Borrowed(initial.as_ref())
+        } else {
+            Cow::Owned(
+                s.info
+                    .dofs
+                    .iter()
+                    .map(|&j| u[j].to_f64())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // D217: on the run's threads, outside any cell
+        // scope of a subcycle's group.
+        let threads = self
+            .sched
+            .group_threads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let team = s
+            .team
+            .as_ref()
+            .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
+            .map(|team| crate::algebraic::Team { team, threads });
+        let uf: Vec<f64> = if in_place {
+            Vec::new()
+        } else {
+            u.iter().map(|x| x.to_f64()).collect()
+        };
+        let in_place =
+            in_place.then(|| InPlace::new(&mut *u, &s.info.dofs, &self.sched.solve_outputs));
+        let r = SolveResidual {
+            ops: &s.ops,
+            dofs: &s.info.dofs,
+            u: match &in_place {
+                Some(at) => SolveState::InPlace(at),
+                None => SolveState::Values(&uf),
+            },
+            t: t0,
+            team,
+        };
+        let o = run(SolveAt {
+            r: &r,
+            warm: &warm,
+            initial: &initial,
+        });
+        if let Some(at) = &in_place {
+            at.restore();
+        }
+        o
+    }
+
+    /// Begins the solve node `idx` for the lanes' relaxation kernel
+    /// ([`crate::algebraic::start_solve`]).
+    fn start_solve(&self, idx: usize, u: &mut [T], t0: f64, p: &[f64]) -> SolveStart {
+        let s = &self.sched.solves[idx];
+        // The kernel takes solves on the state itself.
+        self.solve_at(idx, u, t0, true, |a| {
+            crate::algebraic::start_solve(
+                a.r,
+                Some(&s.entries),
+                &s.info,
+                p,
+                &s.pnames,
+                &s.method,
+                a.warm,
+                a.initial,
+                &s.id,
+            )
+        })
     }
 
     fn path(&mut self, id: &str) -> String {
@@ -4435,33 +4746,78 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
         t1: f64,
     ) -> Result<(), Error> {
-        // §6.14 (D262): the spans that open at this child's entry, unless
-        // their limits evaluated them at this state; those it closes, after
-        // it; and those it lies in, when it fails.
-        let id = children[i].id();
+        let entry = self.enter_child(children, increments, i, history, u, t0)?;
+        let r = self.exec_node(&children[i], u, t0, t1, false, entry.params.as_deref());
+        self.leave_child(children, increments, i, history, u, entry, r)
+    }
+
+    /// What comes before child `i` of a sequence: the spans that open at its
+    /// entry (spec/plan.md §6.14, D262), unless their limits evaluated them at
+    /// this state, and the values its increment is taken from.
+    fn enter_child(
+        &self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        i: usize,
+        history: &[Vec<f64>],
+        u: &[T],
+        t0: f64,
+    ) -> Result<ChildEntry, Error> {
         let handed = &self.sched.handed;
-        if handed.runs.is_empty() {
-            return self.exec_child_inner(children, increments, i, history, u, t0, t1);
-        }
-        if let Some(keys) = handed.enter.get(id) {
-            for &k in keys {
-                if !crate::handed::take_pre(k) {
-                    handed
-                        .open_at(k, &|j| u[j].to_f64(), &self.p, t0, false)
-                        .map_err(Error::Run)?;
-                }
+        for &k in handed.enter.get(children[i].id()).into_iter().flatten() {
+            if !crate::handed::take_pre(k) {
+                handed
+                    .open_at(k, &|j| u[j].to_f64(), &self.p, t0, false)
+                    .map_err(Error::Run)?;
             }
         }
-        let r = self.exec_child_inner(children, increments, i, history, u, t0, t1);
-        crate::handed::ran();
-        let handed = &self.sched.handed;
-        let done = if r.is_ok() {
-            handed.leave.get(id)
-        } else {
-            handed.member.get(id)
+        let Some(inc) = increments else {
+            return Ok(ChildEntry::default());
         };
-        for &k in done.into_iter().flatten() {
-            crate::handed::close(k);
+        Ok(ChildEntry {
+            before: inc.capture[i].iter().map(|&j| u[j].to_f64()).collect(),
+            params: (!inc.read[i].is_empty()).then(|| {
+                let mut p = self.p.to_vec();
+                for &(param, source, slot) in &inc.read[i] {
+                    // History ends just before i and starts at the piece boundary.
+                    let start = i - history.len();
+                    p[param] = history[source - start][slot];
+                }
+                p
+            }),
+        })
+    }
+
+    /// What comes after child `i` of a sequence, which ended with `r`: its
+    /// increment, and the spans it closes, or, when it failed, those it lies
+    /// in.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_child(
+        &self,
+        children: &[SNode],
+        increments: Option<&SequenceIncrements>,
+        i: usize,
+        history: &mut Vec<Vec<f64>>,
+        u: &[T],
+        entry: ChildEntry,
+        r: Result<(), Error>,
+    ) -> Result<(), Error> {
+        if let (Some(inc), true) = (increments, r.is_ok()) {
+            let ends = inc.capture[i].iter().map(|&j| u[j].to_f64());
+            history.push(ends.zip(entry.before).map(|(a, b)| a - b).collect());
+        }
+        let handed = &self.sched.handed;
+        if !handed.runs.is_empty() {
+            crate::handed::ran();
+            let id = children[i].id();
+            let done = if r.is_ok() {
+                handed.leave.get(id)
+            } else {
+                handed.member.get(id)
+            };
+            for &k in done.into_iter().flatten() {
+                crate::handed::close(k);
+            }
         }
         r
     }
@@ -4492,37 +4848,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .open_at(k, &|j| u[j].to_f64(), &self.p, t, true)
                 .map_err(Error::Run)?;
         }
-        Ok(())
-    }
-
-    /// [`Exec::exec_child`] without the spans.
-    #[allow(clippy::too_many_arguments)]
-    fn exec_child_inner(
-        &mut self,
-        children: &[SNode],
-        increments: Option<&SequenceIncrements>,
-        i: usize,
-        history: &mut Vec<Vec<f64>>,
-        u: &mut [T],
-        t0: f64,
-        t1: f64,
-    ) -> Result<(), Error> {
-        let Some(inc) = increments else {
-            return self.exec(&children[i], u, t0, t1, false);
-        };
-        let mut before: Vec<_> = inc.capture[i].iter().map(|&j| u[j].to_f64()).collect();
-        let params = (!inc.read[i].is_empty()).then(|| {
-            let mut p = self.p.to_vec();
-            for &(param, source, slot) in &inc.read[i] {
-                p[param] = history[source][slot];
-            }
-            p
-        });
-        self.exec_node(&children[i], u, t0, t1, false, params.as_deref())?;
-        for (value, &j) in before.iter_mut().zip(&inc.capture[i]) {
-            *value = u[j].to_f64() - *value;
-        }
-        history.push(before);
         Ok(())
     }
 
@@ -4709,6 +5034,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         };
         // D310: a trial's solves start with the matrices its start holds.
         let chords = crate::kept_chord::KeptChordScope::enter();
+        let gr_tol = Tolerances::new(gr.abstol.clone(), reltol);
         let mut a = t0;
         let mut progress = crate::profile::GroupProgress::new(g);
         let mut proposal = f64::NAN;
@@ -4723,8 +5049,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.check_stop()?;
             // Keep this start's Jacobians through retries and the locator,
             // then discard them when an accepted pair moves the start.
-            let reuse = keep_jacobians(a);
-            let (history, r0, r1, regime) = match carried.take() {
+            let mut reuse = keep_jacobians(a);
+            let (history, r0, r1, mut regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
                     let r0 = self.tape_out.len();
@@ -4748,6 +5074,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 Some(s) => s.limit_at(u, &self.p, a, g)?.0,
                 None => f64::INFINITY,
             };
+            // The tolerances of the trials from here (spec/run-config.md
+            // §4.2): a repeated trial starts from the same state.
+            let scales = crate::abstol::NamedAbstol::at(
+                gr.named_abstol.as_deref(),
+                &gr_tol,
+                &|j| u[j].to_f64(),
+                u.len(),
+                &self.p,
+                a,
+                &|j| self.sched.leaves[gr.leaves[0]].dof_names.describe(j),
+            )?;
             let y: Vec<T> = own(u);
             // A trial's error leaves `u` at the trial's start, as it was.
             macro_rules! tr {
@@ -4776,23 +5113,63 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 this.p = params.clone();
                 chords.discard();
             };
+            // Estimate the first pair after the leading nodes unless configured.
+            let first = proposal.is_nan();
+            if first {
+                let most = lim.min(t1 - a);
+                proposal = match tol.first_step {
+                    Some(h) => first_pair_size(a, h.min(most), most),
+                    None => self.first_pair(gr, u, a, most, &scales, tol.order),
+                };
+            }
+            let mut h = proposal.min(lim).min(t1 - a);
             // D212: every leaf holds the located regimes at their values
             // at the trial's start.
-            let preset: Arc<crate::forcing::Preset> = match (loc, &regime) {
-                (Some(l), Some(r)) => {
-                    let n = l.located.len();
-                    r.copied("switching values pinned for a trial", n);
-                    Arc::new(crate::forcing::Preset {
-                        values: r.values[..n].to_vec(),
-                        held: r.held.clone(),
-                    })
+            let hold_at = |regime: &Option<Regime>| {
+                let preset: Arc<crate::forcing::Preset> = match (loc, regime) {
+                    (Some(l), Some(r)) => {
+                        let n = l.located.len();
+                        r.copied("switching values pinned for a trial", n);
+                        Arc::new(crate::forcing::Preset {
+                            values: r.values[..n].to_vec(),
+                            held: r.held.clone(),
+                        })
+                    }
+                    _ => Arc::default(),
+                };
+                move || {
+                    (!tol.hold.is_empty())
+                        .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
                 }
-                _ => Arc::default(),
             };
-            let hold_scope = || {
-                (!tol.hold.is_empty())
-                    .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
-            };
+            // D315: an invocation that starts on a threshold takes the
+            // regimes the solution enters, those after a short run.
+            let mut entered = None;
+            if let (true, Some(l), Some(ra)) = (first, loc, &regime) {
+                let b = a + start_run_size(a, h);
+                if b < a + h && l.on_threshold(&masks, ra) {
+                    let mark = self.tape_out.len();
+                    let scope = hold_at(&regime)();
+                    tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
+                    drop(scope);
+                    tr!(self.lead(&gr.child, after, u, b));
+                    let rb = tr!(l.eval(u, &self.p, b));
+                    restore(self, mark);
+                    put_own(u, writes, &y);
+                    if l.changed(&masks, ra, &rb).contains(&true) {
+                        entered = Some(rb);
+                    }
+                }
+            }
+            if entered.is_some() {
+                regime = entered;
+                // The Jacobians of the run are those of the regimes left, and
+                // so are the solves' kept ones (spec/methods.md §18.3).
+                chords.clear();
+                drop(reuse.take());
+                reuse = keep_jacobians(a);
+            }
+            let hold_scope = hold_at(&regime);
             // Over the group's values (`err_at`, `skipped_at`).
             let trial_error = |coarse: Option<&[T]>, fine: &[T]| {
                 // D213: non-finite pure outputs reject the trial even
@@ -4808,7 +5185,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     None => f64::NAN,
                     Some(v) if !err_at.is_empty() => {
                         let mut sum = 0.0;
-                        for (&j, &at) in err_at.iter().zip(&gr.abstol) {
+                        for (&j, &at) in err_at.iter().zip(&scales.abstol) {
                             let (u0, v1, v2) = (y[j].to_f64(), v[j].to_f64(), fine[j].to_f64());
                             let sc = at + reltol * u0.abs().max(v2.abs());
                             let r = (v2 - v1) / sc;
@@ -4819,13 +5196,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     Some(_) => 0.0,
                 }
             };
-            // D211: the first pair's size is estimated from the child's
-            // leaves at the state the leading nodes leave.
-            if proposal.is_nan() {
-                proposal = self.first_pair(gr, u, a, lim.min(t1 - a), reltol, tol.order);
-            }
-            let mut h = proposal.min(lim).min(t1 - a);
             let mut rejected_end = None;
+            // Why the last trial's leaf gave no finite state, when it did.
+            let mut unstable: Option<Error> = None;
             // Verify the error just before the switch before taking the
             // event pair across it.
             let mut event: Option<LocatedEvent> = None;
@@ -4845,12 +5218,46 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 };
                 let m = a + (b - a) / 2.0;
                 if !(a < m && m < b) || rejected_end.is_some_and(|end| b >= end) {
+                    tr!(unstable.take().map_or(Ok(()), Err));
                     tr!(Err(Error::Run(format!(
                         "DtLessThanMin: cannot bisect a shorter subcycle trial at t = {a} with h = {h}"
                     ))));
                 }
                 let mark = self.tape_out.len();
                 progress.trials += 1;
+                // A leaf's step that gives a non-finite state rejects the
+                // trial, as a non-finite error does (spec/methods.md §18.3).
+                macro_rules! run {
+                    ($e:expr) => {
+                        if let Err(e) = $e {
+                            // An adaptive leaf has shortened its step already.
+                            let retry = matches!(
+                                self.tape_out[mark..].last(),
+                                Some(TapeRecord::Leaf {
+                                    path,
+                                    retcode: Retcode::Unstable,
+                                    ..
+                                }) if gr.leaves.iter().any(|&k| {
+                                    let leaf = &self.sched.leaves[k];
+                                    leaf.dt_mode != crate::leaf::DtMode::Adaptive
+                                        && names_leaf(path, &leaf.id)
+                                })
+                            );
+                            if !retry {
+                                put_own(u, writes, &y);
+                                return Err(e);
+                            }
+                            unstable = Some(e);
+                            restore(self, mark);
+                            progress.rejected += 1;
+                            rejected_end = Some(b);
+                            event = None;
+                            event_from = None;
+                            h = (b - a) * QMIN;
+                            continue;
+                        }
+                    };
+                }
                 // D209: the trial's held observeds, from its first step on.
                 let trial = hold_scope();
                 // One substep over [a, b], compared with and then
@@ -4858,7 +5265,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // then take only the two halves over the event interval.
                 let (y1, p1) = if event.is_none() || probe {
                     put_own(u, writes, &y);
-                    tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
+                    run!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
                     let y1 = own(u);
                     let p1 = probe.then(|| self.p.clone());
                     restore(self, mark);
@@ -4870,7 +5277,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // the first's factors.
                 put_own(u, writes, &y);
                 let role = reuse.as_ref().and_then(|r| r.first_run::<T>());
-                tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
+                run!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
                 drop(role);
                 let rm = self.tape_out.len();
                 let mut hm = tr!(self.lead(&gr.child, after, u, m));
@@ -4884,7 +5291,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
                 let role = reuse.as_ref().and_then(|r| r.second_run::<T>());
-                tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
+                run!(self.rest(&gr.child, after, &mut hm, u, m, b));
                 drop(role);
                 let y2 = own(u);
                 drop(trial);
@@ -4996,6 +5403,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 &history,
                                 a,
                                 b,
+                                reltol,
                                 reuse.as_ref(),
                                 &|| hold_scope(),
                                 &restore,
@@ -5063,6 +5471,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
                 restore(self, mark);
                 progress.rejected += 1;
+                unstable = None;
                 rejected_end = Some(b);
                 event = None;
                 event_from = None;
@@ -5125,7 +5534,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Locates the switch of a trial from `a` to `b` that crossed
     /// (spec/methods.md §18.6, D212, D214, D215): the bracket `(lo, hi]` of
-    /// trial sizes, at most [`location_tol`] wide, such that the
+    /// trial sizes, at most [`relative_location_tol`] wide, such that the
     /// second run of a trial of size `lo` is in the regime `ra` of its
     /// start at its midpoint and its end and that of size `hi` is not. Each
     /// iterate runs the two halves in `u` from the group's values `y` (at
@@ -5135,7 +5544,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// midpoint and at its end, and is discarded (`restore` to `mark`).
     /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
     /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
-    /// and end `rb`). One more run, [`LOCATION_SHARE`] of the trial past
+    /// and end `rb`). One more run, [`LOCATION_SHARE`] of the trial (the
+    /// location tolerance, where that is more) past
     /// `hi`, then resolves the switches that rounding splits at `hi`
     /// (D303). Returns `lo`, the size the event trial takes and the regime
     /// at its end: those of the run past `hi` when its end has switched,
@@ -5157,12 +5567,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         history: &[Vec<f64>],
         a: f64,
         b: f64,
+        reltol: f64,
         reuse: Option<&crate::leaf::JacReuseScope>,
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
     ) -> Result<(f64, f64, Regime), Error> {
-        let tol = location_tol(a, b);
+        let mut tol = relative_location_tol(a, b, reltol);
+        let (coarse, fine) = (tol, fine_location_tol(a, b).min(tol));
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
             tol,
@@ -5191,43 +5603,73 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 r
             }};
         }
-        let mut rhi = None;
-        while let Some(x) = loc.next() {
-            crate::lanes::count(&LOCATE_STATS[2], 1);
-            let rmx;
-            let r = iterate!(x, rmx);
-            // D215: switched at its midpoint or its end.
-            let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
-                || l.changed(masks, ra, &r).iter().any(|&c| c);
-            loc.update(x, switched, run_phi(mon, &rmx, &r));
-            if switched {
-                rhi = Some(r);
-            }
-        }
-        if loc.hi() - loc.lo() > tol {
-            return Err(Error::Run(format!(
-                "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
-                a + loc.lo(),
-                a + loc.hi(),
-                loc.iterates()
-            )));
-        }
-        // D303: at `hi` rounding decides which of the switches of one
-        // quantity have switched. Past it by the margin all have, and the
-        // event trial ends there.
         let h = b - a;
-        let x = loc.hi() + (LOCATION_SHARE * h).max(tol);
-        let (x, past) = if x >= h {
-            (h, rb.clone())
-        } else {
-            crate::lanes::count(&LOCATE_STATS[3], 1);
-            (x, iterate!(x))
-        };
-        if l.changed(masks, ra, &past).iter().any(|&c| c) {
-            return Ok((loc.lo(), x, past));
+        let mut rhi = None;
+        let mut several = l.several(masks, ra, &[rm, &rb]);
+        // The run past the bracket found another switch.
+        let mut close = false;
+        loop {
+            while let Some(x) = (several || close || loc.hi() - loc.lo() > coarse)
+                .then(|| loc.next())
+                .flatten()
+            {
+                crate::lanes::count(&LOCATE_STATS[2], 1);
+                let rmx;
+                let r = iterate!(x, rmx);
+                // D215: switched at its midpoint or its end.
+                let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
+                    || l.changed(masks, ra, &r).iter().any(|&c| c);
+                loc.update(x, switched, run_phi(mon, &rmx, &r));
+                if switched {
+                    several = l.several(masks, ra, &[&rmx, &r]);
+                    rhi = Some((rmx, r));
+                }
+            }
+            let width = loc.hi() - loc.lo();
+            if width > if several || close { tol } else { coarse } {
+                return Err(Error::Run(format!(
+                    "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
+                    a + loc.lo(),
+                    a + loc.hi(),
+                    loc.iterates()
+                )));
+            }
+            // Under the old rates a trial can cross a second threshold that
+            // the first switch would have kept it from: where several
+            // elements have switched, location goes on at the fine
+            // tolerance until the bracket's end holds one.
+            if !several || width <= fine {
+                // D303: at `hi` rounding decides which of the switches of
+                // one quantity have switched. Past it by the margin all
+                // have, and the event trial ends there.
+                let x = loc.hi() + (LOCATION_SHARE * h).max(fine);
+                let inside = x < h;
+                let (x, past) = if inside {
+                    (x, iterate!(x))
+                } else {
+                    (h, rb.clone())
+                };
+                // The margin can replace the first switch with another.
+                let (mid, end) = rhi.as_ref().map_or((rm, &rb), |(m, r)| (m, r));
+                let done = width <= fine || !l.several(masks, ra, &[mid, end, &past]);
+                if inside {
+                    crate::lanes::count(&LOCATE_STATS[if done { 3 } else { 2 }], 1);
+                }
+                if done {
+                    if l.changed(masks, ra, &past).iter().any(|&c| c) {
+                        return Ok((loc.lo(), x, past));
+                    }
+                    // Back in the start's regime there: the switched
+                    // iterate stands.
+                    return Ok((loc.lo(), loc.hi(), rhi.map_or(rb, |(_, r)| r)));
+                }
+                // Another switch right after the first: only the fine
+                // tolerance tells whether rounding separates them.
+                close = true;
+            }
+            tol = fine;
+            loc.tighten(tol);
         }
-        // Back in the start's regime there: the switched iterate stands.
-        Ok((loc.lo(), loc.hi(), rhi.unwrap_or(rb)))
     }
 
     /// The size of a group's first step-doubling pair (spec/methods.md
@@ -5247,7 +5689,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         u: &mut [T],
         a: f64,
         hmax: f64,
-        reltol: f64,
+        tol: &Tolerances,
         order: u32,
     ) -> f64 {
         let sched = self.sched;
@@ -5261,13 +5703,12 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             .iter()
             .map(|&k| sched.leaves[k].estimate_rhs(&model, p, a, hmax, self.macro_dt))
             .collect();
-        let tol = Tolerances::new(gr.abstol.clone(), reltol);
         let inp = InitDtInput {
             u0: &u0,
             t0: a,
             dtmin: 0.0,
             dtmax: hmax,
-            tol: &tol,
+            tol,
             order,
             small: 1e-6 * hmax,
         };
@@ -5326,6 +5767,59 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         }
     }
 
+    /// The threads and lanes that run a grouped subcycle's groups.
+    fn group_shape(&self, groups: &[GroupRun]) -> (usize, usize) {
+        let of = |n: &AtomicUsize| n.load(Ordering::Relaxed).min(groups.len());
+        (of(&self.sched.group_threads), of(&self.sched.group_lanes))
+    }
+
+    /// Whether the groups can run other than one after another.
+    fn groups_concurrent(&self, groups: &[GroupRun]) -> bool {
+        self.adj.is_none() && self.sample.is_none() && groups.iter().all(|gr| gr.writes.is_some())
+    }
+
+    /// How the groups run in batches on a thread, when they do: by the lane
+    /// kernel where their children are leaves it serves (D232), else by
+    /// their nodes (D252, D318), where every group's child is made of nodes
+    /// a batch serves.
+    fn group_lockstep(
+        &self,
+        groups: &[GroupRun],
+        after: usize,
+        limits: &Option<usize>,
+        tolerance: Option<&GroupTolerance>,
+        threads: usize,
+        lanes: usize,
+    ) -> Option<lockstep::Lockstep> {
+        let min = self.sched.group_min_lockstep.load(Ordering::Relaxed);
+        if !self.groups_concurrent(groups) {
+            return None;
+        }
+        lockstep_batch(lanes, groups.len(), threads, min)?;
+        if let Some(leaves) = self.lockstep_leaves(groups, after, limits, tolerance) {
+            return Some(lockstep::Lockstep::Leaves(leaves));
+        }
+        NodeRounds::from(self.sched.group_nodes.load(Ordering::Relaxed))
+            .lockstep()
+            .filter(|_| self.lockstep_nodes(groups, limits, tolerance))
+    }
+
+    /// The run of this executor's groups: what each starts with.
+    fn group_seed(&self) -> ExecSeed<'_, T> {
+        ExecSeed {
+            sched: self.sched,
+            problem: self.problem,
+            initial_defaults: self.initial_defaults,
+            p: &self.p,
+            macro_index: self.macro_index,
+            macro_dt: self.macro_dt,
+            tight_newton: self.tight_newton,
+            every_last: &self.every_last,
+            t_start: self.t_start,
+            min_map_time: self.min_map_time,
+        }
+    }
+
     /// A grouped subcycle's groups on `threads` threads (D208). Each group
     /// starts from the subcycle's initial state, parameters and persistent
     /// state, with an empty tape. The groups are independent (rule 23, and
@@ -5365,18 +5859,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let first_failed = AtomicUsize::new(usize::MAX);
         let slots: Vec<Mutex<Option<GroupDone<T>>>> =
             groups.iter().map(|_| Mutex::new(None)).collect();
-        let seed = ExecSeed {
-            sched: self.sched,
-            problem: self.problem,
-            initial_defaults: self.initial_defaults,
-            p: &self.p,
-            macro_index: self.macro_index,
-            macro_dt: self.macro_dt,
-            tight_newton: self.tight_newton,
-            every_last: &self.every_last,
-            t_start: self.t_start,
-            min_map_time: self.min_map_time,
-        };
+        let seed = self.group_seed();
         let persist: &[LeafPersist] = &*self.persist;
         let u0: &[T] = u;
         // Group `g` on the model state `uu` and persistent state `pp`, a
@@ -5470,6 +5953,30 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t1,
                             &first_failed,
                         ),
+                        lockstep::Lockstep::Direct { compact } => {
+                            let batch: Vec<_> = batch.iter().map(|&g| (0, g)).collect();
+                            let mut column = [lockstep::BatchColumn {
+                                seed: &seed,
+                                u0,
+                                model: &mut model.borrow_mut(),
+                                persist,
+                                first_failed: &first_failed,
+                            }];
+                            lockstep::direct_batch(
+                                &mut column,
+                                groups,
+                                &batch,
+                                sets,
+                                spec,
+                                after,
+                                *compact,
+                                t0,
+                                t1,
+                            )
+                            .into_iter()
+                            .map(|(_, g, done, runs)| (g, done, runs))
+                            .collect()
+                        }
                     };
                     // Each group's share of the batch's time, by attempts
                     // (D216 orders groups by cost; it changes no result).
@@ -5566,14 +6073,24 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 }
             });
         }
+        let done = slots
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("group slot"));
+        self.merge_groups(groups, done, u)
+    }
+
+    /// Merges the groups' runs `done` in group order ([`Exec::groups_parallel`]).
+    fn merge_groups(
+        &mut self,
+        groups: &[GroupRun],
+        done: impl IntoIterator<Item = Option<GroupDone<T>>>,
+        u: &mut [T],
+    ) -> Result<Vec<usize>, Error> {
         let mut counts = Vec::with_capacity(groups.len());
-        for (gr, slot) in groups.iter().zip(slots) {
+        for (gr, d) in groups.iter().zip(done) {
             // Every group up to the first failed one ran to its end: the
             // merge returns at that one, before any stopped or skipped group.
-            let d = slot
-                .into_inner()
-                .expect("group slot")
-                .expect("every group before a failed one ran");
+            let d = d.expect("every group before a failed one ran");
             let writes = gr.writes.as_deref().expect("checked by the caller");
             put_own(u, writes, &d.values);
             for (&k, persist) in gr.leaves.iter().zip(d.persist) {
@@ -5601,7 +6118,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     fn solve_initial<'b>(&self, dofs: &[usize], plan: &'b [f64]) -> Cow<'b, [f64]> {
         match self.initial_defaults {
-            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial[j].to_f64()).collect()),
+            Some(initial) => Cow::Owned(dofs.iter().map(|&j| initial.at(j)).collect()),
             None => Cow::Borrowed(plan),
         }
     }
@@ -5998,65 +6515,25 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
                     }
                     None => {
-                        let initial = self.solve_initial(&s.info.dofs, &s.initial);
-                        let warm = if s.warm_initial {
-                            Cow::Borrowed(initial.as_ref())
-                        } else {
-                            Cow::Owned(
-                                s.info
-                                    .dofs
-                                    .iter()
-                                    .map(|&j| u[j].to_f64())
-                                    .collect::<Vec<_>>(),
-                            )
-                        };
-                        // D217: on the run's threads, outside any cell
-                        // scope of a subcycle's group.
-                        let threads = self
-                            .sched
-                            .group_threads
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        let team = s
-                            .team
-                            .as_ref()
-                            .filter(|_| threads > 1 && !crate::planned::in_cell_scope())
-                            .map(|team| crate::algebraic::Team { team, threads });
+                        let started = self.started.take();
                         // In a group the solve works on the model state
                         // itself, so that a cell's solve costs the same
                         // whatever the size of the domain.
                         let in_place = crate::planned::in_cell_scope();
-                        let uf: Vec<f64> = if in_place {
-                            Vec::new()
-                        } else {
-                            u.iter().map(|x| x.to_f64()).collect()
-                        };
-                        let in_place = in_place.then(|| {
-                            InPlace::new(&mut *u, &s.info.dofs, &self.sched.solve_outputs)
+                        let o = self.solve_at(*idx, u, t0, in_place, |a| {
+                            run_solve_with_entries(
+                                a.r,
+                                Some(&s.entries),
+                                &s.info,
+                                params,
+                                &s.pnames,
+                                &s.method,
+                                a.warm,
+                                a.initial,
+                                id,
+                                started,
+                            )
                         });
-                        let r = SolveResidual {
-                            ops: &s.ops,
-                            dofs: &s.info.dofs,
-                            u: match &in_place {
-                                Some(at) => SolveState::InPlace(at),
-                                None => SolveState::Values(&uf),
-                            },
-                            t: t0,
-                            team,
-                        };
-                        let o = run_solve_with_entries(
-                            &r,
-                            Some(&s.entries),
-                            &s.info,
-                            params,
-                            &s.pnames,
-                            &s.method,
-                            &warm,
-                            &initial,
-                            id,
-                        );
-                        if let Some(at) = &in_place {
-                            at.restore();
-                        }
                         let o = o?;
                         if !o.ok {
                             return Err(self.invocation_error(
@@ -6296,42 +6773,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         "subcycle {id}: neither limits nor tolerance"
                     )));
                 }
-                let threads = self
-                    .sched
-                    .group_threads
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .min(groups.len());
-                let lanes = self
-                    .sched
-                    .group_lanes
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .min(groups.len());
-                let concurrent = self.adj.is_none()
-                    && self.sample.is_none()
-                    && groups.iter().all(|gr| gr.writes.is_some());
-                // D232: lock-step batches where the groups' children are
-                // leaves the lane kernel serves; elsewhere the pooled
-                // batches of D231 only when asked for.
-                let min_cap = self
-                    .sched
-                    .group_min_lockstep
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                // D252: elsewhere lock-step batches of nodes, where every
-                // group's child is made of the nodes they serve.
-                let lockstep = (concurrent
-                    && lockstep_batch(lanes, groups.len(), threads, min_cap).is_some())
-                .then(
-                    || match self.lockstep_leaves(groups, *after, limits, tolerance.as_ref()) {
-                        Some(leaves) => Some(lockstep::Lockstep::Leaves(leaves)),
-                        None => (self
-                            .sched
-                            .group_nodes
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            && self.lockstep_nodes(groups, limits, tolerance.as_ref()))
-                        .then_some(lockstep::Lockstep::Nodes),
-                    },
-                )
-                .flatten();
+                let (threads, lanes) = self.group_shape(groups);
+                let concurrent = self.groups_concurrent(groups);
+                let lockstep =
+                    self.group_lockstep(groups, *after, limits, tolerance.as_ref(), threads, lanes);
                 let pooled = self
                     .sched
                     .group_pooled
@@ -7137,6 +7582,7 @@ impl<T: Scalar> RunSpec<T> {
                 problem
                     .limits
                     .values()
+                    .chain(problem.abstols.values())
                     .chain(problem.switching.values())
                     .flat_map(|doc| doc.forcing_refresh_times().iter().copied()),
             )
@@ -7323,18 +7769,27 @@ impl<T: Scalar> RunSpec<T> {
         );
     }
 
-    /// Whether a grouped subcycle whose groups lock-step batches of leaves
-    /// (D232) do not serve runs them in lock-step batches of nodes (D252):
-    /// where every group's child is made of sequences, Strang splittings,
-    /// fixed subcycles, leaves, maps and solves, the lanes of a batch run
-    /// each node of their substeps together, and the evaluations they make
-    /// at their cells are served together in lane-program calls. Default
-    /// false: on EqWeFiC's MOSAIC column it is no faster than every group
-    /// alone (D252). It changes no result.
+    /// `true` is [`NodeRounds::Rerun`], the lock-step batches of nodes of
+    /// D252 that the direct driver replaces as the default; `false` is
+    /// [`NodeRounds::Off`], every group alone.
     pub fn set_lockstep_nodes(&self, on: bool) {
+        self.set_node_rounds(if on {
+            NodeRounds::Rerun
+        } else {
+            NodeRounds::Off
+        });
+    }
+
+    /// How the groups of a grouped subcycle under limits run the nodes of
+    /// their children, where every group's child is made of sequences, Strang
+    /// splittings, fixed subcycles, leaves, maps and solves and batches of
+    /// leaves (D232) do not serve it. It changes no result. Default
+    /// [`NodeRounds::Direct`] (D318); [`NodeRounds::Off`] runs every group
+    /// alone.
+    pub fn set_node_rounds(&self, rounds: NodeRounds) {
         self.schedule
             .group_nodes
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+            .store(rounds as u8, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The fewest groups a lock-step batch must hold for a grouped
@@ -7618,7 +8073,7 @@ impl<T: Scalar> RunSpec<T> {
 
     /// Reject D229 placeholders the run did not replace. Algebraic
     /// unknowns can receive their values from the schedule's solves.
-    fn check_initial_state(&self, u: &[T]) -> Result<(), Error> {
+    pub(crate) fn check_initial_state(&self, u: &[T]) -> Result<(), Error> {
         for (i, (given, default)) in u.iter().zip(&self.problem.u0).enumerate() {
             if default.is_nan()
                 && given.to_f64().is_nan()
@@ -7708,18 +8163,18 @@ impl<T: Scalar> RunSpec<T> {
         // The identity of the run's start, which its restart files carry.
         let start_sha256 = restart.map(|_| crate::restart::start_sha256(u0, p));
         let outputs = output.filter(|_| tape.is_none());
-        let names = &self.problem.variables;
+        let places = crate::output::places(&self.problem.variables);
         let resume = |s: Start<T>| -> Result<_, crate::output::ResumeError> {
             self.check_start(&s.cp)?;
             check_fixed_parameters(&self.problem, &s.cp.p)?;
             self.check_initial_state(&s.cp.u)?;
             let streams =
-                crate::output::Streams::resume(outputs, names, s.cp.t, s.sinks.as_deref())?;
+                crate::output::Streams::resume(outputs, &places, s.cp.t, s.sinks.as_deref())?;
             Ok((s.cp, s.counts, streams))
         };
         let fresh = |overwrite: bool| -> Result<_, Error> {
             self.check_initial_state(u0)?;
-            let mut streams = crate::output::Streams::open(outputs, names, t0, overwrite)?;
+            let mut streams = crate::output::Streams::open(outputs, &places, t0, overwrite)?;
             streams.sample(t0, u0)?;
             let cp = Checkpoint {
                 macro_index: 0,
@@ -7893,7 +8348,7 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&mut every_last),
                 lead,
                 sample,
-                use_initial_defaults.then_some(u0),
+                use_initial_defaults.then_some(InitialGuesses::Whole(u0)),
             )?;
             if let Some(pn) = &mo.p {
                 pcur = pn.clone();
@@ -8106,7 +8561,7 @@ impl<T: Scalar> RunSpec<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn macro_step_with<'s>(
+    pub(crate) fn macro_step_with<'s>(
         &self,
         k: usize,
         u: &mut [T],
@@ -8119,47 +8574,25 @@ impl<T: Scalar> RunSpec<T> {
         every: Option<&mut HashMap<String, f64>>,
         lead: Option<(usize, f64)>,
         sample: Option<&'s mut crate::leaf::StopSample<'s, T>>,
-        initial_defaults: Option<&[T]>,
+        initial_defaults: Option<InitialGuesses<'_, T>>,
     ) -> Result<MacroOut<T>, Error> {
-        let ot = &self.stop_times;
-        let stops_in = |t0: f64, t1: f64| -> Vec<f64> {
-            if t1.is_nan() {
-                return vec![];
-            }
-            ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
-        };
-        let stops = stops_in(t0, t1);
         if crate::profile::active() {
             crate::profile::macro_steps(1);
         }
-        // D260: the documents' forcing sets at `p`, built once per step.
-        let array_parameters = has_array_parameters(&self.problem.param_names);
-        let _params = crate::planned::ParamScope::enter_with_binding_buffers(p, array_parameters);
+        let _params = self.param_scope(p);
         let mut ex = Exec {
-            sched: &self.schedule,
-            problem: &self.problem,
-            initial_defaults,
-            p: ExecParams::Borrowed(p),
-            macro_index: k,
-            macro_dt: delta,
-            persist,
-            persist_start: 0,
             replay,
-            tape_out: Vec::new(),
             adj: adj.as_ref().map(|_| Vec::new()),
-            stops,
-            no_reuse: self.refresh_times.clone(),
-            stop_states: Vec::new(),
             sample,
-            rhs_calls: 0,
-            integral: 0.0,
-            occ: HashMap::new(),
-            invocation_failure: None,
             tight_newton,
-            every_last: every.as_ref().map(|m| (**m).clone()).unwrap_or_default(),
-            t_start: self.tspan.0,
-            min_map_time: f64::NEG_INFINITY,
-            stop: None,
+            ..self.macro_exec(
+                k,
+                persist,
+                p,
+                (t0, t1, delta),
+                every.as_deref(),
+                initial_defaults,
+            )
         };
         let mut lead_step = None;
         match (lead, &self.schedule.root, &self.limits) {
@@ -8182,7 +8615,7 @@ impl<T: Scalar> RunSpec<T> {
                 let t1 = if isstop { tau } else { t0 + h };
                 stamp_lead(&mut ex.tape_out, t1 - t0);
                 ex.macro_dt = t1 - t0;
-                ex.stops = stops_in(t0, t1);
+                ex.stops = self.stops_in(t0, t1);
                 ex.exec_sequence(
                     children,
                     increments.as_ref(),
@@ -8207,7 +8640,68 @@ impl<T: Scalar> RunSpec<T> {
         if let (Some(a), Some(rec)) = (adj, ex.adj.take()) {
             *a = rec;
         }
-        Ok(MacroOut {
+        Ok(self.macro_out(ex, lead_step))
+    }
+
+    /// The stops strictly inside `(t0, t1)`.
+    fn stops_in(&self, t0: f64, t1: f64) -> Vec<f64> {
+        if t1.is_nan() {
+            return vec![];
+        }
+        let ot = &self.stop_times;
+        ot[ot.partition_point(|&x| x <= t0)..ot.partition_point(|&x| x < t1)].to_vec()
+    }
+
+    /// The scope of a macro step's parameters: the documents' forcing sets at
+    /// `p` are built once per step (D260).
+    pub(crate) fn param_scope<'p>(&self, p: &'p [f64]) -> crate::planned::ParamScope<'p> {
+        let arrays = has_array_parameters(&self.problem.param_names);
+        crate::planned::ParamScope::enter_with_binding_buffers(p, arrays)
+    }
+
+    /// The execution of macro step `k` over `[t0, t1]`, with an empty tape and
+    /// no replay, adjoint or sampling.
+    fn macro_exec<'a, 's>(
+        &'a self,
+        k: usize,
+        persist: &'a mut [LeafPersist],
+        p: &'a [f64],
+        (t0, t1, delta): (f64, f64, f64),
+        every: Option<&HashMap<String, f64>>,
+        initial_defaults: Option<InitialGuesses<'a, T>>,
+    ) -> Exec<'a, 's, T> {
+        Exec {
+            sched: &self.schedule,
+            problem: &self.problem,
+            initial_defaults,
+            p: ExecParams::Borrowed(p),
+            macro_index: k,
+            macro_dt: delta,
+            persist,
+            persist_start: 0,
+            replay: None,
+            tape_out: Vec::new(),
+            adj: None,
+            stops: self.stops_in(t0, t1),
+            no_reuse: self.refresh_times.clone(),
+            stop_states: Vec::new(),
+            sample: None,
+            started: None,
+            rhs_calls: 0,
+            integral: 0.0,
+            occ: HashMap::new(),
+            invocation_failure: None,
+            tight_newton: false,
+            every_last: every.cloned().unwrap_or_default(),
+            t_start: self.tspan.0,
+            min_map_time: f64::NEG_INFINITY,
+            stop: None,
+        }
+    }
+
+    /// What a macro step returns.
+    fn macro_out(&self, ex: Exec<'_, '_, T>, lead_step: Option<(f64, String)>) -> MacroOut<T> {
+        MacroOut {
             records: ex.tape_out,
             // Only output times are reported; the other stops are tstops.
             stop_states: ex
@@ -8231,8 +8725,344 @@ impl<T: Scalar> RunSpec<T> {
                 ExecParams::Owned(v) => Some(Arc::unwrap_or_clone(v)),
                 ExecParams::Borrowed(_) => None,
             },
-        })
+        }
     }
+
+    /// Macro step `k` over `[t0, t1]` for the columns of a chunk, by one walk
+    /// of the schedule: a node where the columns meet ([`meets`]) starts when
+    /// every column has reached it, and the next node when it has run for all
+    /// of them. A column has the values of a macro step of its own. An error
+    /// comes with its column.
+    ///
+    /// Of a root sequence only the children in `children` run
+    /// ([`Schedule::root_children`] is all of them), so that a macro step can
+    /// be taken in pieces. `seen` holds, for each column, how often each node
+    /// has run in the pieces of this macro step before.
+    pub(crate) fn macro_step_columns(
+        &self,
+        k: usize,
+        columns: &mut [Checkpoint<T>],
+        initial: (&[u32], &[Vec<T>]),
+        (t0, t1, delta): (f64, f64, f64),
+        children: std::ops::Range<usize>,
+        seen: &mut [HashMap<String, usize>],
+    ) -> Result<Vec<MacroOut<T>>, (usize, Error)> {
+        assert_eq!(seen.len(), columns.len(), "occurrence counts per column");
+        if children.start == 0 && crate::profile::active() {
+            crate::profile::macro_steps(columns.len());
+        }
+        let arrays = has_array_parameters(&self.problem.param_names);
+        let chunk = columns.len();
+        let mut lanes = Vec::with_capacity(chunk);
+        let mut every = Vec::with_capacity(columns.len());
+        for ((c, guesses), seen) in columns.iter_mut().zip(initial.1).zip(&mut *seen) {
+            let mut ex = self.macro_exec(
+                k,
+                &mut c.leaves,
+                &c.p,
+                (t0, t1, delta),
+                Some(&c.every),
+                Some(InitialGuesses::At(initial.0, guesses)),
+            );
+            ex.occ = std::mem::take(seen);
+            lanes.push(ColumnLane {
+                params: crate::planned::ParamCache::new(&c.p, arrays, chunk),
+                ex,
+                u: &mut c.u,
+                handed: Default::default(),
+            });
+            every.push(&mut c.every);
+        }
+        walk_columns(&self.schedule.root, children, &mut lanes, t0, t1)?;
+        Ok(lanes
+            .into_iter()
+            .zip(every)
+            .zip(seen)
+            .map(|((mut lane, every), seen)| {
+                *seen = std::mem::take(&mut lane.ex.occ);
+                *every = std::mem::take(&mut lane.ex.every_last);
+                self.macro_out(lane.ex, None)
+            })
+            .collect())
+    }
+}
+
+/// A column of a chunk in the walk of a macro step.
+struct ColumnLane<'a, T: Scalar> {
+    params: crate::planned::ParamCache<'a>,
+    ex: Exec<'a, 'a, T>,
+    u: &'a mut [T],
+    /// Its open spans of handed-on values (spec/plan.md §6.14).
+    handed: crate::handed::Store,
+}
+
+/// Runs `node` over `[t0, t1]` for every lane ([`RunSpec::macro_step_columns`]);
+/// of a sequence, its children in `range`.
+fn walk_columns<T: Scalar>(
+    node: &SNode,
+    range: std::ops::Range<usize>,
+    lanes: &mut [ColumnLane<'_, T>],
+    t0: f64,
+    t1: f64,
+) -> Result<(), (usize, Error)> {
+    let SNode::Sequence {
+        children,
+        increments,
+        ..
+    } = node
+    else {
+        return each_lane(lanes, |_, ex, u| ex.exec(node, u, t0, t1, true));
+    };
+    let _profiled = crate::profile::node(node.id());
+    let increments = increments.as_ref();
+    // Only sequences with increments retain entries for the children in this piece.
+    let mut histories = vec![Vec::new(); if increments.is_some() { lanes.len() } else { 0 }];
+    let children = &children[..range.end];
+    let mut next = range.start;
+    while next < children.len() {
+        let i = next;
+        let child = &children[i];
+        let alone = children[i..].iter().take_while(|n| !meets(n)).count();
+        let together = columns_together(child, lanes);
+        if alone > 0 || (together.is_none() && !matches!(child, SNode::Sequence { .. })) {
+            next += alone.max(1);
+            each_lane(lanes, |c, ex, u| {
+                let mut empty = Vec::new();
+                let history = histories.get_mut(c).unwrap_or(&mut empty);
+                (i..next)
+                    .try_for_each(|i| ex.exec_child(children, increments, i, history, u, t0, t1))
+            })?;
+            continue;
+        }
+        next += 1;
+        let mut entries = Vec::with_capacity(lanes.len());
+        each_lane(lanes, |c, ex, u| {
+            let history = histories.get(c).map_or(&[][..], Vec::as_slice);
+            entries.push(ex.enter_child(children, increments, i, history, u, t0)?);
+            Ok(())
+        })?;
+        match (child, together) {
+            (SNode::Solve { idx, .. }, Some(compact)) => {
+                solves_of_columns(child, *idx, lanes, &entries, compact, t0, t1)?
+            }
+            (_, Some(compact)) => groups_of_columns(child, lanes, compact, t0, t1)?,
+            (_, None) => walk_columns(child, 0..child.children(), lanes, t0, t1)?,
+        }
+        let mut entries = entries.into_iter();
+        each_lane(lanes, |c, ex, u| {
+            let entry = entries.next().expect("an entry per lane");
+            let mut empty = Vec::new();
+            let history = histories.get_mut(c).unwrap_or(&mut empty);
+            ex.leave_child(children, increments, i, history, u, entry, Ok(()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether every column's invocation of `node` shares calls with the others',
+/// on one thread: the groups of a grouped subcycle in one batch of the direct
+/// driver, where the groups of a column run in one, and the passes of a
+/// relaxation ([`solves_of_columns`]). The value is the driver's `compact`.
+fn columns_together<T: Scalar>(node: &SNode, lanes: &[ColumnLane<'_, T>]) -> Option<bool> {
+    let ex = &lanes.first().filter(|_| lanes.len() > 1)?.ex;
+    let lockstep = match node {
+        SNode::Solve { idx, .. } => {
+            let s = &ex.sched.solves[*idx];
+            let alone = ex.sched.group_threads.load(Ordering::Relaxed) > 1
+                || ex.adj.is_some()
+                || ex.sample.is_some()
+                || ex.replay.is_some();
+            if alone || s.method.relax.is_none() || s.info.relax_cells.is_none() {
+                return None;
+            }
+            NodeRounds::from(ex.sched.group_nodes.load(Ordering::Relaxed)).lockstep()?
+        }
+        SNode::GroupedSubcycle {
+            groups,
+            limits,
+            after,
+            tolerance,
+            ..
+        } => {
+            let (threads, width) = ex.group_shape(groups);
+            if threads > 1 || groups.len() > width {
+                return None;
+            }
+            ex.group_lockstep(groups, *after, limits, tolerance.as_ref(), threads, width)?
+        }
+        _ => return None,
+    };
+    match lockstep {
+        lockstep::Lockstep::Direct { compact } => Some(compact),
+        _ => None,
+    }
+}
+
+/// Runs the solve `node`, a relaxation over the whole column, for every lane
+/// as [`Exec::exec_node`] does for one: each solve up to its passes, the
+/// passes of all columns together ([`crate::algebraic::relax_lanes`]), and
+/// each from there to its end.
+fn solves_of_columns<T: Scalar>(
+    node: &SNode,
+    idx: usize,
+    lanes: &mut [ColumnLane<'_, T>],
+    entries: &[ChildEntry],
+    compact: bool,
+    t0: f64,
+    t1: f64,
+) -> Result<(), (usize, Error)> {
+    {
+        let _node = crate::profile::node(node.id());
+        each_lane(lanes, |c, ex, u| {
+            let params = entries[c].params.as_deref().unwrap_or(&ex.p);
+            ex.started = Some(ex.start_solve(idx, u, t0, params));
+            Ok(())
+        })?;
+        let cells = |ex: &Exec<'_, '_, T>| {
+            let cells = ex.sched.solves[idx].info.relax_cells.as_ref();
+            cells.expect("checked by columns_together").0.n_cells()
+        };
+        let batch = (!compact).then(|| lanes.iter().map(|lane| cells(&lane.ex)).sum());
+        let _params = enter_all(lanes);
+        let mut jobs: Vec<_> = (lanes.iter_mut())
+            .filter_map(|lane| lane.ex.started.as_mut()?.job())
+            .collect();
+        crate::algebraic::relax_lanes(&mut jobs, batch);
+    }
+    each_lane(lanes, |c, ex, u| {
+        let broken = ex.started.as_mut().and_then(|s| s.job()?.broken());
+        if let Some(e) = broken {
+            return Err(Error::Run(e.to_string()));
+        }
+        ex.exec_node(node, u, t0, t1, false, entries[c].params.as_deref())
+    })
+}
+
+/// The parameter scopes of every lane, for a node whose calls hold lanes of
+/// several columns: each finds the forcing sets of its own column's
+/// parameters. Between such nodes only the running column's scope is live
+/// ([`each_lane`]).
+fn enter_all<'a, T: Scalar>(lanes: &[ColumnLane<'a, T>]) -> crate::planned::ParamScope<'a> {
+    crate::planned::ParamScope::enter_columns(lanes.iter().map(|lane| &lane.params))
+}
+
+/// Runs the grouped subcycle `node` for every lane as [`Exec::exec_node`]
+/// does for one, the groups of all columns in one batch of the direct driver.
+fn groups_of_columns<T: Scalar>(
+    node: &SNode,
+    lanes: &mut [ColumnLane<'_, T>],
+    compact: bool,
+    t0: f64,
+    t1: f64,
+) -> Result<(), (usize, Error)> {
+    let SNode::GroupedSubcycle {
+        id,
+        sets,
+        groups,
+        limits,
+        after,
+        ..
+    } = node
+    else {
+        unreachable!("columns_together takes grouped subcycles only");
+    };
+    let _node = crate::profile::node(id);
+    let paths: Vec<String> = lanes.iter_mut().map(|lane| lane.ex.path(id)).collect();
+    let _profile = crate::profile::group(id, groups.len());
+    let _params = enter_all(lanes);
+    // As for one column: the parameters a map has changed get a scope.
+    let params: Vec<_> = lanes.iter().map(|lane| lane.ex.p.clone()).collect();
+    let owned: Vec<_> = (params.iter().zip(&*lanes))
+        .filter_map(|(p, lane)| match p {
+            ExecParams::Owned(p) if !crate::planned::ParamScope::has_binding_buffers(p) => {
+                let arrays = has_array_parameters(&lane.ex.problem.param_names);
+                Some(crate::planned::ParamCache::new(p, arrays, 1))
+            }
+            _ => None,
+        })
+        .collect();
+    let _scopes = crate::planned::ParamScope::enter_columns(owned.iter());
+    let failed: Vec<_> = (lanes.iter())
+        .map(|_| AtomicUsize::new(usize::MAX))
+        .collect();
+    let mut done: Vec<Vec<Option<GroupDone<T>>>> = (lanes.iter())
+        .map(|_| groups.iter().map(|_| None).collect())
+        .collect();
+    {
+        let sched = lanes[0].ex.sched;
+        let spec = &sched.limits[limits.expect("checked by columns_together")];
+        let seeds: Vec<_> = lanes.iter().map(|lane| lane.ex.group_seed()).collect();
+        let mut models: Vec<Vec<T>> = lanes.iter().map(|lane| lane.u.to_vec()).collect();
+        let mut columns: Vec<_> = (lanes.iter().zip(&seeds))
+            .zip(models.iter_mut().zip(&failed))
+            .map(
+                |((lane, seed), (model, first_failed))| lockstep::BatchColumn {
+                    seed,
+                    u0: &*lane.u,
+                    model,
+                    persist: &*lane.ex.persist,
+                    first_failed,
+                },
+            )
+            .collect();
+        let batch: Vec<_> = (0..lanes.len())
+            .flat_map(|c| (0..groups.len()).map(move |g| (c, g)))
+            .collect();
+        let ran = lockstep::direct_batch(
+            &mut columns,
+            groups,
+            &batch,
+            sets,
+            spec,
+            *after,
+            compact,
+            t0,
+            t1,
+        );
+        for (c, g, d, _) in ran {
+            done[c][g] = Some(d);
+        }
+    }
+    for (c, ((lane, done), path)) in lanes.iter_mut().zip(done).zip(paths).enumerate() {
+        let counts = lane
+            .ex
+            .merge_groups(groups, done, lane.u)
+            .map_err(|e| (c, e))?;
+        lane.ex.tape_out.push(TapeRecord::Subcycle {
+            path,
+            t: t0,
+            dt: t1 - t0,
+            n: counts.iter().sum(),
+            groups: Some(counts),
+        });
+    }
+    Ok(())
+}
+
+/// Whether the columns of a chunk meet at `node`: at a solve or a grouped
+/// subcycle, whose blocks and groups are independent, or at one in a sequence.
+/// The nodes between two of these run for one column after another, since a
+/// document keeps what it computed from a column's forcing until it is called
+/// for another column.
+fn meets(node: &SNode) -> bool {
+    match node {
+        SNode::Solve { .. } | SNode::GroupedSubcycle { .. } => true,
+        SNode::Sequence { children, .. } => children.iter().any(meets),
+        _ => false,
+    }
+}
+
+/// `f` for each lane, with its handed-on values as the thread's.
+fn each_lane<'a, T: Scalar>(
+    lanes: &mut [ColumnLane<'a, T>],
+    mut f: impl FnMut(usize, &mut Exec<'a, 'a, T>, &mut [T]) -> Result<(), Error>,
+) -> Result<(), (usize, Error)> {
+    for (c, lane) in lanes.iter_mut().enumerate() {
+        let _params = lane.params.enter();
+        let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
+        f(c, &mut lane.ex, lane.u).map_err(|e| (c, e))?;
+    }
+    Ok(())
 }
 
 /// The macro-step boundaries under a fixed `step.dt`: `t0 + k·dt`, the last
@@ -8291,9 +9121,31 @@ mod tests {
     use super::*;
 
     use crate::planned::ParamScope;
+
+    #[test]
+    fn grouped_subcycle_cannot_precede_step_sizing() {
+        let seq = SNode::Sequence {
+            id: "root".into(),
+            increments: None,
+            children: vec![SNode::GroupedSubcycle {
+                id: "advance".into(),
+                sets: Arc::from([]),
+                groups: vec![],
+                limits: None,
+                after: 0,
+                tolerance: None,
+            }],
+        };
+        assert!(meets(&seq));
+        assert!(after_count::<f64>(&seq, "advance", "step.after", &[]).is_err());
+    }
+
     struct ScopedLimit(usize);
     impl crate::algebraic::FrozenEval for ScopedLimit {
         fn values(&self, _: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            // Only the column and its map-updated parameters can be live,
+            // independent of the number of columns in the chunk.
+            assert!(ParamScope::context().len() <= 2);
             assert_eq!(p[self.0], 0.25, "the map's parameter value");
             assert!(
                 ParamScope::has_binding_buffers(p),
@@ -8431,6 +9283,27 @@ mod tests {
                 "probe".into(),
                 Arc::new(ScopedLimit(k)),
             )];
+            // Exercise the scope bound above with a full-grid chunk.
+            for size in [1, 256] {
+                let column = Checkpoint {
+                    macro_index: 0,
+                    t: 0.,
+                    u: spec.u0(),
+                    p: spec.problem.p.clone(),
+                    leaves: spec.schedule.initial_persist(),
+                    every: HashMap::new(),
+                };
+                let mut columns = vec![column; size];
+                spec.macro_step_columns(
+                    0,
+                    &mut columns,
+                    (&[], &vec![vec![]; size]),
+                    (0., 2., 2.),
+                    0..spec.schedule.root_children(),
+                    &mut vec![HashMap::new(); size],
+                )
+                .unwrap();
+            }
             for threads in [1, 2] {
                 spec.set_threads(threads);
                 let run = spec.forward(&spec.u0(), &spec.problem.p).unwrap();
@@ -8456,8 +9329,12 @@ mod tests {
         assert_eq!(tol.abstol, [1e-5]);
         for (entries, want) in [
             (
+                serde_json::json!({"y": true}),
+                "abstol for y is not a number or a name",
+            ),
+            (
                 serde_json::json!({"y": "bad"}),
-                "abstol for y is not a number",
+                "the absolute tolerance bad has no document",
             ),
             (serde_json::json!({"unknown": 1e-4}), "is not a variable"),
         ] {

@@ -958,6 +958,20 @@ function unit_leaf(leaf::LeafNode, s::ScopeState, m::Int, lanes)
 end
 
 """
+    unit_abstol!(ul, leaf, cells, nc)
+
+The unit leaf's absolute tolerances: the leaf's at the unit's cells.
+"""
+function unit_abstol!(ul, leaf, cells, nc)
+    ul.tol === nothing && return ul
+    m = length(cells)
+    for k in eachindex(ul.tol.abstol)
+        ul.tol.abstol[k] = leaf.tol.abstol[(k - 1) ÷ m * nc + cells[(k - 1) % m + 1]]
+    end
+    return ul
+end
+
+"""
     unit_clone(ul) -> (LeafNode, UnitTarget)
 
 A unit leaf like `ul` (made by [`unit_leaf`](@ref)) over a target of its own:
@@ -977,6 +991,8 @@ function unit_clone(ul::LeafNode)
     if tol !== nothing && tol.cells !== nothing
         tol = Tolerances(tol.reltol, tol.abstol, tol.dofs, CellRatios(length(tol.cells.acc)), tol.skipped)
     end
+    # Its tolerances are set for each unit ([`unit_abstol!`](@ref)).
+    tol === nothing || (tol = Tolerances(tol.reltol, copy(tol.abstol), tol.dofs, tol.cells, tol.skipped))
     c = LeafNode(
         ul.id, ul.opnames, resum(ul.ops), ul.tab, ul.method, ul.dt, tol, ul.dt0, ul.dtmin, ul.dtmax, ul.controller,
         ul.maxiters, copy(ul.nonnegative), ul.on_violation, ul.bindings, ul.linsolve, ul.check_stages, ul.ψ, imex, ul.state,
@@ -1044,7 +1060,7 @@ A scoped leaf invocation's result: the leaf's state at its end, its tape
 record, the right-hand-side evaluations and the leaf's states at the
 interior stops.
 """
-const ScopedOutcome = LeafOutcome
+const ScopedOutcome = LeafOutcome{Float64}
 
 """Make resident every forcing set the invocation over `[ta, tb]` can take (spec/partitioning.md §7, D101)."""
 function make_resident!(leaf::LeafNode, ta, tb)
@@ -1157,7 +1173,7 @@ function _scoped_forward(
     nnmask = falses(n * nc)
     nnmask[leaf.nonnegative] .= true
     # Each executor writes its own slot. The merge runs after every executor joins.
-    results = Vector{Union{UnitFailure, Tuple{LeafOutcome, ControllerState, Union{Nothing, Vector{Float64}}}}}(undef, length(units))
+    results = Vector{Union{UnitFailure, Tuple{ScopedOutcome, ControllerState, Union{Nothing, Vector{Float64}}}}}(undef, length(units))
     next = Threads.Atomic{Int}(1)
     nt = clamp(s.threads, 1, max(length(units), 1))
     # Under `cell` with lane programs, each executor runs a lane pool of
@@ -1197,6 +1213,7 @@ function _scoped_forward(
             target.bg = bg
             target.batch = batch
             unit_nonnegative!(ul, nnmask, cells, n, nc)
+            unit_abstol!(ul, leaf, cells, nc)
             xu = Float64[x[(sp - 1) * nc + c] for sp in 1:n for c in cells]
             cs = copy(s.units[i])
             # The unit's cells' R_c so far in the macro step, to which each

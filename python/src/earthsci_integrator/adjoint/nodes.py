@@ -21,7 +21,7 @@ from ..program.bindings import as_index
 from ..program.carry import Interval, SegmentInputs, make_interval
 from ..program.composite import compiles_children_once, run_visits, strang_visits
 from ..program.context import BuildContext
-from ..program.linearization import BLOCK_SOLVERS, build_solve_linearization
+from ..program.linearization import initialization_derivative
 from ..program.records import Kept
 from ..program.step_start import held_observeds
 from ..program.switching import Switching
@@ -29,7 +29,6 @@ from ..schedule import (
     CoupledNode,
     EveryNode,
     LeafNode,
-    LinsolveSpec,
     MapNode,
     ScaleParameter,
     ScheduleNode,
@@ -344,11 +343,8 @@ def _initialization(
             node.id,
         )
     unknowns = context.positions(solve)
-    linsolve = solve.method.linsolve
-    if linsolve is None or linsolve.kind not in BLOCK_SOLVERS:
-        linsolve = LinsolveSpec(kind="dense_lu")
     operators = tuple(context.problem.operators[name] for name in solve.operators)
-    linearization = build_solve_linearization(solve, linsolve, context, operators)
+    linearization = initialization_derivative(solve, context, operators)
     size, number = context.problem.u0.size, context.map_numbers[node.id]
     node_number = context.node_numbers[node.id]
 

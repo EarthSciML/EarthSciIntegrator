@@ -6,7 +6,6 @@ computed with it.
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -19,7 +18,20 @@ from ..adjoint.objective import adjoint_of, differentiated, functional_value
 from ..host.replay import Spans, clock_of_run
 from ..host.results import ForwardRun
 from ..kernels.explicit import RightHandSide
+from ..kernels.linear import (
+    BlockLU,
+    DecoupledSolver,
+    LeafGMRES,
+    LinearSolver,
+    Refined,
+    Reordered,
+    SinglePrecisionBlockLU,
+)
+from ..kernels.linear.krylov import LEAF_ITERATIONS, LEAF_RESTART
+from ..kernels.linear.rows import BlockLayout, product
+from ..kernels.linearized import Linearized
 from ..kernels.newton import Stage
+from ..operators.interface import DecoupledLayout
 from ..problem import RunSpec
 from ..program.carry import Carry, SegmentInputs
 
@@ -105,42 +117,89 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
     )
 
 
-def _residual(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Array:
-    """Return what the equation of a stage leaves at `z`."""
-    return stage.of_differential(z) - stage.h * f(stage.known + stage.gamma * z, stage.t).value
+def _correction(
+    f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array, *, tangent: bool
+) -> jax.Array:
+    """Take a Newton step with the leaf's solver for sigma I - J at the stage state."""
+    at = stage.known + stage.gamma * z
+    residual = stage.of_differential(z) - stage.h * f(at, stage.t).value
+    jacobian = linear.jac(at, stage.t).value
+    if tangent:
+        # Keep the primal unchanged and differentiate only the residual.
+        residual = residual - lax.stop_gradient(residual)
+        jacobian = lax.stop_gradient(jacobian)
+    factors, _ = linear.factor(jacobian, stage.sigma)
+    return z - linear.solve(factors, stage.sigma * residual)
 
 
-def _with_exact_tangent(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Array:
-    """Return `z` with the derivatives of the equation's solution, linearized at `z`.
+def _with_exact_tangent(
+    f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array
+) -> jax.Array:
+    """Differentiate the stage equation at z, ignoring the iteration that led to z."""
+    return _correction(f, linear, stage, lax.stop_gradient(z), tangent=True)
 
-    Those of the iteration that led to `z` are not what the adjoint transposes.
-    """
-    z = lax.stop_gradient(z)
-    residual = _residual(f, stage, z)
-    matrix = jax.jacfwd(partial(_residual, f, stage))(z)
-    # The right-hand side is zero in value, so `z` is returned unchanged.
-    return z - jnp.linalg.solve(lax.stop_gradient(matrix), residual - lax.stop_gradient(residual))
+
+def _accurate(solver: LinearSolver) -> LinearSolver:
+    """Keep the storage, but solve corrections independently of the leaf's accuracy."""
+    if isinstance(solver, LeafGMRES):
+        # A loose solve may also have a short restart or a small iteration budget.
+        tight = replace(
+            solver,
+            solvers=tuple(
+                replace(
+                    own,
+                    rtol=1e-9,
+                    restart=max(LEAF_RESTART, own.restart or 0),
+                    maxiter=max(LEAF_ITERATIONS, own.maxiter or 0),
+                )
+                for own in solver.solvers
+            ),
+        )
+        # One residual correction squares the relative error without asking GMRES
+        # to meet a true residual below the rounding error of the product.
+        return Refined(tight, solver.layout, sweeps=1)
+    if isinstance(solver, (DecoupledSolver, Reordered)):
+        return replace(solver, solver=_accurate(solver.solver))
+    if isinstance(solver, (SinglePrecisionBlockLU, Refined)):
+        return BlockLU()
+    return solver
 
 
 def _with_exact_tangent_of_solve(
-    product: Callable[[jax.Array], jax.Array], b: jax.Array, x: jax.Array
+    layout: BlockLayout | DecoupledLayout,
+    solver: LinearSolver,
+    matrix: jax.Array,
+    b: jax.Array,
+    x: jax.Array,
 ) -> jax.Array:
-    """Return `x` with the derivatives of the exact solution of a linear system, at `x`."""
-    x = lax.stop_gradient(x)
-    residual = b - product(x)
-    matrix = jax.jacfwd(product)(x)
-    return x + jnp.linalg.solve(lax.stop_gradient(matrix), residual - lax.stop_gradient(residual))
+    """Keep x and solve A dx = db - dA x without differentiating the iteration."""
+
+    @jax.custom_jvp
+    def solution(matrix: jax.Array, b: jax.Array, x: jax.Array) -> jax.Array:
+        return x
+
+    @solution.defjvp
+    def tangent(
+        primals: tuple[jax.Array, ...], tangents: tuple[jax.Array, ...]
+    ) -> tuple[jax.Array, jax.Array]:
+        matrix, _, x = primals
+        change, db, _ = tangents
+        accurate = _accurate(solver)
+        factors, _ = accurate.factor(matrix)
+        return x, accurate.solve(factors, db - product(layout, change, x))
+
+    return solution(matrix, b, lax.stop_gradient(x))
 
 
-def _solved_to_rounding(f: RightHandSide, stage: Stage, z: jax.Array) -> jax.Array:
-    """Return the solution of a stage's equation, from the end `z` of its iteration.
+def _solved_to_rounding(
+    f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array
+) -> jax.Array:
+    """Refine the stage solution with a fresh Jacobian at each Newton step."""
 
-    Each of these Newton steps has its own matrix, so the error is squared every time.
-    """
+    linear = replace(linear, solver=_accurate(linear.solver))
 
     def improved(_: int, z: jax.Array) -> jax.Array:
-        matrix = jax.jacfwd(partial(_residual, f, stage))(z)
-        return z - jnp.linalg.solve(matrix, _residual(f, stage, z))
+        return _correction(f, linear, stage, z, tangent=False)
 
     return lax.fori_loop(0, _NEWTON_STEPS, improved, z)
 

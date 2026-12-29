@@ -18,6 +18,7 @@ from solver_checks import (
     grows_in_proportion,
     operations,
     same_in_lanes_and_loops,
+    seconds,
     solutions,
 )
 
@@ -160,3 +161,18 @@ def test_the_work_grows_as_the_cells_do(rng):
         return elements(solver, layout.shape, layout.positions.size)
 
     assert grows_in_proportion(count, 100)
+
+
+@pytest.mark.solver_timing
+def test_the_time_grows_as_the_cells_do(rng):
+    pattern, order = pattern_of(12, rng), list(range(12))
+
+    def time_of(cells):
+        layout, solver, whole = made(12, cells, rng, pattern, order)
+        return seconds(solver, store(layout, whole), np.ones(12 * cells))
+
+    # 16 times the cells. A cost that grew with their square would take 256 times as long.
+    # The factor 3 is for a busy machine.
+    small, middle, large = (time_of(cells) for cells in (1000, 4000, 16000))
+    assert middle < 3 * 4 * small
+    assert large < 3 * 16 * small

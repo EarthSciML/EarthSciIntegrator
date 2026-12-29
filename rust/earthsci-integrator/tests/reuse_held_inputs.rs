@@ -49,13 +49,14 @@ fn run_at(
                     "args": [ix("c"), {"op": "+", "args": [1, by]}]}))}
             ]
         }},
-        "solver": {"time_span": {"start": 0, "end": 2}}
+        "solver": {"time_span": {"start": 0, "end": 0.05}}
     });
     let mut config = json!({
         "esm_integrator": "0.1.0",
         "model": "model.esm",
         "operators": {"decay": {"select": {"components": "Box"}}},
-        "step": {"dt": 1},
+        // Two short outer steps still exercise many adaptive trials per group.
+        "step": {"dt": 0.025},
         "schedule": {"sequence": [{
             "id": "groups",
             "subcycle": {"leaf": "decay", "alg": "ROS2", "dt": "step", "linsolve": "dense_lu",

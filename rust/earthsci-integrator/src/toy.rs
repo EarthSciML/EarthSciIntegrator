@@ -43,6 +43,10 @@ pub struct ToyProblem<T: Scalar> {
     /// A plan's observed step limits (spec/plan.md §6.8, D132): each limit
     /// document's evaluator, by the observed's name; empty for the toys.
     pub limits: std::collections::BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
+    /// A plan's named absolute tolerances (spec/plan.md §6.8): each
+    /// `abstol` document's evaluator, by the value's name; empty for the
+    /// toys.
+    pub abstols: std::collections::BTreeMap<String, Arc<dyn crate::algebraic::FrozenEval>>,
     /// A plan's switching documents (spec/plan.md §6.10, D212): each
     /// subcycle's with `tolerance.locate`, by its node id; empty for the
     /// toys.
@@ -94,6 +98,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             extents: Default::default(),
             algebraic: Default::default(),
             limits: Default::default(),
+            abstols: Default::default(),
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
@@ -116,6 +121,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 extents: Default::default(),
                 algebraic: Default::default(),
                 limits: Default::default(),
+                abstols: Default::default(),
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
@@ -137,6 +143,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             extents: Default::default(),
             algebraic: Default::default(),
             limits: Default::default(),
+            abstols: Default::default(),
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),
@@ -177,6 +184,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 extents: Default::default(),
                 algebraic: Default::default(),
                 limits: Default::default(),
+                abstols: Default::default(),
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
@@ -213,6 +221,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
                 extents: Default::default(),
                 algebraic: Default::default(),
                 limits: Default::default(),
+                abstols: Default::default(),
                 switching: Default::default(),
                 handed: Default::default(),
                 shapes: Default::default(),
@@ -234,6 +243,7 @@ pub fn toy_problem<T: Scalar>(model: &str) -> Result<ToyProblem<T>, Error> {
             extents: Default::default(),
             algebraic: Default::default(),
             limits: Default::default(),
+            abstols: Default::default(),
             switching: Default::default(),
             handed: Default::default(),
             shapes: Default::default(),

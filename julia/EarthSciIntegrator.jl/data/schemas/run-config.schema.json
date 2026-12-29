@@ -97,6 +97,20 @@
       "description": "Never an operator name or node id: 'auto' is the planner's-choice value, and 'default' is the fallback key of precision (spec/run-config.md §2.1).",
       "enum": ["auto", "default"]
     },
+    "abstol": {
+      "description": "An absolute tolerance: a positive number, the name of a parameter or observed whose axes are axes of the state, or an object keyed by state whose values are either (spec/run-config.md §4.2).",
+      "oneOf": [
+        {"$ref": "#/$defs/positiveNumber"},
+        {"$ref": "#/$defs/qualifiedName"},
+        {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/qualifiedName"},
+          "additionalProperties": {
+            "oneOf": [{"$ref": "#/$defs/positiveNumber"}, {"$ref": "#/$defs/qualifiedName"}]
+          }
+        }
+      ]
+    },
     "qualifiedName": {
       "description": "A model variable, parameter or observed, namespaced by component path with dots (e.g. ssa.nuH).",
       "type": "string",
@@ -383,16 +397,8 @@
           "additionalProperties": false,
           "properties": {
             "reltol": {"$ref": "#/$defs/positiveNumber"},
-            "abstol": {
-              "oneOf": [
-                {"$ref": "#/$defs/positiveNumber"},
-                {
-                  "type": "object", "minProperties": 1,
-                  "propertyNames": {"$ref": "#/$defs/qualifiedName"},
-                  "additionalProperties": {"$ref": "#/$defs/positiveNumber"}
-                }
-              ]
-            },
+            "abstol": {"$ref": "#/$defs/abstol"},
+            "abstol_dims": {"description": "Written by the planner (spec/plan.md §7.1): each state whose absolute tolerance is a named model value to the 1-based positions of the value's index sets in its shape.", "type": "object", "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 1}}},
             "hold": {
               "description": "Observeds held over each step-doubling trial: every leaf of the child that reads one holds it, as a freeze entry, at its value at the start of the leaf's first step in the trial, through the whole substep and both halves (spec/run-config.md §4.8, spec/methods.md §18.3, D209).",
               "type": "array", "minItems": 1, "uniqueItems": true,
@@ -406,6 +412,10 @@
             "reuse_jacobian": {
               "description": "true: the child's Rosenbrock leaves, which must use W-methods (ROS2), form their Jacobian once per start point of the step-doubling trials and reuse it for every step from that point: the trial's whole substep and first half, and the retries after a rejection (D219). \"trial\": every step of a trial, its halves and a location's iterates included, uses the Jacobian of the trial's start, and each second half takes its first half's factorization (D273). spec/run-config.md §4.8, spec/methods.md §18.3.",
               "oneOf": [{"type": "boolean"}, {"const": "trial"}]
+            },
+            "first_step": {
+              "description": "The size of an invocation's first pair of substeps, at most what the limits and the interval allow; without it the size is estimated (spec/run-config.md §4.8, spec/methods.md §18.3).",
+              "$ref": "#/$defs/literalDuration"
             },
             "switching": {
               "description": "Written by the planner (spec/plan.md §6.10, §7.1, D212): the located regime of each switching function of the subcycle's switching document, in its order.",
@@ -763,16 +773,8 @@
       "additionalProperties": false,
       "properties": {
         "reltol": {"$ref": "#/$defs/positiveNumber"},
-        "abstol": {
-          "oneOf": [
-            {"$ref": "#/$defs/positiveNumber"},
-            {
-              "type": "object", "minProperties": 1,
-              "propertyNames": {"$ref": "#/$defs/qualifiedName"},
-              "additionalProperties": {"$ref": "#/$defs/positiveNumber"}
-            }
-          ]
-        },
+        "abstol": {"$ref": "#/$defs/abstol"},
+        "abstol_dims": {"description": "Written by the planner (spec/plan.md §7.1): each state whose absolute tolerance is a named model value to the 1-based positions of the value's index sets in its shape.", "type": "object", "propertyNames": {"$ref": "#/$defs/qualifiedName"}, "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 1}}},
         "dt0": {"$ref": "#/$defs/duration"},
         "dtmin": {"$ref": "#/$defs/duration"},
         "dtmax": {"$ref": "#/$defs/duration"},

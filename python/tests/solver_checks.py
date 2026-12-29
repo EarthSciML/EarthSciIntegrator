@@ -5,6 +5,7 @@ puts it into the solver's storage. A right-hand side is indexed (row, cell).
 """
 
 import math
+import time
 
 import jax
 import numpy as np
@@ -78,6 +79,18 @@ def operations(solver, shape, size):
     matrix, b = (jax.ShapeDtypeStruct(s, np.float64) for s in (shape, (size,)))
     program = jax.jit(solve_both, static_argnums=0).lower(solver, matrix, b)
     return program.as_text().count(" = ")
+
+
+def seconds(solver, matrix, b):
+    """Return the shortest of a few times to factor and solve, without the compilation."""
+    program = jax.jit(solve_both, static_argnums=0)
+    jax.block_until_ready(program(solver, matrix, b))
+    times = []
+    for _ in range(7):
+        start = time.perf_counter()
+        jax.block_until_ready(program(solver, matrix, b))
+        times.append(time.perf_counter() - start)
+    return min(times)
 
 
 def elements(solver, shape, size):
