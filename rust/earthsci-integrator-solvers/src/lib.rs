@@ -50,6 +50,7 @@ pub mod rosenbrock;
 pub mod scalar;
 mod sparse_block;
 pub mod static_block;
+pub mod static_lanes;
 pub mod tableau;
 
 pub use scalar::Scalar;

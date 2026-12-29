@@ -10,7 +10,8 @@
 //! no switching surfaces, frozen operators, integrand, DAE or `dt_scope`
 //! units, invoked with no interior stops, no replay, no recorded stages and
 //! no trial Jacobian reuse. The step's stage algebra and linear solves are
-//! [`Rosenbrock`]'s own phase functions, the ones its scalar `step` calls;
+//! [`Rosenbrock`]'s own phase functions, the ones its scalar `step` calls
+//! (`static_block_lu` runs over all lanes at once, with the same results);
 //! the attempt checks and the controller's decision are the shared
 //! functions of the scalar loop ([`LeafSpec::attempt_refusal`],
 //! [`LeafSpec::decide`], [`LeafSpec::proposal_base`]). So each lane's
@@ -19,7 +20,7 @@
 //! [`Rosenbrock`]: earthsci_integrator_solvers::rosenbrock::Rosenbrock
 
 use super::*;
-use earthsci_integrator_solvers::ros_lanes::RosLanes;
+use earthsci_integrator_solvers::ros_lanes::{RosLanes, StaticLanes};
 
 /// What a lane does next ([`LaneLeaf::next`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,9 @@ pub(crate) struct LaneLeaf<'a, T: Scalar> {
     has_ft: bool,
     /// The current attempt's outcome, set by the kernel.
     outcome: Option<RosOutcome>,
+    /// Whether the workspace holds `J(u_n, t_n)` of the step to attempt: the
+    /// attempt before it was rejected ([`LeafSpec::keeps_jacobian`]).
+    jac_kept: bool,
 }
 
 /// The fields of a [`LeafCall`] one invocation keeps.
@@ -109,6 +113,14 @@ impl CallArgs {
 }
 
 impl<T: Scalar> LeafSpec<T> {
+    /// Whether an attempt after a rejection takes the rejected attempt's
+    /// `J(u_n, t_n)` (spec/methods.md §4.2): the state, the time, the held
+    /// inputs and the forcing at the step's start are the same, and so are
+    /// the parameters unless one is bound to the attempt's own size.
+    pub(crate) fn keeps_jacobian(&self) -> bool {
+        !self.binds.iter().any(|b| b.1 == BindKind::Leaf)
+    }
+
     /// Why this leaf cannot run as a lane of a lock-step batch (D232), or
     /// `None` when it can: see [`LaneLeaf`].
     pub(crate) fn lockstep_refusal(&self) -> Option<String> {
@@ -243,6 +255,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             cur: None,
             has_ft: false,
             outcome: None,
+            jac_kept: false,
         };
         lane.start();
         Ok(lane)
@@ -380,6 +393,13 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
             .expect("a Rosenbrock lane's workspace")
     }
 
+    fn ros_ref(&self) -> &RosWork<T> {
+        match self.lw.as_ref().map(|lw| &lw.m) {
+            Some(MethodWork::Ros(w)) => w,
+            _ => unreachable!("a Rosenbrock lane's workspace"),
+        }
+    }
+
     /// The attempt's parameters, its forcing step and its held inputs
     /// (`take`'s start): one evaluation of the batch.
     pub(crate) fn freeze(&mut self) {
@@ -456,8 +476,12 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
     pub(crate) fn factor(&mut self) -> bool {
         let h = self.cur().h;
         let m = self.m;
-        crate::profile::count(&self.leaf.id, crate::profile::Counter::Factorizations, 1);
+        self.count_factorization();
         m.factor_formed(self.ros(), h).is_some()
+    }
+
+    fn count_factorization(&self) {
+        crate::profile::count(&self.leaf.id, crate::profile::Counter::Factorizations, 1);
     }
 
     /// `U_0 = u_n`.
@@ -520,6 +544,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         match leaf.decide(ctrl, cs, e, singular, false, violation, c.h) {
             Decided::Reject(hn) => {
                 self.out.rejected += 1;
+                self.jac_kept = leaf.keeps_jacobian();
                 self.hctrl = hn;
                 self.prev_accepted = false;
                 return;
@@ -554,6 +579,7 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         self.accept(step);
         self.held.borrow_mut().commit();
         self.prev_accepted = true;
+        self.jac_kept = false;
         self.t = c.tnew;
     }
 
@@ -579,9 +605,13 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
 /// The host's lock-step execution of a Rosenbrock attempt over a batch of
 /// [`LaneLeaf`]s (D232): each evaluation is one round of the batch
 /// ([`crate::lanes::round`]), every lane's evaluation at its cells served
-/// together in lane-program calls; the algebra is each lane's own.
+/// together in lane-program calls. The algebra is each lane's own, but for the
+/// factorizations and solves of `static_block_lu`, which run over all lanes
+/// together ([`StaticLanes`]) with each lane's bits.
 pub(crate) struct HostLanes<'l, 'a, T: Scalar> {
     pub lanes: &'l mut [Option<LaneLeaf<'a, T>>],
+    /// The lanes' factors when `static_block_lu` serves them together.
+    pub factors: &'l mut StaticLanes<T>,
     /// Enters lane `l`'s cell scope for the duration of its evaluations.
     pub scope: &'l dyn Fn(usize) -> crate::planned::CellScope,
 }
@@ -618,9 +648,27 @@ impl<T: Scalar> RosLanes for HostLanes<'_, '_, T> {
         }
     }
     fn jac(&mut self, ls: &[usize]) {
-        self.round(ls, LaneLeaf::jac);
+        // A step attempted again after a rejection starts at the same state.
+        let ls: Vec<usize> = ls
+            .iter()
+            .copied()
+            .filter(|&l| !self.lane(l).jac_kept)
+            .collect();
+        if !ls.is_empty() {
+            self.round(&ls, LaneLeaf::jac);
+        }
     }
     fn factor(&mut self, ls: &[usize]) -> Vec<bool> {
+        let m = self.lane(ls[0]).m;
+        let works = ls.iter().map(|&l| {
+            let lane = self.lanes[l].as_ref().expect("an active lane");
+            (l, lane.ros_ref(), lane.cur().h)
+        });
+        if let Some(ok) = self.factors.factor(m, works) {
+            let ok = ok.to_vec();
+            ls.iter().for_each(|&l| self.lane(l).count_factorization());
+            return ok;
+        }
         ls.iter().map(|&l| self.lane(l).factor()).collect()
     }
     fn singular(&mut self, ls: &[usize]) {
@@ -655,6 +703,17 @@ impl<T: Scalar> RosLanes for HostLanes<'_, '_, T> {
         }
     }
     fn stage_solve(&mut self, ls: &[usize], i: usize) {
+        let m = self.lane(ls[0]).m;
+        let mut next = ls.iter().copied().peekable();
+        let works = self.lanes.iter_mut().enumerate().filter_map(|(l, lane)| {
+            next.next_if_eq(&l)?;
+            let lane = lane.as_mut().expect("an active lane");
+            let (h, has_ft) = (lane.cur().h, lane.has_ft);
+            Some((l, lane.ros(), h, has_ft))
+        });
+        if self.factors.stage_solve(m, i, works) {
+            return;
+        }
         for &l in ls {
             self.lane(l).stage_solve(i);
         }

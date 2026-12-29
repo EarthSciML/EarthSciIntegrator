@@ -146,7 +146,11 @@ jobs:
         run: |
           julia --project=julia/EarthSciIntegrator.jl -e '
             using Pkg
-            include("tools/julia-ast.jl")
+            # Defer Pkg.add precompilation to Pkg.test, which builds
+            # EarthSciAST again with the test environment and flags.
+            withenv("JULIA_PKG_PRECOMPILE_AUTO" => "0") do
+                include("tools/julia-ast.jl")
+            end
             @info "Julia runner CPU" Sys.CPU_NAME
             if ENV["JULIA_CI_REGISTRY"] == "cached"
                 @info "Resolving against the registry from the matching main CI depot"
@@ -199,7 +203,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - name: Validate the Rust API examples manifest
+        run: cargo metadata --manifest-path docs/api/examples/rust/Cargo.toml --no-deps --format-version 1 > /dev/null
       # rustfmt and clippy run in lint.yml, on a pinned toolchain.
+      - name: Validate the standalone Rust API examples manifest
+        run: cargo metadata --manifest-path docs/api/examples/rust/Cargo.toml --no-deps --format-version 1 > /dev/null
       - name: Check that the planner and earthsci-ast share jsonschema
         run: |
           cargo tree --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --prefix none |

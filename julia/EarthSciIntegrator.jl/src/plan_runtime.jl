@@ -1761,7 +1761,7 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     unscattered_reads::Vector{Int}
     restricted_jacobian::Bool
     # A `block_diagonal` `structure.block`'s variables in its elimination
-    # order (`ordering`), else empty: `static_block_lu` eliminates a leaf's
+    # order (that of its `vars`), else empty: `static_block_lu` eliminates a leaf's
     # blocks in it (D246).
     block_order::Vector{String}
     # Point indices grouped by row in band order, built at first
@@ -4480,11 +4480,10 @@ function planned_operator(
     )
 end
 
-"""A `block_diagonal` `structure.block`'s variables in its elimination order (`ordering`, 1-based positions in `vars`), else none (D246)."""
+"""A `block_diagonal` `structure.block`'s variables in its elimination order, that of its `vars` (spec/plan.md §5.4), else none (D246)."""
 function _block_order(entry)
     _blockable(entry) || return String[]
-    b = entry["structure"]["block"]
-    return String[String(b["vars"][k]) for k in b["ordering"]]
+    return String.(entry["structure"]["block"]["vars"])
 end
 
 function scatter_points(j, bands, bandpts, L, name)
