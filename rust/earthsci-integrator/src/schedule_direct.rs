@@ -184,18 +184,25 @@ impl<T: Scalar> Lanes<'_, '_, T> {
         };
         self.lanes[l].handed = handed;
         self.lanes[l].runs += 1;
-        SERVED.set(SERVED.get() + take_taken());
-        let repeated = take_repeated() > 0;
-        match take_broken() {
-            Some(e) => Err(Error::Run(e)),
-            None => match from.iter().find_map(|d| d.failure(k)) {
-                Some(e) if r.is_ok() && !repeated => Err(Error::Run(format!(
-                    "a document's evaluation failed in a call shared by groups ({e}) and the group's node run did not evaluate it"
-                ))),
-                _ => r,
-            },
-        }
+        shared_fault(from, k, r.is_ok()).map_or(r, Err)
     }
+}
+
+/// The error of a node run, of lane `k` of the results `from`, whose shared
+/// call was at fault: an evaluation that failed there and not alone, or one
+/// that failed there and that the run, which is `ok`, did not evaluate.
+pub(in crate::schedule) fn shared_fault(from: &[WideResults], k: usize, ok: bool) -> Option<Error> {
+    SERVED.set(SERVED.get() + take_taken());
+    let repeated = take_repeated() > 0;
+    if let Some(e) = take_broken() {
+        return Some(Error::Run(e));
+    }
+    let e = from.iter().find_map(|d| d.failure(k))?;
+    (ok && !repeated).then(|| {
+        Error::Run(format!(
+            "a document's evaluation failed in a call shared by groups ({e}) and the group's node run did not evaluate it"
+        ))
+    })
 }
 
 thread_local! {
@@ -288,6 +295,19 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
         .map(Pos::Lead)
         .chain(std::iter::once(Pos::Limits))
         .chain((after..len).map(Pos::Rest))
+        .collect();
+    // The width of a relaxation's masked calls, per child: the cells of all
+    // the batch's groups, those that ended or never pause included.
+    let relax_widths: Vec<Option<usize>> = (0..len)
+        .map(|i| {
+            let cells = |&(_, g): &(usize, usize)| {
+                let SNode::Solve { idx, .. } = &child_of(g).0[i] else {
+                    return None;
+                };
+                Some(sched.solves[*idx].info.relax_cells.as_ref()?.0.n_cells())
+            };
+            (!compact).then(|| batch.iter().filter_map(cells).sum())
+        })
         .collect();
     // The spans that open at a child's entry and are evaluated at the
     // group's cells.
@@ -450,19 +470,7 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                     let mut jobs: Vec<_> = (run.execs.iter_mut())
                         .filter_map(|ex| ex.started.as_mut()?.job())
                         .collect();
-                    // Include groups that ended or finished without pausing.
-                    let width = (!compact).then(|| {
-                        batch
-                            .iter()
-                            .filter_map(|&(_, g)| {
-                                let SNode::Solve { idx, .. } = &child_of(g).0[i] else {
-                                    unreachable!("the groups' children are alike");
-                                };
-                                Some(sched.solves[*idx].info.relax_cells.as_ref()?.0.n_cells())
-                            })
-                            .sum()
-                    });
-                    crate::algebraic::relax_lanes(&mut jobs, width);
+                    crate::algebraic::relax_lanes(&mut jobs, relax_widths[i]);
                 }
             }
             let docs = match &children[i] {

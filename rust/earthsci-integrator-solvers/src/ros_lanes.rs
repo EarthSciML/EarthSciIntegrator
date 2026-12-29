@@ -140,6 +140,11 @@ impl<T: Scalar> StaticLanes<T> {
         Some(lu.ok())
     }
 
+    /// The lanes' next factorizations are their own.
+    pub fn leave(&mut self) {
+        self.serves = false;
+    }
+
     /// Stage `i`'s solve ([`Rosenbrock::stage_solve`]) of lanes the last
     /// [`StaticLanes::factor`] served and found regular: `works` gives each
     /// lane's index, workspace, `h` and whether it formed `f_t`, the indices

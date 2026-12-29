@@ -46,6 +46,7 @@ pub mod split;
 pub mod switching;
 pub mod tape;
 pub mod toy;
+mod trials;
 pub mod xla_step;
 
 pub use earthsci_integrator_solvers::Scalar;
