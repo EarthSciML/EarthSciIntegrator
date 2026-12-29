@@ -290,8 +290,12 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
     redecide = sw !== nothing && has_frozen(leaf.ops)
     # Only a leaf binding or an `every` firing can change an ordinary
     # frozen sum between trials. Held inputs still refresh on each trial.
-    refresh_trial = held || (redecide && (leaf_bound ||
-        any(op -> op isa FrozenTendency && any(!isnothing, op.every), leaf.ops.ops)))
+    refresh_trial = held || (
+        redecide && (
+            leaf_bound ||
+                any(op -> op isa FrozenTendency && any(!isnothing, op.every), leaf.ops.ops)
+        )
+    )
     # A located crossing (§16.6): the step's start and the bracket (lo, hi]
     # of sizes its first crossing lies in.
     event = nothing
