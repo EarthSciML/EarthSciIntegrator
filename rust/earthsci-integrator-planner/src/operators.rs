@@ -73,7 +73,7 @@ pub(crate) fn strings(v: Option<&Value>) -> Option<Vec<&str>> {
 }
 
 /// A component `c` in a selector covers a component `p` (§5.1.2).
-fn covers(c: &str, p: &str) -> bool {
+pub(crate) fn covers(c: &str, p: &str) -> bool {
     p == c || (p.starts_with(c) && p[c.len()..].starts_with('.'))
 }
 
@@ -257,7 +257,8 @@ pub fn maps(rc: &RunConfig, info: &ModelInfo) -> Result<BTreeMap<String, Value>>
                     format!("map source {src} is not a name of the flattened model"),
                 ));
             }
-            if !info.is_observed(src) {
+            // §7.8: a value of the cells is an observed there.
+            if !info.is_observed(src) && !info.of_cells.contains(src) {
                 return Err(refuse(
                     codes::NAME_WRONG_KIND,
                     at,

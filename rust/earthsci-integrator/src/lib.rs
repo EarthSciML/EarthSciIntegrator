@@ -16,6 +16,7 @@
 pub mod abstol;
 pub mod adjoint;
 pub mod algebraic;
+mod applied;
 #[cfg(all(feature = "esio", not(target_arch = "wasm32")))]
 pub mod cell_file;
 pub(crate) mod clock;

@@ -32,11 +32,13 @@ fn column() -> Value {
             "variables": {
                 "a": lev("unknown"), "b": lev("unknown"), "T": lev("parameter"),
                 "a_in": lev("parameter"), "a_set": {"type": "unknown", "shape": ["lev"]},
-                "warm": {"type": "unknown", "shape": ["lev"]}
+                "warm": {"type": "unknown", "shape": ["lev"]},
+                "twice": {"type": "unknown", "shape": ["lev"]}
             },
             "equations": [
                 eq(json!("a_set"), times(json!(1.0), json!("a_in"))),
                 eq(json!("warm"), times(json!(2.0), json!("T"))),
+                eq(json!("twice"), times(json!(2.0), json!("a"))),
                 eq(d("a"), times(json!(-1.0), times(json!("T"), json!("a")))),
                 eq(d("b"), times(json!("T"), json!("a")))
             ]
@@ -167,97 +169,6 @@ fn the_cells_documents_do_not_depend_on_the_field() {
     assert_eq!(of_cell(&files("size-9", &host(9), &run_config()).1), small);
 }
 
-/// The host reads `Column.warm`, which follows the parameter `Wind.h`.
-fn reads_a_parameter_of_the_host() -> Value {
-    let mut doc = host(2);
-    let wind = &mut doc["models"]["Wind"];
-    wind["variables"]["h"] = json!({"type": "parameter", "default": 3.0});
-    wind["variables"]["h_of"] = json!({"type": "unknown", "shape": GRID});
-    let field = json!({
-        "op": "faq", "args": [], "output_idx": ["i", "k"], "expr": "h",
-        "ranges": {"i": {"from": "x"}, "k": {"from": "lev"}}
-    });
-    let equations = wind["equations"].as_array_mut().unwrap();
-    equations.push(eq(json!("h_of"), field));
-    equations.push(eq(d("s"), times(json!(-1.0), json!("s"))));
-    equations.push(eq(json!("s_out"), times(json!(2.0), json!("s"))));
-    wind["variables"]["s"] = json!({"type": "unknown", "default": 1.0});
-    wind["variables"]["s_out"] = json!({"type": "unknown"});
-    doc["coupling"][0]["from"] = json!("Wind.h_of");
-    doc["coupling"][2]["from"] = json!("Column.warm");
-    doc
-}
-
-/// Makes the host set `Wind.h` in a run config.
-type SetIn = fn(&mut Value, Value);
-
-/// The value is taken once, so a node of the host that sets the parameter
-/// would not see it with the value it sets.
-#[test]
-fn a_value_of_the_cells_with_a_parameter_that_a_node_sets_is_refused() {
-    let doc = reads_a_parameter_of_the_host();
-    files("own-value", &doc, &run_config());
-    let set = json!({"Wind.h": "node"});
-    let cases: [(&str, SetIn); 7] = [
-        ("node", |rc, set| {
-            rc["schedule"]["sequence"][0]["bind_dt"] = set;
-        }),
-        ("nested-node", |rc, set| {
-            let mut wind = leaf("wind");
-            wind["bind_dt"] = set;
-            rc["schedule"]["sequence"][0] = json!({"subcycle": wind, "n": 2});
-        }),
-        ("operator", |rc, set| {
-            rc["operators"]["wind"]["bind_dt"] = set;
-        }),
-        ("map-operator", |rc, set| {
-            rc["operators"]["back"]["bind_dt"] = set;
-        }),
-        ("map-target", |rc, _| {
-            rc["operators"]["back"]["map"]["Wind.h"] = json!("Wind.s_out");
-        }),
-        ("uses-increment", |rc, _| {
-            let sequence = rc["schedule"]["sequence"].as_array_mut().unwrap();
-            sequence[0]["id"] = json!("w");
-            let mut wind = leaf("wind");
-            wind["uses_increment"] = json!([{"from": "w", "states": {"Wind.h": "Wind.s"}}]);
-            sequence.insert(1, wind);
-        }),
-        ("scale-param", |rc, _| {
-            rc["schedule"]["sequence"][0] = json!({
-                "solve": "wind", "unknowns": ["Wind.s"],
-                "method": {
-                    "newton": {}, "converged": {"residual": 1e-12}, "maxiter": 10,
-                    "recover": [{"scale_param": "Wind.h", "by": 2}]
-                }
-            });
-        }),
-    ];
-    for (case, change) in cases {
-        let mut rc = run_config();
-        change(&mut rc, set.clone());
-        let Err(e) = try_plan(case, &doc, &rc) else {
-            panic!("{case}: planned")
-        };
-        let e = e.to_string();
-        for part in [
-            codes::UNSUPPORTED_LIFT,
-            "\"/model\"",
-            "Column.warm",
-            "the parameter Wind.h",
-        ] {
-            assert!(e.contains(part), "{case}: {e}: no {part:?}");
-        }
-    }
-}
-
-/// `system` with the equations `equations`, composed onto the column.
-fn compose(doc: &mut Value, system: &str, variables: Value, equations: Value) {
-    doc["models"][system] = json!({"variables": variables, "equations": equations});
-    let coupling = doc["coupling"].as_array_mut().unwrap();
-    coupling.push(json!({"type": "operator_compose", "systems": ["Column", system]}));
-}
-
 /// One change to the document and the run config, with the pointer and part
 /// of the message of its refusal.
 type Refusal = (
@@ -269,38 +180,7 @@ type Refusal = (
 
 #[test]
 fn what_crosses_the_lift_otherwise_is_refused() {
-    let cases: [Refusal; 12] = [
-        (
-            "operator-on-every-state",
-            |doc, _| {
-                let sink = times(json!(-0.1), json!("_var"));
-                compose(doc, "Sink", json!({}), json!([eq(d("_var"), sink)]));
-            },
-            "/model",
-            "Sink, composed onto the states of Column",
-        ),
-        (
-            "operator-on-one-state",
-            |doc, _| {
-                let state = json!({"a": {"type": "unknown", "shape": GRID, "default": 1.0}});
-                let sink = times(json!(-0.1), json!("a"));
-                compose(doc, "Sink", state, json!([eq(d("a"), sink)]));
-                let coupling = doc["coupling"].as_array_mut().unwrap();
-                coupling.last_mut().unwrap()["translate"] = json!({"Column.a": "Sink.a"});
-            },
-            "/model",
-            "the equation of Column.a",
-        ),
-        (
-            "start-of-a-cell",
-            |doc, _| {
-                let ic = json!({"op": "ic", "args": ["Column.b"]});
-                let equations = doc["models"]["Wind"]["equations"].as_array_mut();
-                equations.unwrap().push(eq(ic, json!(0.5)));
-            },
-            "/model",
-            "gives Column.b, a state of a lifted component, its start value",
-        ),
+    let cases: [Refusal; 8] = [
         (
             "root",
             |_, rc| {
@@ -353,14 +233,6 @@ fn what_crosses_the_lift_otherwise_is_refused() {
             "binds no step size",
         ),
         (
-            "moving-output",
-            |doc, _| {
-                doc["coupling"][2]["from"] = json!("Column.warm");
-            },
-            "/model",
-            "follows the state Wind.T",
-        ),
-        (
             "start-reads-cell",
             |doc, _| {
                 let ic = eq(
@@ -399,6 +271,288 @@ fn what_crosses_the_lift_otherwise_is_refused() {
             assert!(e.contains(part), "{case}: {e}: no {part:?}");
         }
     }
+}
+
+/// [`host`] with a transport on `_var` composed onto the column.
+fn transported(size: usize) -> Value {
+    let mut doc = host(size);
+    let at = |i: Value| json!({"op": "index", "args": ["_var", i, "k"]});
+    let west = json!({"op": "max", "args": [{"op": "-", "args": ["i", 1]}, 1]});
+    doc["models"]["Transport"] = json!({
+        "variables": {"u": {"type": "parameter", "default": 0.5}},
+        "equations": [eq(d("_var"), json!({
+            "op": "faq", "args": ["_var", "u"], "output_idx": ["i", "k"],
+            "ranges": {"i": {"from": "x"}, "k": {"from": "lev"}},
+            "expr": times(json!("u"), json!({"op": "-", "args": [at(west), at(json!("i"))]}))
+        }))]
+    });
+    doc["coupling"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "operator_compose", "systems": ["Column", "Transport"]}));
+    doc
+}
+
+fn transported_run_config() -> Value {
+    let mut rc = run_config();
+    rc["operators"]["transport"] = json!({"select": {"components": ["Transport"]}});
+    rc["schedule"]["sequence"][0]["leaf"] = json!(["wind", "transport"]);
+    rc
+}
+
+/// The host's plan has the states a component of it adds terms to, and the
+/// cell's plan is the one without such terms.
+#[test]
+fn a_transport_shares_the_states_of_the_cell_with_the_host() {
+    let (plan, files_with) = files("shared", &transported(4), &transported_run_config());
+    let lift = &plan["lifts"][0];
+    assert_eq!(lift["shared_states"], json!(["Column.a", "Column.b"]));
+    // `Column.a` is a state of the host, so it is no value it is given.
+    assert_eq!(lift["outputs"], Value::Null);
+    let without = files("unshared", &host(4), &run_config());
+    assert_eq!(without.0["lifts"][0]["shared_states"], Value::Null);
+    for (name, bytes) in &without.1 {
+        if name.starts_with("derived/") && !name.starts_with("derived/host.") {
+            // The outputs document of the plan without a transport has no
+            // counterpart.
+            if name != "derived/lift.1.outputs.esm" {
+                assert!(files_with[name] == *bytes, "{name}");
+            }
+        }
+    }
+}
+
+/// An observed of the cell that reads the derivative of a state which the host
+/// also advances has no value: the plan leaves it out while nothing reads it.
+#[test]
+fn an_unread_derivative_of_a_shared_state_is_left_out() {
+    let mut cell = column();
+    let model = &mut cell["models"]["Column"];
+    model["variables"]["rate"] = json!({"type": "unknown", "shape": ["lev"]});
+    let equations = model["equations"].as_array_mut().unwrap();
+    equations.push(eq(json!("rate"), d("a")));
+    let planned = |rc: &Value| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("recorded-lift-host/left-out");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, v) in [
+            ("column.esm", &cell),
+            ("host.esm", &transported(4)),
+            ("run.json", rc),
+        ] {
+            std::fs::write(dir.join(name), v.to_string()).unwrap();
+        }
+        plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+    };
+    let files = planned(&transported_run_config()).unwrap().files().unwrap();
+    for (name, bytes) in &files {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains("Column.rate"),
+            "{name}"
+        );
+    }
+    let mut rc = transported_run_config();
+    rc["operators"]["seen"] = json!({"map": {"Wind.Q": "Column.rate"}});
+    let refusal = planned(&rc).map(|_| ()).unwrap_err().to_string();
+    assert!(refusal.contains("unsupported_lift"), "{refusal}");
+    assert!(
+        refusal.contains("reads the derivative of a state"),
+        "{refusal}"
+    );
+}
+
+/// The operator model has one set of documents, for the state that stands for
+/// the column's, and one operator of the run config with other terms too
+/// becomes two.
+#[test]
+fn an_operator_model_on_the_placeholder_is_planned_once() {
+    let mut rc = transported_run_config();
+    rc["operators"]["wind"]["select"]["components"] = json!(["Wind", "Transport"]);
+    rc["operators"].as_object_mut().unwrap().remove("transport");
+    rc["schedule"]["sequence"][0]["leaf"] = json!("wind");
+    let (plan, files) = files("held-once", &transported(4), &rc);
+    let host = &plan["lifts"][0]["host"];
+    let operators = host["operators"].as_object().unwrap();
+    let names: Vec<_> = operators.keys().filter(|n| *n != "back").collect();
+    assert_eq!(names, ["wind_1", "wind_2"]);
+    let entry = &host["operators"]["wind_1"];
+    let states = json!(["Column.a", "Column.b"]);
+    assert_eq!(
+        entry["applied"],
+        json!({"state": "Column_each.state", "states": states})
+    );
+    assert_eq!(entry["writes"], states);
+    assert_eq!(host["operators"]["wind_2"]["applied"], Value::Null);
+    assert_eq!(
+        host["schedule"]["sequence"][0]["leaf"],
+        json!(["wind_1", "wind_2"])
+    );
+    let documents: Vec<_> = files.keys().filter(|f| f.contains("wind_1")).collect();
+    assert_eq!(documents, ["derived/host.wind_1.rhs.esm"]);
+}
+
+#[test]
+fn what_would_read_a_shared_state_as_it_moves_is_refused() {
+    let cases: [Refusal; 6] = [
+        (
+            "shared-input",
+            |doc, _| {
+                doc["coupling"][0]["from"] = json!("Wind.from_a");
+                let wind = &mut doc["models"]["Wind"];
+                wind["variables"]["from_a"] = json!({"type": "unknown", "shape": GRID});
+                wind["equations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(eq(json!("from_a"), times(json!(2.0), json!("a_back"))));
+            },
+            "/model",
+            "follows Column.a, a state that the cells advance",
+        ),
+        (
+            "both-parts",
+            |_, rc| {
+                rc["operators"]["chem"]["select"]["components"] = json!(["Column", "Transport"]);
+            },
+            "/operators/chem",
+            "names both",
+        ),
+        (
+            "owner-on-the-other-side",
+            |doc, rc| {
+                doc["models"]["Extra"] = json!({
+                    "variables": {
+                        "T": {"type": "parameter", "shape": GRID, "default": 0.0},
+                        "x": {"type": "unknown", "shape": GRID}
+                    },
+                    "equations": [eq(json!("x"), times(json!(2.0), json!("T")))]
+                });
+                doc["coupling"].as_array_mut().unwrap().push(json!({
+                    "type": "variable_map", "from": "Wind.T", "to": "Extra.T",
+                    "transform": "param_to_var"
+                }));
+                rc["operators"]["chem"]["select"]["components"] = json!(["Column", "Extra"]);
+            },
+            "/operators/chem/select/components",
+            "names Extra, a component on the other side",
+        ),
+        (
+            "one-of-the-states",
+            |_, rc| {
+                rc["operators"]["transport"]["select"] = json!(
+                    {"components": ["Transport"], "variables": ["Column.a"]}
+                );
+            },
+            "/operators/transport",
+            "names both",
+        ),
+        (
+            "implicit-transport",
+            |_, rc| {
+                rc["schedule"]["sequence"][0]["alg"] = json!("Rosenbrock23");
+            },
+            "/operators/transport",
+            "needs its Jacobian",
+        ),
+        (
+            "column-onto-host",
+            |doc, _| {
+                doc["coupling"][3]["systems"] = json!(["Transport", "Column"]);
+            },
+            "/model",
+            "in this order",
+        ),
+    ];
+    for (case, change, pointer, message) in cases {
+        let (mut doc, mut rc) = (transported(2), transported_run_config());
+        change(&mut doc, &mut rc);
+        let e = match try_plan(case, &doc, &rc) {
+            Ok(_) => panic!("{case}: planned"),
+            Err(e) => e.to_string(),
+        };
+        for part in [codes::UNSUPPORTED_LIFT, pointer, message] {
+            assert!(e.contains(part), "{case}: {e}: no {part:?}");
+        }
+    }
+}
+
+/// Data that only an input of the cells reads is in the host's `forcing`, with
+/// any default that fits its shape (spec/plan.md §7.8).
+#[test]
+fn data_that_only_the_cells_take_is_listed_for_the_run() {
+    let fed = || {
+        let mut doc = host(2);
+        doc["data_sources"] = json!({"Field": {
+            "kind": "grid", "source": {"url_template": "field_{date:%Y%m%d}.nc"},
+            "temporal": {"start": "2016-01-01T00:00:00Z", "frequency": "PT1H",
+                "file_period": "P1D", "records_per_file": 24, "time_variable": "time"}
+        }});
+        doc["domain"] = json!({"temporal": {"reference_time": "2016-01-01T00:00:00Z"}});
+        let wind = &mut doc["models"]["Wind"];
+        wind["variables"]["F"] = json!({"type": "parameter", "default": 0.0,
+            "update": {"kind": "data", "source": "Field", "from": {"file_variable": "F"}}});
+        wind["variables"]["seen"] = json!({"type": "unknown", "shape": GRID});
+        let equations = wind["equations"].as_array_mut().unwrap();
+        equations.push(eq(json!("seen"), times(json!("F"), json!("T"))));
+        doc["coupling"][0]["from"] = json!("Wind.seen");
+        doc
+    };
+    let mut rc = run_config();
+    rc["step"]["hit"] = json!(["forcing_refresh"]);
+    let (plan, _) = files("data", &fed(), &rc);
+    let listed = &plan["lifts"][0]["host"]["forcing"];
+    assert_eq!(listed.as_object().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["Wind.F"]["cadence"], "discrete");
+    let refused = |doc: &Value, rc: &Value| match try_plan("data-refused", doc, rc) {
+        Ok(_) => panic!("planned"),
+        Err(e) => e.to_string(),
+    };
+    let e = refused(&fed(), &run_config());
+    assert!(e.contains(codes::FORCING_REFRESH_NOT_HIT), "{e}");
+    let mut doc = fed();
+    let f = doc["models"]["Wind"]["variables"]["F"]
+        .as_object_mut()
+        .unwrap();
+    f.remove("default");
+    let e = refused(&doc, &rc);
+    assert!(e.contains(codes::FORCING_WITHOUT_SCALE), "{e}");
+}
+
+/// A state that the host shares with the cells has a start in the host's
+/// documents, which build only with one.
+#[test]
+fn a_shared_state_without_a_start_has_one_in_the_documents_of_the_host() {
+    let mut cell = column();
+    let state = cell["models"]["Column"]["variables"]["a"].as_object_mut();
+    state.unwrap().remove("default");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("recorded-lift-host/no-start");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, v) in [
+        ("column.esm", &cell),
+        ("host.esm", &transported(4)),
+        ("run.json", &transported_run_config()),
+    ] {
+        std::fs::write(dir.join(name), v.to_string()).unwrap();
+    }
+    let planned = plan(&dir.join("run.json"), &Options::default(), &AstDiffBands);
+    let files = planned.unwrap().files().unwrap();
+    let mut hosts = 0;
+    let of_host = |n: &str| n.starts_with("derived/host.") && n.ends_with(".esm");
+    for (name, bytes) in files.iter().filter(|(n, _)| of_host(n)) {
+        let doc: Value = serde_json::from_slice(bytes).unwrap();
+        let a = &doc["models"]["Column"]["variables"]["a"];
+        if a["type"] != "unknown" {
+            continue;
+        }
+        hosts += 1;
+        assert_eq!(a["default"], json!(0.0), "{name}");
+        for (x, v) in doc["models"]["Column_each"]["variables"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(v["default"], json!(0.0), "{name}: {x}");
+        }
+    }
+    assert!(hosts > 0);
 }
 
 #[test]
