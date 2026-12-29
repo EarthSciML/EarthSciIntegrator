@@ -59,6 +59,7 @@ where = ["src"]
 earthsci_integrator = ["py.typed", "data/tableaus/*.json", "data/schemas/*.json"]
 
 [tool.pytest.ini_options]
+markers = ["solver_timing: measure solver scaling without concurrent pytest workers"]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 

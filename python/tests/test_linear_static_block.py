@@ -145,6 +145,7 @@ def test_the_program_does_not_grow_with_the_cells(rng):
     assert count(100) == count(1000)
 
 
+@pytest.mark.solver_timing
 def test_the_time_grows_as_the_cells_do(rng):
     pattern, order = pattern_of(12, rng), list(range(12))
 
