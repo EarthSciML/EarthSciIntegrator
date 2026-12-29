@@ -9256,7 +9256,7 @@ impl DocCells {
             &extra,
             cells,
             |u, p, _| {
-                let inputs = crate::lanes::Inputs::new(p.to_vec(), &fs);
+                let inputs = lanes.inputs(p, &fs);
                 out.extend(
                     cells
                         .chunks_exact(self.sets.len())
