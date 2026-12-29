@@ -267,6 +267,8 @@ fn a_cell_starts_from_the_values_set_for_it() {
     let plain = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
     let plain = plain.forward().unwrap();
     let mut spec = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
+    // Every cell in one chunk, against one cell at a time.
+    spec.set_chunk(X * Y);
     let values = json!({
         "Column.T": [1.5, 0.75, 1.25], "Column.flux": 0.375, "Column.mix": 0.25,
         "Column.start": 0.8, "Column.profile": [0.3, 0.1, 0.2]
@@ -333,7 +335,8 @@ fn forcing(k: usize, c: usize) -> [f64; 4] {
 fn empty_first_cell_does_not_hide_later_forcing() {
     let plan = load_lifted_plan_files::<f64>(&lifted_files("empty_steps"), &DataOptions::default())
         .unwrap();
-    let spec = LiftedSpec::new(plan, None).unwrap();
+    let mut spec = LiftedSpec::new(plan, None).unwrap();
+    spec.set_chunk(X * Y);
     let mut steps = json!(vec![vec![json!({}); spec.cells()]; spec.steps()]);
     assert!(spec.step_values(&steps).is_ok());
     steps[1][1] = json!({"Column.flux": 1});
