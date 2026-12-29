@@ -653,6 +653,37 @@ end
             end
         end
     end
+    @testset "later snaps in a grouped subcycle, which takes only its own observeds" begin
+        # The same with one group per salt, whose solves hold the observeds at
+        # their own elements alone. In each group cell 2 snaps on pass 1 and
+        # cell 3 on pass 3 (salt 1) or 4 (salt 2); cell 1 never snaps.
+        mktempdir() do dir
+            fixture = joinpath(PFIX, "box_relax_group")
+            model = JSON.parsefile(joinpath(fixture, "model.esm"))
+            model["index_sets"]["cell"]["size"] = 3
+            vars = model["models"]["Salt"]["variables"]
+            vars["T"]["default"] = [[10.0, 10.0], [1.0, 1.0], [1.0, 1.0]]
+            vars["K"]["default"] = [[4.0, 0.1], [2.0, 2.0], [2.0, 2.0]]
+            vars["E0"]["default"] = [[0.0, 0.0], [0.005, 0.005], [0.03, 0.3]]
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            rc = JSON.parsefile(joinpath(fixture, "grouped.run.json"))
+            rc["schedule"]["method"]["relax"]["group"] = ["cell", "salt"]
+            rc["schedule"] = Dict("subcycle" => rc["schedule"], "group" => ["salt"], "limits" => [Dict("max" => 1)])
+            path = joinpath(dir, "run.json")
+            write(path, JSON.json(rc))
+            out = joinpath(dir, "plan")
+            mkpath(out)
+            AR.write_plan(AR.plan(path), out)
+            run, pp = AR.build_plan_run(out)
+            subcycle = only(m for m in AR.allnodes(run.root) if m isa AR.GroupedSubcycleNode)
+            solves = [m for g in subcycle.children for m in AR.allnodes(g) if m isa AR.SolveNode]
+            @test length(solves) == 2
+            @test all(m -> all(at -> length(at) == 3, m.take[].at), solves)
+            AR.forward!(run; history = true)
+            @test isapprox(_end(run, pp, "Salt.E"), [6.0232220185800935, 0.0, 0.0, 9.933, 0.0, 0.0]; atol = 1.0e-12)
+            @test [r.iterations for r in run.tape.records if r isa AR.SolveRecord] == [9, 4]
+        end
+    end
     @testset "box_relax_last: last_pass (D221)" begin
         # Salt.W is the liquid L = T - E at the iterate each cell's last pass
         # started from: cell 2 snaps on its first pass, so its liquid is the
