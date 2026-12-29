@@ -205,6 +205,8 @@ pub(crate) enum Counter {
     Steps,
     /// Leaf: rejected steps.
     Rejected,
+    /// Leaf: of those, the ones whose `W` was singular.
+    Singular,
     /// Leaf or solve: Jacobians formed.
     Jacobians,
     /// Leaf: Jacobians taken from a kept one instead of formed (D219).
@@ -230,9 +232,10 @@ pub(crate) enum Counter {
 }
 
 impl Counter {
-    const ALL: [Counter; 13] = [
+    const ALL: [Counter; 14] = [
         Counter::Steps,
         Counter::Rejected,
+        Counter::Singular,
         Counter::Jacobians,
         Counter::JacobianReuses,
         Counter::Factorizations,
@@ -693,6 +696,7 @@ pub fn report() -> Value {
                     "invocations": s.invocations,
                     "steps": c(Counter::Steps),
                     "rejected": c(Counter::Rejected),
+                    "singular": c(Counter::Singular),
                     "jacobians": c(Counter::Jacobians),
                     "jacobian_reuses": c(Counter::JacobianReuses),
                     "factorizations": c(Counter::Factorizations),
@@ -938,6 +942,7 @@ pub fn format_table(r: &Value) -> String {
             "invocations",
             "steps",
             "rejected",
+            "singular",
             "jacobians",
             "jacobian_reuses",
             "factorizations",

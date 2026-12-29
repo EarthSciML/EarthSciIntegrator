@@ -69,7 +69,8 @@ The root is timed as a node also when `step.after` runs its children without inv
 | Field | Meaning |
 |---|---|
 | `steps`, `rejected` | accepted and rejected steps, as each invocation's tape record counts them |
-| `jacobians` | Jacobians of the leaf's operators formed |
+| `singular` | of the rejected steps, those whose iteration matrix was singular (spec/methods.md §4.2) |
+| `jacobians` | Jacobians of the leaf's operators formed; a Rosenbrock attempt after a rejected one takes that one's (spec/methods.md §4.2) and forms none |
 | `jacobian_reuses` | Jacobians taken from one kept over a grouped trial's start point instead of formed (D219) |
 | `factorizations` | iteration matrices factored (a Rosenbrock attempt's $W$, an implicit stage's Newton matrix) |
 
