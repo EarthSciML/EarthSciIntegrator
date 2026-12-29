@@ -417,3 +417,13 @@ def test_a_child_of_a_subcycle_with_a_tolerance():
     node = SubcycleNode(id="root", child=child, tolerance=SubcycleTolerance())
     with pytest.raises(ConfigError, match="subcycle_group_invalid"):
         solved(algebraic_problem(), node)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_initialization_scales_only_unknowns(split):
+    problem = algebraic_problem(2)
+    node = coupled("Rodas4", initialize=replace(system.INITIALIZE, scale={"x": 2.0}))
+    if split:
+        node, problem = by_cell(node, problem)
+    with pytest.raises(ConfigError, match="name_wrong_kind.*'x'"):
+        solved(problem, node)

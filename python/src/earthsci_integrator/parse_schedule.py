@@ -261,6 +261,19 @@ class _Reader:
         options = self.step_options(
             {**raw, "alg": "Rodas4" if alg == "auto" else alg}, path, operators
         )
+        if options["control"].dt_scope != "global":
+            raise _refusal(
+                "dt_scope_not_local",
+                f"schedule node {path!r}, control/dt_scope",
+                "a coupled node steps globally",
+            )
+        for name in (node_id, *operators):
+            if name in self.partitions and self.partitions[name].shards is not None:
+                raise _refusal(
+                    "run_config_invalid",
+                    f"/partition/shards/{name}",
+                    f"coupled node {node_id!r} cannot be sharded",
+                )
         algebraic = tuple(name for name in operators if name in (self.algebraic or ()))
         initialize = None
         if self.algebraic is None or algebraic:

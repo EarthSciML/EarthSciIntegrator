@@ -23,7 +23,7 @@ from ..kernels.linear import (
     reduce_blocks,
     require_supported_solver,
 )
-from ..kernels.linear.krylov import GMRES
+from ..kernels.linear.krylov import GMRES, LeafGMRES
 from ..kernels.linearized import Linearized, SolveCorrection
 from ..numerics import call_operator
 from ..operators.interface import (
@@ -321,6 +321,24 @@ def _cells_alone(node: StepOptions, context: BuildContext, positions: np.ndarray
 
     alone = all(pointwise(context.problem.operators[name]) for name in node.operators)
     return cells if alone else 1
+
+
+def initialization_derivative(
+    node: SolveNode, context: BuildContext, operators: Sequence[Operator]
+) -> Linearization:
+    """Use the initialization's storage for gradient checks and the transposed solve."""
+    spec = node.method.linsolve
+    assert spec is not None
+    formed = build_solve_linearization(node, spec, context, operators)
+    if isinstance(formed.solver, GMRES):
+        # The sparse system is one block. LeafGMRES supplies the stage solver interface.
+        assert isinstance(formed.layout, SparseBlockLayout)
+        return replace(
+            formed,
+            solver=LeafGMRES(formed.layout, (formed.solver,)),
+            correct=context.options.correct_solves,
+        )
+    return formed
 
 
 def build_solve_linearization(

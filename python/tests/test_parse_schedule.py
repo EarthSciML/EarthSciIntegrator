@@ -966,6 +966,7 @@ NOT_IMPLEMENTED = [
         for abstol in ("m.scale", {"x": "m.scale"})
         for raw in (
             {"leaf": "a", "alg": "Tsit5", "control": {"abstol": abstol}},
+            {"coupled": "a", "control": {"abstol": abstol}},
             {"subcycle": LEAF, "tolerance": {"abstol": abstol}},
         )
     ),
@@ -1149,3 +1150,16 @@ def test_the_supported_cases_are_all_here():
     # five stiff runs, five of Robertson's problem, three of the photostationary cells, four
     # split runs of advection and reaction, one with substeps, and one map.
     assert len(CASES) == 51
+
+
+@pytest.mark.parametrize("scope", ["cell", "shard"])
+@pytest.mark.parametrize("step", [{"dt": 1}, {}])
+def test_coupled_steps_are_global(scope, step):
+    with pytest.raises(ConfigError, match="dt_scope_not_local"):
+        parse({"coupled": "a", "control": {"dt_scope": scope}, **step})
+
+
+@pytest.mark.parametrize("target", ["one", "b"])
+def test_coupled_nodes_cannot_be_sharded(target):
+    with pytest.raises(ConfigError, match=f"/partition/shards/{target}"):
+        parse({"id": "one", "coupled": ["a", "b"]}, partition={"shards": {target: 2}})
