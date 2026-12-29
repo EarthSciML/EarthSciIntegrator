@@ -8,10 +8,15 @@ rows are `BuildContext.algebraic_rows`, and the steps are those of a leaf.
 from collections.abc import Callable
 from typing import Any
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ..errors import ConfigError
+from ..kernels.linear import DenseLU
+from ..kernels.linearized import Linearized
 from ..kernels.newton import Stage
+from ..operators.interface import DenseLayout, ok
 from ..problem import Problem
 from ..schedule import CoupledNode, MacroStep, Picard, Relax
 from .bindings import as_index, bind_parameters
@@ -117,7 +122,15 @@ def build_initialization(node: CoupledNode, context: BuildContext) -> Initializa
             one, nothing = jnp.float64(1.0), jnp.zeros(context.positions(solve).size)
             stage = Stage(nothing, 1.0, interval.t0, one, one, jnp.zeros_like)
             f = invocation.residual(carry.u, p, interval.t0, inputs.buffers)
-            solved = solved._replace(z=correct(f, stage, solved.z))
+            # Only the gradient checks need this Jacobian with respect to the unknowns.
+            linear = Linearized(
+                jac=lambda z, t: ok(jax.jacfwd(lambda x: f(x, t).value)(z)),
+                ft=None,
+                layout=DenseLayout(context.positions(solve)),
+                solver=DenseLU(),
+                algebraic=np.ones(nothing.size, dtype=bool),
+            )
+            solved = solved._replace(z=correct(f, linear, stage, solved.z))
         where: dict[str, Any] = {
             "node": node_number,
             "macro_index": carry.clock.macro_index,

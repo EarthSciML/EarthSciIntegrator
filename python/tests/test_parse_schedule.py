@@ -339,6 +339,7 @@ def test_a_subcycle():
                 "locate": ["on"],
                 "switching": ["on"],
                 "reuse_jacobian": True,
+                "first_step": "1 min",
                 "error_outputs": True,
                 "uncontrolled": ["y"],
             },
@@ -358,6 +359,7 @@ def test_a_subcycle():
         locate=("on",),
         switching=("on",),
         reuse_jacobian=True,
+        first_step=60.0,
         error_outputs=True,
         uncontrolled=("y",),
     )
@@ -956,6 +958,17 @@ NOT_IMPLEMENTED = [
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
     ),
+    *(
+        (
+            "an abstol that names a model value",
+            parse_node(raw),
+        )
+        for abstol in ("m.scale", {"x": "m.scale"})
+        for raw in (
+            {"leaf": "a", "alg": "Tsit5", "control": {"abstol": abstol}},
+            {"subcycle": LEAF, "tolerance": {"abstol": abstol}},
+        )
+    ),
     (
         "domain.check_stages of a method that is not a Rosenbrock method",
         parse_node({**LEAF, "domain": {"nonnegative": "all", "check_stages": True}}),
@@ -1044,17 +1057,20 @@ def test_factors_of_block_lu_in_f32_are_supported():
 
 
 @pytest.mark.parametrize("role", ["jacobian", "factors"])
-def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role):
+@pytest.mark.parametrize("source", ["default", "a", "chemistry"])
+def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role, source):
     def parsed(alg):
         return parse(
             {**ROSENBROCK, "alg": alg, "linsolve": "block_lu", "id": "chemistry"},
-            precision={"chemistry": {role: "f32"}},
+            precision={source: {role: "f32"}},
         )
 
     for alg in ("Rodas4", "Rodas5P", "ROS3P"):
         with pytest.raises(ConfigError, match=r"chemistry.*f64") as error:
             parsed(alg)
-        assert "precision_low_with_classical_rosenbrock" in str(error.value)
+        assert str(error.value).startswith(
+            f"/precision/{source}: precision_low_with_classical_rosenbrock"
+        )
     for alg in ("Rosenbrock23", "TRBDF2"):
         assert getattr(parsed(alg).precision["chemistry"], role) == "f32"
 

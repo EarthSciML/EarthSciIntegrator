@@ -784,7 +784,7 @@ end
 
 """The leaf's switching functions at `(u, t)`, in the order of its surfaces."""
 function switching_values(s::SwitchState, u, p, t)
-    buf = fill(NaN, last(s.ks))
+    buf = fill(convert(promote_type(eltype(u), eltype(p), typeof(t), Float64), NaN), last(s.ks))
     switching!(s.ops, buf, u, p, t)
     return buf[s.ks]
 end
@@ -928,9 +928,12 @@ function _free_rates!(c::_FreeRates, s::SwitchState, u, p, t)
     return c.r
 end
 
+"""Whether surface `i`'s rates are found without the leaf's right-hand side (§16.4, D266)."""
+_state_free_rates(s::SwitchState, i::Int) = s.state_free[i] && _STATE_FREE_RATES[]
+
 """The decision of §16.4 for surface `i`, reached at `(u, t)`: `0` to slide, else the side."""
 function _reached(s::SwitchState, mode::SwMode, i::Int, side::Int8, u, p, t, free::_FreeRates)
-    dm, dp = if s.state_free[i] && _STATE_FREE_RATES[]
+    dm, dp = if _state_free_rates(s, i)
         d = _free_rates!(free, s, u, p, t)[i]
         d, d
     else

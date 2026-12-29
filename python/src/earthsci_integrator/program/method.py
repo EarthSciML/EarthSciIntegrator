@@ -226,6 +226,8 @@ class StepSettings:
     depends_on_size: bool
     """Whether a parameter is bound to the step's size. Then a slope holds for steps of
     the same size only."""
+    locating: bool = False
+    """Reuse the adaptive first stage during location, without estimating error."""
     changes_every_step: bool = False
     """Whether the right-hand side is another function in each step. Then no slope holds for
     the next one."""
@@ -289,7 +291,7 @@ class ExplicitMethod:
         stage_t = stage_time(jnp, t, np.array(tab.c), h)
         calls = jnp.int64(tab.stages)
         first, fault = None, no_document_fault()
-        if estimates and tab.first_same_as_last:
+        if (estimates or settings.locating) and tab.first_same_as_last:
             (first, fault), reused = carried.first_stage(f, u, stage_t[0], h, settings)
             calls = calls - reused
         result = take_step(
@@ -362,10 +364,10 @@ class RosenbrockMethod:
         linear = equations.linear(self.linearization, h)
         calls = jnp.int64(tab.stages - sum(tab.repeated_stages))
         first = None
-        if estimates and tab.first_same_as_last:
+        if (estimates or settings.locating) and tab.first_same_as_last:
             first, reused = carried.first_stage(f, u, t, h, settings)
             # The evaluation at the end of the step is no stage of Rosenbrock23.
-            calls = calls + 1 - reused
+            calls = calls + int(estimates) - reused
         result = rosenbrock_step(
             tab,
             f,

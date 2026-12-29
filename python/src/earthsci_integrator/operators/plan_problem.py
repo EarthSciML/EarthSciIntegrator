@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..errors import ConfigError, UnsupportedError
+from ..errors import ConfigError, ForcingReadError, UnsupportedError
 from ..forcing import DataBuffer
 from ..problem import Problem, StateLayout
 from ..schedule import (
@@ -58,6 +58,7 @@ from .sites import (
     Sites,
     discover,
     function_name,
+    independent_cells,
     read_by_sites,
     shift_name,
     switching_document,
@@ -323,6 +324,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             shifted[path] = made
         path = _path(files, name, "rhs")
         content = json.loads(files.documents[path].content)
+        grid = [sites.sites[i] for i in own if not sites_of[name][i]]
         return SwitchingDocuments(
             surfaces=Surfaces(
                 slots=np.concatenate(
@@ -337,6 +339,10 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 state_free=np.concatenate(
                     [np.full(sites.sites[number].cells, sites_of[name][number]) for number in own]
                 ),
+                independent_cells=bool(grid)
+                and all(site.shape == grid[0].shape for site in grid)
+                and independent_cells(content, grid[0]),
+                sites_per_cell=len(grid),
                 buffers=frozenset(read_by_sites(content, sites, own, data_names)),
             ),
             functions=rewritten(path, switching_document(content, sites, own), (), COMPONENT),
@@ -579,12 +585,17 @@ def _as_read(data: DataBuffer, documents: Iterable[BoundDocument]) -> DataBuffer
     What none of them reads is data for initial values alone. It is taken at the start of the
     run, and when it changes later is of no concern.
     """
-    from earthsci_ast import forcing_from_sample
-
     slots = (slot for document in documents for slot in document.program.forcing_slots)
     slot = next((slot for slot in slots if slot.name == data.name), None)
     if slot is None:
         return DataBuffer.constant(data.name, data.value(0), data.source)
+    if data.times.size > 1:
+        try:
+            data.value(data.times.size - 1)
+        except ForcingReadError as error:
+            raise ConfigError(str(error)) from error
+    from earthsci_ast import forcing_from_sample
+
     return replace(
         data,
         read=lambda number: forcing_from_sample(data.read(number), slot),

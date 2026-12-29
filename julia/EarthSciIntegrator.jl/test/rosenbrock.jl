@@ -298,6 +298,9 @@ using LinearAlgebra: I
             m = RosenbrockMethod(TABLEAUS[alg])
             st = E.rosenbrock_stages(m, ctx, [-1.0], p, 0.0, 0.5)
             @test st.U[2] === st.U[1]
+            for buffers in (st.U, st.fv)
+                @test E._owned_bytes(buffers) == sizeof(buffers) + (m.s - 1) * sizeof(buffers[1])
+            end
             @test st.violation
         end
     end
@@ -383,6 +386,23 @@ using LinearAlgebra: I
         rd = forward!(build_run(cfg("dense_lu"); tspan = (0, 1200)))
         @test rb.accepted == rd.accepted
         @test isapprox(rb.u, rd.u; rtol = 1.0e-12)
+    end
+
+    @testset "retry without a workspace keeps dense storage" begin
+        E = EarthSciIntegrator
+        m = E.method_for(TABLEAUS["Rodas4"])
+        op = E.Photochemistry(32)
+        ls = LinsolveSpec(:dense_lu, true)
+        ctx = E.RosenbrockContext(op, ls, E.structure(op), false, Int[])
+        u = zeros(96)
+        p = toy_problem("toy:photostationary_cells").p
+        J = DenseJacobian{Float64}(length(u))
+        kept = E.KeptJacobian(true, J)
+        retry() = E._rosenbrock_linearization(m, ctx, u, p, 0.0, 1.0, nothing, kept)
+        factor() = E.factor_W(J, inv(m.gamma), ls)
+        @test first(retry()) === J
+        factor()
+        @test (@allocated retry()) < (@allocated factor()) + sizeof(J.A) ÷ 2
     end
 
     @testset "singular W" begin

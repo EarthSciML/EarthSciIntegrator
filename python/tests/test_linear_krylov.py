@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from earthsci_integrator.kernels.linear.block import BlockLU
 from earthsci_integrator.kernels.linear.incomplete import IncompleteLU
 from earthsci_integrator.kernels.linear.krylov import (
     GMRES,
@@ -18,7 +19,11 @@ from earthsci_integrator.kernels.linear.krylov import (
     Unpreconditioned,
     gmres,
 )
-from earthsci_integrator.operators.interface import DenseLayout, SparseBlockLayout
+from earthsci_integrator.operators.interface import (
+    BlockDiagonalLayout,
+    DenseLayout,
+    SparseBlockLayout,
+)
 from earthsci_integrator.schedule import LinsolveSpec
 from plain_krylov import plain_gmres, plain_ilu0, plain_ilu0_solve
 
@@ -257,3 +262,34 @@ def test_an_iteration_on_functions():
     found = gmres(lambda x: diagonal * x, lambda x: x, jnp.ones(3), tolerance=1e-13)
     np.testing.assert_allclose(found.x, 1 / diagonal, rtol=1e-13)
     assert int(found.iterations) == 3
+
+
+def test_ilu_reciprocal_multiplication_exposes_a_zero_pivot():
+    whole = np.array([[10.0, 1.0], [3.0, 0.30000000000000004]])
+    layout, entries = stored(whole)
+    assert plain_ilu0(whole) is None
+    _, usable = jax.jit(IncompleteLU(layout).factor)(entries)
+    assert not usable
+
+
+def test_gmres_cancellation_in_column_order():
+    whole = np.eye(4)
+    whole[0] = [1e16, 1.0, -1e16, 2.0]
+    layout, entries = stored(whole)
+    shuffled = SparseBlockLayout(layout.positions, 1, layout.rows[::-1], layout.columns[::-1])
+    solver = solver_of(shuffled, precond="none", maxiter=1)
+    b = np.ones(4)
+    expected = plain_gmres(whole, b, lambda v: v, 0.0, maxiter=1)
+    x, count, _ = solutions(solver, entries[::-1], b)
+    assert count == expected.iterations
+    np.testing.assert_allclose(x, expected.x, rtol=1e-14)
+
+
+def test_exact_block_preconditioning_has_linear_workspace():
+    def workspace(cells):
+        solver = GMRES(BlockDiagonalLayout(np.arange(2 * cells), cells, 2), BlockLU())
+        program = jax.jit(solve, static_argnums=0)
+        compiled = program.lower(solver, np.ones((2, 2, cells)), np.ones(2 * cells)).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    assert workspace(1024) <= 5 * workspace(256)

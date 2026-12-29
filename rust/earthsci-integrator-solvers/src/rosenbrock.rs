@@ -194,6 +194,12 @@ impl Rosenbrock {
         }
     }
 
+    /// The shift `σ = 1/(h·γ)` of `W = σI − J`.
+    pub fn shift(&self, h: f64) -> f64 {
+        let dtgamma = h * self.w_gamma();
+        1.0 / dtgamma
+    }
+
     /// Time of stage `i` (the stage's `f` evaluation).
     pub fn stage_time(&self, i: usize, t: f64, h: f64) -> f64 {
         match &self.form {
@@ -345,6 +351,13 @@ impl Rosenbrock {
     /// `f` value, `r_i = (f_i + dtd_i·f_t) + Σ_j dtC_ij k_j` and
     /// `k_i = Ŵ⁻¹ r_i` into `w.k[i]`. One phase of [`Rosenbrock::step`].
     pub fn stage_solve<T: Scalar>(&self, w: &mut RosWork<T>, i: usize, h: f64, has_ft: bool) {
+        self.stage_rhs(w, i, h, has_ft);
+        w.lu.solve(&mut w.r);
+        self.stage_solved(w, i);
+    }
+
+    /// [`Rosenbrock::stage_solve`] up to its linear solve: `r_i` into `w.r`.
+    pub(crate) fn stage_rhs<T: Scalar>(&self, w: &mut RosWork<T>, i: usize, h: f64, has_ft: bool) {
         let RosForm::Transformed { cmat, d, .. } = &self.form else {
             unreachable!("a transformed-form phase")
         };
@@ -380,7 +393,10 @@ impl Rosenbrock {
                 *r += sv;
             }
         }
-        w.lu.solve(&mut w.r);
+    }
+
+    /// [`Rosenbrock::stage_solve`] after its linear solve: `k_i` from `w.r`.
+    pub(crate) fn stage_solved<T: Scalar>(&self, w: &mut RosWork<T>, i: usize) {
         w.k[i].copy_from_slice(&w.r);
     }
 
@@ -423,8 +439,7 @@ impl Rosenbrock {
     /// `w.jac` ([`Rosenbrock::factor_w`] without forming `J`). Returns `σ`,
     /// or `None` when singular.
     pub fn factor_formed<T: Scalar>(&self, w: &mut RosWork<T>, h: f64) -> Option<f64> {
-        let dtgamma = h * self.w_gamma();
-        let sigma = 1.0 / dtgamma;
+        let sigma = self.shift(h);
         crate::counters::factored();
         w.lu.factor_shifted(&w.jac, w.w.as_mut(), T::from_f64(sigma), w.mass.as_deref())
             .then_some(sigma)
@@ -622,7 +637,7 @@ pub struct RosWork<T> {
     f0: Vec<T>,
     f1: Vec<T>,
     /// Right-hand side of the current solve.
-    r: Vec<T>,
+    pub(crate) r: Vec<T>,
     /// `f_t(u_n, t_n)`, when formed.
     ft: Vec<T>,
     /// `J(u_n, t_n)`.

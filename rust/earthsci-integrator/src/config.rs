@@ -191,6 +191,11 @@ pub struct Control {
     pub reltol: Option<f64>,
     #[serde(default)]
     pub abstol: Option<Value>,
+    /// Written by the planner (spec/plan.md §7.1): each state whose
+    /// `abstol` is a named model value to the 1-based dimensions of its
+    /// shape that hold the value's index sets.
+    #[serde(default)]
+    pub abstol_dims: Option<std::collections::BTreeMap<String, Vec<usize>>>,
     #[serde(default)]
     pub dt0: Option<Value>,
     #[serde(default)]

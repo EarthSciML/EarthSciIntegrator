@@ -447,6 +447,13 @@ _largest_relative_difference(a, b) = maximum(
     @test leaf.linsolve.kind === :static_block_lu
     P = leaf.linsolve.pattern
     @test P.n == 6 && P.order != 0:5 && length(P) < 36
+    # The order is the one the plan's own fill belongs to: eliminating in it
+    # fills the plan's `lu_pattern` and nothing else.
+    block = _with_network_plan("static_block_lu") do out
+        JSON.parsefile(joinpath(out, "plan.json"))["operators"]["chem"]["structure"]["block"]
+    end
+    place = invperm(P.order .+ 1)
+    @test sort!([(place[e ÷ 6 + 1], place[e % 6 + 1]) for e in P.entries]) == [(p[1], p[2]) for p in block["lu_pattern"]]
     st = CB.structure(leaf.ops)
     J = CB.jacobian_storage(leaf.linsolve, st, Float64, st.ncells * st.n)
     @test length(J.data) == st.ncells * length(P)

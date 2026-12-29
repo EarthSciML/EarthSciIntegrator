@@ -102,7 +102,7 @@ impl Tree {
     }
 }
 
-fn expr_json(e: &Expr) -> Value {
+pub(crate) fn expr_json(e: &Expr) -> Value {
     serde_json::to_value(e).unwrap_or(Value::Null)
 }
 
@@ -152,6 +152,80 @@ fn fold<'a>(terms: impl IntoIterator<Item = &'a Expr>) -> Option<Value> {
         0 => None,
         1 => args.pop(),
         _ => Some(json!({"op": "+", "args": args})),
+    }
+}
+
+/// §6.16: the initial-state document, which a run's initial state is
+/// built from when a derived document's own would not be the model's: an
+/// `ic` equation reads a data-fed parameter, which a document of an
+/// operator that does not read it declares as an ordinary one (§6.3), or
+/// the model has an initialization system, which no operator's document
+/// carries. `None` otherwise.
+///
+/// It is the right-hand-side document of no terms, as the state document
+/// is (§6.11), with the data-fed parameters the `ic` equations read
+/// declared with their `data` rule, and with the equations of the
+/// initialization system after the `ic` equations.
+pub fn initial_state_document(info: &ModelInfo) -> Option<Value> {
+    let fed: BTreeSet<String> = crate::model::ic_reads(&info.flat)
+        .into_iter()
+        .filter(|p| info.data_fed.contains_key(p))
+        .collect();
+    if fed.is_empty() && info.flat.initialization_equations.is_empty() {
+        return None;
+    }
+    let mut roots = BTreeSet::new();
+    for e in crate::model::start_expressions(&info.flat) {
+        roots.extend(info.names_in(e));
+    }
+    let live = live_observeds(info, &roots);
+    let mut tree = tree(
+        info,
+        &live,
+        &fed,
+        &|i, x| state_rhs(info, i, x, &[]),
+        &BTreeMap::new(),
+    );
+    for eq in &info.flat.initialization_equations {
+        let (lhs, rhs) = (expr_json(&eq.lhs), expr_json(&eq.rhs));
+        let mut targets = BTreeSet::new();
+        started(&lhs, &mut targets);
+        started(&rhs, &mut targets);
+        // An equation is an initialization equation because it has an `ic`.
+        let x = targets.first().cloned().unwrap_or_default();
+        tree.push(&x, json!({"lhs": lhs, "rhs": rhs}));
+    }
+    let mut models = tree.to_json();
+    info.operators
+        .attach_operators(&mut models)
+        .expect("every reference resolves against the merged registry");
+    Some(document(
+        info,
+        "initial-state",
+        models,
+        data_sources_stub(info, &fed),
+    ))
+}
+
+/// The variables whose starting value `ic(x)` the serialized expression `e`
+/// names.
+fn started(e: &Value, out: &mut BTreeSet<String>) {
+    match e {
+        Value::Object(o) => {
+            if o.get("op").and_then(Value::as_str) == Some("ic") {
+                out.extend(
+                    o.get("args")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+            o.values().for_each(|v| started(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| started(v, out)),
+        _ => {}
     }
 }
 
