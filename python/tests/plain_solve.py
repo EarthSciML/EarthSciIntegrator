@@ -324,7 +324,7 @@ def pseudo_time(*, dt0=1e-3, growth=2.0, dt_min=0.0, omega=1.0, step_limit=None)
             held,
             np.where(held, 0.0, scaled),
             linear_on,
-            None if step_limit is None else sigma > 0,
+            **({} if step_limit is None else {"yields": sigma > 0}),
         )
         s = np.where(held, 0.0, s)
         if step_limit is not None:
