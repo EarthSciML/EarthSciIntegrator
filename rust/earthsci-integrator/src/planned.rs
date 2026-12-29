@@ -2367,9 +2367,9 @@ pub(crate) struct Document {
     /// use and shared by every solve that evaluates it there: the groups of
     /// a grouped subcycle each keep their own cells and offsets (D245).
     relax_cells: RelaxPrograms,
-    /// The places of its program's output that its reader takes, ascending
+    /// Bitmap of the places of its program's output that its reader takes
     /// ([`Document::handing_back`]); `None` for any.
-    results: Option<Vec<usize>>,
+    results: Option<Vec<u64>>,
     /// The document's name in the run profile (spec/profile.md §3.5): its
     /// plan file's name without `.esm`.
     pub(crate) label: String,
@@ -3090,17 +3090,26 @@ impl Document {
     /// was derived from, most of them zero, so the shared calls hand back only
     /// what is taken; the other places of a served result are unspecified.
     fn handing_back(mut self, slots: impl IntoIterator<Item = usize>) -> Document {
-        let mut slots: Vec<usize> = slots.into_iter().collect();
-        slots.sort_unstable();
-        slots.dedup();
-        self.results = Some(slots);
+        let mut taken = Vec::new();
+        for slot in slots {
+            let word = slot / 64;
+            if word >= taken.len() {
+                taken.resize(word + 1, 0);
+            }
+            taken[word] |= 1u64 << (slot % 64);
+        }
+        self.results = Some(taken);
         self
     }
 
     /// Whether the document's reader may take the place `slot` of its
     /// program's output.
     pub(crate) fn hands_back(&self, slot: usize) -> bool {
-        (self.results.as_ref()).is_none_or(|taken| taken.binary_search(&slot).is_ok())
+        self.results.as_ref().is_none_or(|taken| {
+            taken
+                .get(slot / 64)
+                .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+        })
     }
 
     /// The evaluation at cells of the current [`CellScope`]'s sets, when
@@ -12277,6 +12286,14 @@ mod tests {
             let timeline = Arc::new(ForcingTimeline::empty(0.0));
             Document::new(prog, &dofs, &[], &BTreeMap::new(), timeline).unwrap()
         };
+        let lanes = crate::lanes::CellLanes::new(&make(), &["lev".to_string()]).unwrap();
+        let mut node = crate::lanes::NodeLane::default();
+        let fs = prog.program().default_forcing();
+        node.run(|| lanes.node_eval(&[0.0; 6], &[], 0.0, &fs, &[1, 2], &mut [0.0; 6]))
+            .unwrap()
+            .unwrap_err();
+        node.assert_shared_inputs();
+
         let handed = |doc: Document| {
             let lanes = crate::lanes::CellLanes::new(&doc, &["lev".to_string()]).unwrap();
             let mut places: Vec<usize> = lanes.written(&[2]).into_keys().collect();
@@ -12286,6 +12303,9 @@ mod tests {
         let (y, _) = prog.block_range("M.y").unwrap();
         let mut both = vec![off + 1, y + 1];
         both.sort_unstable();
+        let selected = make().handing_back([y, off, y]);
+        assert_eq!(selected.results.as_ref().unwrap().len(), 1);
+        assert_eq!(handed(selected), both);
         assert_eq!(handed(make()), both);
         assert_eq!(handed(make().handing_back(off..off + len)), [off + 1]);
     }

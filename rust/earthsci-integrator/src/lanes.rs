@@ -1538,10 +1538,19 @@ struct ColumnPrograms {
 /// forcing set, the oldest first.
 #[derive(Default)]
 struct Gathered {
+    /// Scratch in program order. Only the parameters read are overwritten.
+    p: Vec<f64>,
     of: Vec<(InputKey, HashMap<Vec<i32>, OwnLane>)>,
     /// The most columns one call has gathered for.
     most: usize,
     next: u64,
+}
+
+impl Gathered {
+    fn prepare_parameters(&mut self, inputs: &Inputs, len: usize) {
+        self.p.resize(len, 0.0);
+        inputs.write(&mut self.p);
+    }
 }
 
 /// One lane's gathered inputs: lane `lane` of `of`. `id` is unlike that of
@@ -1641,6 +1650,10 @@ impl ColumnPrograms {
                     new.push(r);
                 }
             }
+            let Some(first) = new.first() else {
+                continue;
+            };
+            kept.prepare_parameters(&first.inputs, self.source.p_of.len());
             let mut done = 0;
             for k in sizes.cover(new.len()) {
                 let doc = (self.docs[k].get_or_init(|| self.source.build(sizes.sizes()[k])))
@@ -1653,10 +1666,8 @@ impl ColumnPrograms {
                     .collect();
                 let mut own = doc.lanes.lane_inputs();
                 let (inputs, t) = (&*part[0].inputs, part[0].t);
-                let mut p = vec![0.0; doc.p_of.len()];
-                inputs.write(&mut p);
                 (doc.lanes)
-                    .gather_lane_inputs(&mut own, &p, t, &inputs.fs, &cells, part.len())
+                    .gather_lane_inputs(&mut own, &kept.p, t, &inputs.fs, &cells, part.len())
                     .map_err(|e| format!("EarthSciAST lane inputs: {e}"))?;
                 let own = Arc::new(own);
                 for (lane, r) in part.iter().enumerate() {
@@ -2790,6 +2801,15 @@ fn request_hash(r: &Request) -> u64 {
 }
 
 impl NodeLane {
+    #[cfg(test)]
+    pub(crate) fn assert_shared_inputs(&self) {
+        assert_eq!(self.pending.len(), 2);
+        assert!(Arc::ptr_eq(
+            &self.pending[0].inputs,
+            &self.pending[1].inputs
+        ));
+    }
+
     /// Starts a run of the lane's node: nothing collected, no loop numbers
     /// given out, no effects.
     fn begin(&mut self) {
@@ -3114,8 +3134,9 @@ impl CellLanes {
             let mut cols: Vec<Option<Vec<f64>>> = Vec::new();
             let mut missing = Vec::new();
             let mut fresh = false;
+            let inputs = self.inputs(p, fs);
             for cell in cells.chunks_exact(d.max(1)) {
-                let r = self.request(u, &self.inputs(p, fs), t, cell);
+                let r = self.request(u, &inputs, t, cell);
                 let h = request_hash(&r);
                 match nl.lookup(&r, h) {
                     Some((Ok(col), new)) => {
@@ -3207,6 +3228,15 @@ mod tests {
         let mut read = vec![-1.0; 3];
         read[place("M.b")] = p[place("M.b")];
         assert_eq!(written(of(&p, Some(&reads))), read);
+
+        let mut gathered = Gathered::default();
+        gathered.prepare_parameters(&of(&p, None), p.len());
+        let buffer = gathered.p.as_ptr();
+        q[place("M.b")] = 7.0;
+        gathered.prepare_parameters(&of(&q, Some(&reads)), q.len());
+        assert_eq!(gathered.p.as_ptr(), buffer);
+        assert_eq!(gathered.p[place("M.b")], 7.0);
+        assert_eq!(gathered.p[place("M.c")], p[place("M.c")]);
         // Where it is not known what is read, every parameter counts.
         assert!(!of(&p, None).same(&of(&q, None)));
         assert_eq!(written(of(&q, None)), q);
