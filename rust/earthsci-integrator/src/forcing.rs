@@ -19,6 +19,7 @@
 //! step that ends on a boundary does not lend its last stage to the next
 //! (the leaf's `no_reuse`).
 
+use crate::Error;
 #[cfg(feature = "esio")]
 use earthsci_ast::esio_provider::{providers_from_document_with, DocumentProviderOptions};
 use earthsci_ast::provider::{DataProvider, ForcingBuffer, RefreshExecutor};
@@ -833,6 +834,27 @@ impl ForcingTimeline {
     /// parameters, for reporting attempts to set one the host did not name.
     pub(crate) fn name_array_inputs(&self, names: BTreeSet<String>, declared: BTreeSet<String>) {
         let _ = self.inputs.named.set((names, declared));
+    }
+
+    /// Refuses names that no document of the loaded plan declares as an
+    /// array parameter.
+    pub(crate) fn check_array_inputs<'n>(
+        &self,
+        names: impl IntoIterator<Item = &'n String>,
+    ) -> Result<(), Error> {
+        let declared = self.inputs.named.get().map(|(_, declared)| declared);
+        let missing: BTreeSet<&str> = (names.into_iter())
+            .filter(|n| !declared.is_some_and(|d| d.contains(*n)))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let missing: Vec<&str> = missing.into_iter().collect();
+        Err(Error::Config(format!(
+            "the array parameters {} are named as set at run time, and no document of the plan declares one as a shaped parameter with a value and no `update`",
+            missing.join(", ")
+        )))
     }
 
     pub(crate) fn register_parameter_fields(&self, fields: BTreeSet<String>) {

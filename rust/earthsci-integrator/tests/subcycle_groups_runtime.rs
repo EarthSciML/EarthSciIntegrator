@@ -1859,9 +1859,11 @@ fn lockstep_nodes_match_groups_alone() {
 #[test]
 fn groups_of_several_columns_share_calls() {
     let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-    use earthsci_integrator::lanes::GROUP_CALL_OBSERVER;
+    use earthsci_integrator::lanes::{COLUMN_BUFFER_OBSERVER, GROUP_CALL_OBSERVER};
     use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
     thread_local! {
+        static BUFFERS: std::cell::RefCell<std::collections::BTreeSet<(String, bool)>> =
+            const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
         static WIDTHS: std::cell::RefCell<std::collections::BTreeSet<usize>> =
             const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     }
@@ -1870,6 +1872,7 @@ fn groups_of_several_columns_share_calls() {
     const N: usize = 12;
     for (case, solve) in [
         ("relax", relax_solve(80)),
+        ("owned", relax_solve(80)),
         ("newton", newton_solve()),
         ("whole", relax_solve(80)),
     ] {
@@ -1883,7 +1886,7 @@ fn groups_of_several_columns_share_calls() {
         // A scalar beside the arrays: the total's inflow, scaled.
         vars["gain"] = json!({"type": "parameter", "default": 1.0});
         // An array with the same values in every column, summed over with a
-        // state, but backed by a separate buffer in each column.
+        // state, so that the lanes of a call read one buffer of it.
         vars["w"] = json!({"type": "parameter", "shape": ["salt"], "default": [0.25, 0.75]});
         let by_x = |v: &Value, f: &dyn Fn(usize, f64) -> f64| -> Value {
             fn each(v: &Value, f: &dyn Fn(f64) -> f64) -> Value {
@@ -1909,6 +1912,13 @@ fn groups_of_several_columns_share_calls() {
             surface[name] = json!({"type": "parameter", "shape": shape,
                 "default": by_x(&vars[name]["default"], f)});
         }
+        if case == "owned" {
+            vars["next_gain"] = json!({"type": "unknown"});
+            column["models"]["Salt"]["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"lhs": "next_gain", "rhs": {"op": "*", "args": ["gain", 0.99]}}));
+        }
         let flow = &mut column["models"]["Salt"]["equations"][0]["rhs"]["expr"];
         *flow = json!({"op": "*", "args": ["gain", flow.take()]});
         let taken = &mut column["models"]["Salt"]["equations"][1]["rhs"]["expr"];
@@ -1923,7 +1933,7 @@ fn groups_of_several_columns_share_calls() {
             json!({"type": "variable_map", "transform": "param_to_var",
                 "from": format!("Surface.{name}"), "to": format!("Salt.{name}")})
         };
-        let host = json!({
+        let mut host = json!({
             "esm": "2.6.0", "metadata": {"name": "Host"}, "index_sets": sets,
             "models": {
                 "Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]},
@@ -1936,9 +1946,19 @@ fn groups_of_several_columns_share_calls() {
         rc["model"] = json!("host.esm");
         rc["lifts"] = json!("recorded");
         rc["time"] = json!({"start": 0, "duration": 2});
+        // The map of the groups, first over each whole column alone: what it
+        // builds for a column's arrays then is what the shared calls find.
+        let children = rc["schedule"]["sequence"].as_array_mut().unwrap();
+        children.insert(0, json!({"id": "take_alone", "map": "take"}));
+        if case == "owned" {
+            // Each lane now enters the shared groups with its own changed parameters.
+            host["coupling"].as_array_mut().unwrap().remove(0);
+            rc["operators"]["update"] = json!({"map": {"Salt.gain": "Salt.next_gain"}});
+            rc["schedule"]["sequence"][0]["map"] = json!("update");
+        }
         rc["step"]["dt"] = json!(1);
         if case == "whole" {
-            rc["schedule"] = rc["schedule"]["sequence"][0]["subcycle"].take();
+            rc["schedule"] = rc["schedule"]["sequence"][1]["subcycle"].take();
             rc["time"]["duration"] = json!(0.25);
             rc["step"]["dt"] = json!(0.0125);
         }
@@ -1995,7 +2015,20 @@ fn groups_of_several_columns_share_calls() {
                 GROUP_CALL_OBSERVER.set(Some(|width, _, _| {
                     WIDTHS.with_borrow_mut(|w| _ = w.insert(width))
                 }));
+                let check_buffers = case == "relax" && chunk == X;
+                if check_buffers {
+                    COLUMN_BUFFER_OBSERVER.set(Some(|name, shared| {
+                        BUFFERS.with_borrow_mut(|b| _ = b.insert((name.to_owned(), shared)));
+                    }));
+                }
                 let run = bits(&spec);
+                if check_buffers {
+                    COLUMN_BUFFER_OBSERVER.set(None);
+                    let buffers = BUFFERS.take();
+                    assert!(buffers.contains(&("Salt.w".into(), true)), "{buffers:?}");
+                    assert!(!buffers.contains(&("Salt.w".into(), false)), "{buffers:?}");
+                    assert!(buffers.contains(&("Salt.r".into(), false)), "{buffers:?}");
+                }
                 GROUP_CALL_OBSERVER.set(None);
                 assert_eq!(run, alone, "{case}, {rounds:?}, {chunk} columns");
                 let widths = WIDTHS.take();
