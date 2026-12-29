@@ -1187,30 +1187,36 @@ fn relax_evaluates_a_snapped_cell_again() {
     assert_eq!(*iterations, 4);
 }
 
-/// A cell that a pass does not snap takes that pass's own capacity, whatever
-/// an earlier snap left for it: here cell 2 snaps on the first pass, and cell
-/// 3, which dissolves, on a later one, when cell 1's liquid has changed. The
-/// cells are independent, so cell 1 ends as in [`box_relax`], where cell 2
-/// alone snaps.
+/// A cell that a pass does not snap keeps that pass's own values, whatever an
+/// earlier snap left for it: cell 2 snaps salt 1 on pass 1 and salt 2 on pass
+/// 3 or 4, and cell 1 never snaps. On pass 3 cell 1 still steps by its
+/// liquid, which every pass changes, and on pass 4 its salt 2 has just
+/// reached 98% solid, which stops the cell. The node is solved in a group, so
+/// that its document is evaluated at cells.
 #[test]
 fn relax_steps_with_its_own_pass_beside_a_later_snap() {
-    let (run, lp) = run_variant("box_relax", "relax", "relax_later_snap", |model, _| {
-        let variables = &mut model["models"]["Salt"]["variables"];
-        variables["T"]["default"][2] = json!(1.0);
-        variables["K"]["default"][2] = json!(2.0);
-        variables["E0"]["default"][2] = json!(0.02);
-    })
-    .unwrap();
-    let e = at_end(&run, &lp, "Salt.E");
-    assert!(close(&e, &[6.0232220185800935, 0.0, 0.0], 1e-12), "{e:?}");
-    let TapeRecord::Solve {
-        iterations, active, ..
-    } = solve_record(&run.tape)
-    else {
-        unreachable!()
-    };
-    assert_eq!(*iterations, 9);
-    assert_eq!(active["Salt.E"].lower, vec![1, 2]);
+    for start in [0.03, 0.3] {
+        let (run, lp) = run_variant(
+            "box_relax_group",
+            "grouped",
+            &format!("relax_later_snap_{start}"),
+            |model, _| {
+                let variables = &mut model["models"]["Salt"]["variables"];
+                variables["T"]["default"][1] = json!([1.0, 1.0]);
+                variables["E0"]["default"][1] = json!([0.005, start]);
+            },
+        )
+        .unwrap();
+        let e = at_end(&run, &lp, "Salt.E");
+        assert!(
+            close(&e, &[8.986666666666666, 0.0, 9.933, 0.0], 1e-12),
+            "{start}: {e:?}"
+        );
+        let TapeRecord::Solve { iterations, .. } = solve_record(&run.tape) else {
+            unreachable!()
+        };
+        assert_eq!(*iterations, 4, "{start}");
+    }
 }
 
 /// `last_pass` (D221): Salt.W is set to the liquid L = T - E at the iterate
