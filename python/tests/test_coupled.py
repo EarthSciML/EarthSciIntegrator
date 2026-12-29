@@ -425,5 +425,5 @@ def test_initialization_scales_only_unknowns(split):
     node = coupled("Rodas4", initialize=replace(system.INITIALIZE, scale={"x": 2.0}))
     if split:
         node, problem = by_cell(node, problem)
-    with pytest.raises(ConfigError, match="name_wrong_kind.*'x'"):
+    with pytest.raises(ConfigError, match=r"name_wrong_kind.*'x'"):
         solved(problem, node)
