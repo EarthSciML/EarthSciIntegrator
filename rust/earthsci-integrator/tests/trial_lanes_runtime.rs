@@ -170,7 +170,10 @@ fn every_number_of_places_gives_each_group_alone() {
         }
         // A call that fails where none of its lanes fails alone ends the run.
         if bound {
-            assert!(OWN_PARAMETER_LANES.load(Ordering::Relaxed) > 2, "{name}");
+            // Debug builds count them.
+            if cfg!(debug_assertions) {
+                assert!(OWN_PARAMETER_LANES.load(Ordering::Relaxed) > 2, "{name}");
+            }
             // They hold their lengths, in which alone they differ.
             assert_eq!(LANES_DIFFERED.load(Ordering::Relaxed), 0, "{name}");
             spec.set_node_rounds(NodeRounds::Direct);
