@@ -282,6 +282,20 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
     swops = sw === nothing ? leaf.ops : Switched(leaf.ops, sw)
     fsw(pp) = (out, x, τ) -> eval_rhs!(out, swops, x, pp, τ)
     local mon
+    # The mode at the start of the invocation is decided once, before its first
+    # evaluation. Which `every` entries a frozen sum evaluates anew depends on
+    # the step's size (§4.6 of spec/run-config.md), so a leaf with frozen
+    # operators decides again at every attempt at its first step.
+    decided = false
+    redecide = sw !== nothing && has_frozen(leaf.ops)
+    # Only a leaf binding or an `every` firing can change an ordinary
+    # frozen sum between trials. Held inputs still refresh on each trial.
+    refresh_trial = held || (
+        redecide && (
+            leaf_bound ||
+                any(op -> op isa FrozenTendency && any(!isnothing, op.every), leaf.ops.ops)
+        )
+    )
     # A located crossing (§16.6): the step's start and the bracket (lo, hi]
     # of sizes its first crossing lies in.
     event = nothing
@@ -312,8 +326,9 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
                 # binding is refused here, spec/methods.md §9).
                 freeze!(leaf.ops, u, pstep(0.0), t, min(dtmax, stops[1] - t))
                 if sw !== nothing
-                    sw_begin!(sw, _values(u), _values(p), ta, Δ)
+                    mon = sw_begin!(sw, _values(u), _values(p), ta, Δ)
                     T === Float64 || check_differentiable_mode(sw)
+                    decided = true
                 end
                 with_step_start(t) do
                     initial_step(fsw(p), u, t, tab.order, leaf.tol, dtmin, min(dtmax, stops[1] - t))
@@ -379,14 +394,13 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
             break
         end
         tiny = isstop && h < eps(abs(t))
-        starting = sw !== nothing && rec.accepted == 0
+        starting = sw !== nothing && (!decided || (redecide && rec.accepted == 0))
         if !tiny || starting
             pp = pstep(h)
             freeze!(leaf.ops, u, pp, t, h)
         end
-        # A retry can exclude a firing inside the first attempt (§4.6).
-        # Select the mode from the same frozen sums as this attempt.
         if starting
+            decided = true
             mon = sw_begin!(sw, _values(u), _values(p), ta, Δ)
             T === Float64 || check_differentiable_mode(sw)
         end
@@ -456,7 +470,10 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
                         function step(u, p, t, x, stored)
                             kx = (reuse_stage && stored !== nothing && (!leaf_bound || _f64(fsal_h) == _f64(x))) ? stored : nothing
                             px = step_params === nothing ? apply_bindings(p, lb, x, 0.0, 0.0) : step_params(x)
-                            held && freeze!(leaf.ops, u, px, t, x)
+                            # The frozen sum of a step of this size, as the next
+                            # attempt takes it: a shorter step may leave out a
+                            # firing (§4.6 of spec/run-config.md).
+                            refresh_trial && freeze!(leaf.ops, u, px, t, x)
                             r = forward_attempt(ctx, leaf, fsw, px, u, t, x, kx, adaptive, hist, sw, false, workspace, end_value)
                             nf += r.nf
                             return r.newton_fail || r.singular ? nothing : r.u
