@@ -85,13 +85,20 @@ def test_the_solver_of_each_supported_combination(spec, layout, expected):
     ("spec", "layout", "named"),
     [
         (LinsolveSpec(kind="block_tridiagonal"), DENSE, "block_tridiagonal"),
-        (LinsolveSpec(kind="gmres"), DENSE, "gmres"),
+        (LinsolveSpec(kind="gmres", precond="asm_lu"), DENSE, "asm_lu"),
+        (LinsolveSpec(kind="gmres", precond="column_bjacobi"), DENSE, "column_bjacobi"),
+        (LinsolveSpec(kind="gmres", fallback="asm_lu"), DENSE, "fallback 'asm_lu'"),
         (LinsolveSpec(kind="bicgstab"), DENSE, "bicgstab"),
         (LinsolveSpec(kind="matrix_free"), DENSE, "matrix_free"),
         (LinsolveSpec(kind="block_lu"), OtherLayout("matrix_free"), "matrix_free"),
         (LinsolveSpec(kind="dense_lu"), OtherLayout("column"), "column"),
         (LinsolveSpec(kind="dense_lu"), BLOCKS, "dense_lu.*block_diagonal"),
-        (LinsolveSpec(kind="block_lu", refine=2), BLOCKS, "refinement"),
+        (LinsolveSpec(kind="sparse_block_lu", refine=2), BLOCKS, "refinement"),
+        (
+            LinsolveSpec(kind="block_lu", refine=2),
+            BLOCKS,
+            "refine above 0.*'block_lu'.*factors in f64",
+        ),
     ],
 )
 def test_what_is_not_supported_is_named(spec, layout, named):

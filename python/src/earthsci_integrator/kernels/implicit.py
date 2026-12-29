@@ -100,7 +100,7 @@ class _Attempt:
         return (self.failure == Failure.NONE) & (self.fault.check < 0)
 
     def solve(self, b: jax.Array) -> jax.Array:
-        """Solve with the matrix `sigma I - J`."""
+        """Solve with the matrix `sigma M - J`."""
         return self.linear.solve(self.factors, b)
 
     def evaluate(self, f: RightHandSide, u: jax.Array, t: jax.Array) -> jax.Array:
@@ -121,7 +121,7 @@ class _Attempt:
     ) -> jax.Array:
         """Return z = h f(known + gamma z, t), found by Newton's method."""
         needed = self.goes_on
-        stage = Stage(known, self.gamma, t, self.h, self.sigma)
+        stage = Stage(known, self.gamma, t, self.h, self.sigma, self.linear.of_differential)
         made = newton_stage(f, self.solve, stage, self.u, guess, self.rate, newton, needed=needed)
         self.rate = made.rate
         self.fault = first_failed(self.fault, made.fault)
@@ -180,7 +180,9 @@ def sdirk_step(
     error = None
     if want_error and tab.error_estimate == "embedded_smoothed":
         assert tab.btilde is not None  # the estimate has them
-        error = attempt.solve(add_up(terms(tab.btilde, 1.0, z)) * attempt.sigma)
+        # In an algebraic row this sum is an increment of the unknown, and no error.
+        raw = linear.of_differential(add_up(terms(tab.btilde, 1.0, z)))
+        error = attempt.solve(raw * attempt.sigma)
     elif want_error:
         assert previous is not None and tab.divided_difference is not None
         error = _divided_difference(tab.divided_difference, previous, u, new, t, h)

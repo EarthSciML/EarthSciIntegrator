@@ -291,6 +291,8 @@ fn is_path_form(id: &str) -> bool {
 
 /// What the schedule checks need besides the tree.
 pub struct CheckContext<'a> {
+    /// Sources of maps between recorded lift sides (§7.8), absent from either side's operators.
+    pub crossing_sources: &'a BTreeSet<String>,
     pub rc: &'a RunConfig,
     pub info: &'a ModelInfo,
     pub ops: &'a BTreeMap<String, Operator>,
@@ -2006,26 +2008,14 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
                 .into_iter()
                 .find(is_discrete)
         })
-        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
+        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete))
+        .or_else(|| {
+            crate::derived::forcing_of(cx.info, cx.crossing_sources)
+                .into_iter()
+                .find(is_discrete)
+        });
     match discrete {
         Some(p) => require_refresh_hit(cx.rc, &p),
-        None => Ok(()),
-    }
-}
-
-/// The same rule for the data that the sources of the maps between the sides
-/// of a recorded lift read (§7.8): no operator of a side has such a map.
-pub(crate) fn crossing_refresh_hit(
-    rc: &RunConfig,
-    info: &ModelInfo,
-    sources: &BTreeSet<String>,
-) -> Result<()> {
-    let read = crate::derived::forcing_of(info, sources);
-    match read
-        .iter()
-        .find(|p| info.data_fed[*p].cadence == "discrete")
-    {
-        Some(p) => require_refresh_hit(rc, p),
         None => Ok(()),
     }
 }

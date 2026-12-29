@@ -4,7 +4,6 @@ import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import Any, NamedTuple
 
 import jax
@@ -17,6 +16,7 @@ from ..clock import (
     fixed_step_factorizations,
     fixed_step_rhs_calls,
     limited_inputs,
+    sample_slots,
     segment_inputs,
 )
 from ..errors import ConfigError, ForcingReadError, RunError, UnsupportedError
@@ -47,6 +47,7 @@ from ..program.records import (
 from ..program.segment import compile_segment
 from ..program.solve_node import describe_invalid
 from ..program.status import ReturnCode, Status
+from ..program.switching import Obstacle, describe_obstacle
 from ..schedule import walk
 from .checkpoints import (
     Checkpoints,
@@ -59,7 +60,9 @@ from .checkpoints import (
     kept_boundaries,
 )
 from .forcing import DeviceForcing
-from .results import Checkpoint, Failure, ForwardRun, Recovery, SolveCounts
+from .restart import Counts
+from .results import Checkpoint, Failure, ForwardRun, Recovery
+from .run_files import RunFiles
 from .tape import Recorded, make_tape
 from .walk import walk_of
 
@@ -102,7 +105,14 @@ def run(
     -------
     ForwardRun
         The result. A run that fails returns too: `retcode` and `failure` say why, and the
-        state is the one after the last completed macro step.
+        state is the one after the last completed macro step. The outputs reached inside the
+        macro step that failed are kept.
+
+    Raises
+    ------
+    UnsupportedError
+        The run uses a construct that this runtime does not implement, or its trajectory
+        needs one, as a sliding mode of a method that cannot slide.
     """
     spec = spec_of(plan)
     if saveat is not None:
@@ -110,8 +120,14 @@ def run(
         times = np.unique(np.asarray(saveat, dtype=float))
         spec = replace(spec, output_times=times[(times > t0) & (times <= tf)])
     context = build_context(spec)
-    stepper = Stepper(spec, context, build_clock(spec, context))
-    return stepper.run(first_checkpoint(spec, context, u0, p))
+    clock = build_clock(spec, context)
+    stepper = Stepper(spec, context, clock)
+    start = first_checkpoint(spec, context, u0, p)
+    _refuse_fixed_parameters(spec.problem, start.p)  # before a file is made
+    with RunFiles(spec, context, clock, start, stepper.work) as files:
+        result = stepper.run(files.start, files=files)
+    own = Counts(**{name: getattr(result, name) for name in vars(files.before)})
+    return replace(result, **vars(files.before + own))
 
 
 def spec_of(plan: LoadedPlan | RunSpec) -> RunSpec:
@@ -142,8 +158,29 @@ class Stepper:
         self._segment = build_program(context)
         self._program: Program | None = None
 
-    def run(self, start: Checkpoint, macro_steps: int | None = None) -> ForwardRun:
-        """Run from `start` over some macro steps, by default to the end of the interval."""
+    def work(self, first: int, last: int) -> Counts:
+        """Return the work counted by the host for macro steps first through last - 1."""
+        clock, context = self.clock, self.context
+        factored = fixed_step_factorizations(clock, context, last, first)
+        rhs_calls = fixed_step_rhs_calls(clock, context, last, first)
+        steps = [leaf.within(first, last)[1] for leaf in clock.leaves]
+        return Counts(
+            accepted=int(sum(s.stop - s.start for s in steps)),
+            rhs_calls=rhs_calls,
+            jacobians=factored,
+            factorizations=factored,
+        )
+
+    def run(
+        self,
+        start: Checkpoint,
+        macro_steps: int | None = None,
+        files: RunFiles | None = None,
+    ) -> ForwardRun:
+        """Run from `start` over some macro steps, by default to the end of the interval.
+
+        `files` are those to write at the stops, if any.
+        """
         clock, context, spec = self.clock, self.context, self.spec
         first = start.macro_index
         last = self._last(start, macro_steps)
@@ -151,43 +188,27 @@ class Stepper:
         if self._program is None:
             self._program = Program(self._segment, spec, context, clock)
         before = self._program.compilations
-        trajectory = self._program.advance(start, last)
+        trajectory = self._program.advance(start, last, files)
         done, carry = trajectory.macro_steps, trajectory.carry
         status = jax.device_get(carry.status)
         failure = trajectory.failure
         if status.code != ReturnCode.Success:
             failure = describe_failure(status, context)
-        # The host counts the steps from tables, and the program the steps it chooses.
-        factored = fixed_step_factorizations(clock, context, done, first)
-        rhs_calls = fixed_step_rhs_calls(clock, context, done, first)
-        work = carry.counts.work
-        steps = [leaf.within(first, done)[1] for leaf in clock.leaves]
         end = trajectory.checkpoints[-1]
-        if context.has_limited_steps:
-            due = slice(*np.searchsorted(spec.output_times, [start.t, end.t], side="right"))
-        else:
-            due = slice(*np.searchsorted(clock.output_steps, [first, done], side="right"))
         recorded = trajectory.recorded
         return ForwardRun(
-            times=np.concatenate([[start.t], spec.output_times[due]]),
+            times=np.concatenate([[start.t], clock.output_times[trajectory.outputs]]),
             states=np.concatenate([start.u[None], trajectory.states]),
             retcode="Success" if failure is None else failure.code,
             failure=failure,
             final_time=end.t,
             final_state=end.u,
-            accepted=int(sum(s.stop - s.start for s in steps) + np.sum(carry.counts.accepted)),
-            rejected=int(np.sum(carry.counts.rejected)),
-            rhs_calls=int(rhs_calls + np.sum(work.rhs)),
-            jacobians=int(factored + np.sum(work.jacobians)),
-            factorizations=int(factored + np.sum(work.factorizations)),
+            **vars(self.work(first, done) + Counts.from_carry(jax.device_get(carry.counts))),
             tape=(
                 make_tape(clock, context, recorded, start, done) if spec.options.history else None
             ),
             checkpoints=trajectory.checkpoints,
             recoveries=_recoveries(clock, context, trajectory, start),
-            solves=SolveCounts(
-                *(int(np.sum(count)) for count in jax.device_get(carry.counts.solves))
-            ),
             integral=float(end.integrals[0]) if end.integrals.size else None,
             compilations=self._program.compilations - before,
         )
@@ -248,10 +269,10 @@ def _recoveries(
 
 def _refuse_unsupported(spec: RunSpec) -> None:
     """Raise `UnsupportedError` for the first setting that the run loop does not serve."""
-    output = spec.config.output
+    config = spec.config
     refused = {
-        "restart files": spec.config.restart is not None,
-        "output streams": output is not None and bool(output.sinks),
+        "restart files of a run without step.dt or step.limits": config.restart is not None
+        and not (config.step.dt or config.step.limits),
         "checkpoints in a directory": spec.options.checkpoint_dir is not None,
     }
     if spec.config.adjoint is not None and spec.options.history:
@@ -294,8 +315,11 @@ class Trajectory:
 
     macro_steps: int
     """The macro steps completed since the start of the run."""
+    outputs: np.ndarray
+    """The positions in `RunClock.output_times` of the outputs reached, ascending. Those inside a
+    macro step that failed later are among them."""
     states: np.ndarray
-    """[outputs reached, degrees of freedom]: the state at each output time reached."""
+    """[outputs reached, degrees of freedom]: the state at each."""
     checkpoints: Checkpoints
     recorded: Recorded
     recoveries: RecoveryRecords
@@ -310,17 +334,17 @@ class Trajectory:
 class _Begun(NamedTuple):
     """The start of a macro step of several parts, to which a fault in any of them returns."""
 
-    states: int
     records: int
-    """The entries that the lists of states and of records had."""
+    """The entries that the list of records had."""
     carry: Carry
 
 
 class Program:
     """The segment program of a run, and the loop that calls it.
 
-    A macro step inside which data changes is taken in parts, one call or more for each. Below,
-    a macro step is such a part, except where the other is said to be the run's.
+    A macro step inside which data changes or a stream has a record is taken in parts, one call
+    or more for each. Below, a macro step is such a part, except where the other is said to be
+    the run's.
 
     It is compiled at the first call. When a macro step does not fit empty record buffers,
     the program is compiled once more, with buffers of the size it asked for.
@@ -342,15 +366,20 @@ class Program:
         self._compiled: SegmentProgram | None = None
         capacities = context.options.capacities
         total = clock.macro.count
-        # The run has fewer macro steps than parts if data changes inside some of them.
+        # The run has fewer macro steps than parts if the host acts inside some of them.
         first = self._parts.first
         self._kept = np.zeros(total + 1, bool)
         self._kept[first] = kept_boundaries(context.config, context.options.history, first.size - 1)
+        self._slots = sample_slots(clock)
         # A call that enters a macro step of several parts begins with it, so that the state to
         # which a fault in a later part returns is at hand.
         cut = first[:-1][np.diff(first) > 1]
-        output_ends = np.concatenate([clock.output_steps, self._forcing.rows, cut, [total]])
-        self._stops = np.unique(output_ends[output_ends > 0])
+        self._stop_times = np.unique(
+            np.concatenate([clock.output_ends, clock.restart_times, clock.macro.bounds[-1:]])
+        )
+        stops = np.searchsorted(clock.macro.bounds, self._stop_times)
+        ends = np.concatenate([stops, self._forcing.rows, cut])
+        self._stops = np.unique(ends[ends > 0])
         longest = _MOST_MACRO_STEPS
         if not context.has_limited_steps:
             longest = int(np.diff(self._stops, prepend=0).max())
@@ -440,9 +469,8 @@ class Program:
             tf = float(clock.macro.bounds[-1])
             if t >= tf or done == last:
                 return None
-            outputs = clock.output_times
-            output = outputs[np.searchsorted(outputs, t, side="right") :][:1]
-            until = min(tf, self._forcing.next_change(t), *output.tolist())
+            stop = float(self._stop_times[np.searchsorted(self._stop_times, t, side="right")])
+            until = min(stop, self._forcing.next_change(t))
             count = most if last is None else min(most, last - done)
         else:
             assert last is not None  # the host knows how many macro steps there are
@@ -527,22 +555,24 @@ class Program:
             self.compilations += not options.disable_jit
         return self._compiled(carry, inputs)
 
-    def advance(self, start: Checkpoint, last: int | None) -> Trajectory:
+    def advance(
+        self, start: Checkpoint, last: int | None, files: RunFiles | None = None
+    ) -> Trajectory:
         """Take the run's macro steps from `start` to `last - 1`, or until a fault.
 
         Without `last` they are those to the end of a run whose macro steps limits choose.
 
         A call of the program ends at the latest at the next stop, which is a macro step at
-        whose end an output is due or data changes, and when it has as many checkpoints as it
-        can keep. A call that ends early because another buffer is full loses nothing: the next
-        one starts at the first macro step not completed, with empty buffers.
+        whose end an output or a restart file is due or data changes, and when it has as many
+        checkpoints as it can keep. A call that ends early because another buffer is full loses
+        nothing: the next one starts at the first macro step not completed, with empty buffers.
         """
         try:
-            return self._advance(start, None if last is None else self._parts.before(last))
+            return self._advance(start, None if last is None else self._parts.before(last), files)
         finally:
             self._forcing.close()
 
-    def _advance(self, start: Checkpoint, last: int | None) -> Trajectory:
+    def _advance(self, start: Checkpoint, last: int | None, files: RunFiles | None) -> Trajectory:
         context, clock = self.context, self.clock
         history = context.options.history
         self._keep(start.p)
@@ -558,7 +588,16 @@ class Program:
             )
         )
         done, t = self._parts.before(start.macro_index), start.t
+        outputs = [np.empty(0, int)]
         states = [np.empty((0, start.u.size), start.u.dtype)]
+
+        def take(positions: np.ndarray, carry: Carry) -> None:
+            """Copy to the host the states of those of some outputs that the run reports."""
+            if (positions := positions[clock.reported[positions]]).size > 0:
+                slots = self._slots[positions]
+                outputs.append(positions)
+                states.append(np.asarray(_due_states(carry.records.samples, carry.u, slots)))
+
         drained = [_drain(carry.records, np.zeros(self._rows.size, int))]
         invocations = np.zeros(len(context.leaf_numbers), np.int64)  # of each leaf, before a call
         rows_before = 0
@@ -566,7 +605,7 @@ class Program:
         while (ahead := self._ahead(done, t, last)) is not None:
             macro_step = self._parts.completed(done)
             if self._parts.begins_several(done):
-                begun = _Begun(len(states), len(drained), _without_buffers(carry))
+                begun = _Begun(len(drained), _without_buffers(carry))
             try:
                 count, until, forcing = self._within_reach(done, t, *ahead)
             except ForcingReadError as error:
@@ -607,32 +646,33 @@ class Program:
                 checkpoints.append(drain_checkpoints(carry.records, stored))
             done += completed
             if code != ReturnCode.Success:
+                # The leaf accepted its steps up to this time, and stored the samples there.
+                accepted = clock.output_times <= float(carry.status.node_t)
+                inside = clock.output_inside & (clock.output_steps == done + 1)
+                take(np.flatnonzero(inside & accepted), carry)
                 break
             if full and completed == 0:
                 self._grow(needed, macro_step)
                 carry = self._with_buffers(carry)
             if completed and t == until:
-                limited = context.has_limited_steps
-                ends, now = (clock.output_times, t) if limited else (clock.output_steps, done)
-                first = np.searchsorted(ends, now, side="left")
-                end = np.searchsorted(ends, now, side="right")
-                if first < end:
-                    inside = int(np.count_nonzero(clock.output_inside[first:end]))
-                    at_end = int(end - first) - inside
-                    states.append(
-                        np.asarray(_due_states(carry.records.samples, carry.u, inside, at_end))
-                    )
+                if files is not None:
+                    whole = self._parts.before(self._parts.completed(done)) == done
+                    files.at_stop(t, carry, completed=whole)
+                first = np.searchsorted(clock.output_ends, t, side="left")
+                take(np.arange(first, np.searchsorted(clock.output_ends, t, side="right")), carry)
         completed = self._parts.completed(done)
         if self._parts.before(completed) != done:
-            # The run's macro step did not happen, nor what its parts recorded.
+            # The run's macro step did not happen, nor what its parts recorded. The outputs that
+            # they reached stay, as the records of the streams do.
             assert begun is not None  # made at the start of every macro step of several parts
-            del states[begun.states :], drained[begun.records :]
+            del drained[begun.records :]
             carry = begun.carry._replace(status=carry.status)
         if completed > Checkpoints(checkpoints)[-1].macro_index:
             checkpoints.append(boundary_now(carry))
         whole = jax.tree.map(lambda *parts: np.concatenate(parts), *drained)
         return Trajectory(
             macro_steps=completed,
+            outputs=np.concatenate(outputs),
             states=np.concatenate(states),
             checkpoints=Checkpoints(checkpoints),
             recorded=Recorded(
@@ -673,15 +713,17 @@ def _without_buffers(carry: Carry) -> Carry:
     return jax.tree.map(lambda x: jnp.array(x, copy=True), carry._replace(records=records))
 
 
-@partial(jax.jit, static_argnums=(2, 3))
-def _due_states(samples: jax.Array, u: jax.Array, inside: int, at_end: int) -> jax.Array:
-    """Return the states a stop's outputs ask for: the first samples, then `u`.
+@jax.jit
+def _due_states(samples: jax.Array, u: jax.Array, slots: np.ndarray) -> jax.Array:
+    """Return the states a stop's outputs ask for: the samples in `slots`, and `u` for slot -1.
 
     They are new arrays, so the next call may reuse the memory of the arguments. Nothing
-    else leaves the device for an output. `at_end` is more than 1 only when several output
-    times fall on one boundary.
+    else leaves the device for an output.
     """
-    return jnp.concatenate([samples[:inside], jnp.broadcast_to(u, (at_end, u.size))])
+    now = jnp.broadcast_to(u, (slots.size, u.size))
+    if samples.shape[0] == 0:
+        return now
+    return jnp.where(slots[:, None] < 0, now, samples[jnp.maximum(slots, 0)])
 
 
 class _Drained(NamedTuple):
@@ -710,9 +752,18 @@ def _drain(records: Records, fill: np.ndarray) -> _Drained:
 
 
 def describe_failure(status: Status, context: BuildContext) -> Failure:
-    """Return a status word that holds a fault with names in place of numbers."""
+    """Return a status word that holds a fault with names in place of numbers.
+
+    Raises `UnsupportedError` when the fault is that the trajectory needs what this runtime does
+    not implement.
+    """
     code = ReturnCode(int(status.code)).name
     node = list(context.node_numbers)[int(status.node)]
+    if status.code == ReturnCode.Unsupported:
+        obstacle, first, second, _ = status.details.tolist()
+        explain = context.problem.explain_surface or "number {}".format
+        what = describe_obstacle(Obstacle(obstacle), first, second, explain)
+        raise UnsupportedError(f"{what}, met at t = {float(status.node_t)}", node)
     macro_step, time = int(status.macro_index), float(status.node_t)
     unit = int(status.unit) if status.unit >= 0 else None
     document = None
@@ -727,7 +778,7 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
         )
         if problem.explain_check is not None:
             what += ": " + problem.explain_check(number, int(status.check), details)
-    elif code == ReturnCode.SolveFailure.name:
+    elif code in (ReturnCode.SolveFailure.name, ReturnCode.InitialFailure.name):
         what += describe_invalid(status, context)
     where = f"schedule node {node!r}" + ("" if unit is None else f", unit {unit}")
     return Failure(

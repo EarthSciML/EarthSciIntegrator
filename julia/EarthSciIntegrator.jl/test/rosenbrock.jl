@@ -388,6 +388,23 @@ using LinearAlgebra: I
         @test isapprox(rb.u, rd.u; rtol = 1.0e-12)
     end
 
+    @testset "retry without a workspace keeps dense storage" begin
+        E = EarthSciIntegrator
+        m = E.method_for(TABLEAUS["Rodas4"])
+        op = E.Photochemistry(32)
+        ls = LinsolveSpec(:dense_lu, true)
+        ctx = E.RosenbrockContext(op, ls, E.structure(op), false, Int[])
+        u = zeros(96)
+        p = toy_problem("toy:photostationary_cells").p
+        J = DenseJacobian{Float64}(length(u))
+        kept = E.KeptJacobian(true, J)
+        retry() = E._rosenbrock_linearization(m, ctx, u, p, 0.0, 1.0, nothing, kept)
+        factor() = E.factor_W(J, inv(m.gamma), ls)
+        @test first(retry()) === J
+        factor()
+        @test (@allocated retry()) < (@allocated factor()) + sizeof(J.A) ÷ 2
+    end
+
     @testset "singular W" begin
         # forced_decay has J = -k, so k = -1/(hγ) makes Ŵ = 1/(hγ) - J exactly zero.
         γ = TABLEAUS["Rodas4"].gamma

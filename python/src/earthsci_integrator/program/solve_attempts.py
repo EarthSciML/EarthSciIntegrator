@@ -1,4 +1,7 @@
-"""The attempts of a `solve` node: its bounds, its equations and its recovery ladder.
+"""The attempts of a solve: its bounds, its equations and its recovery ladder.
+
+The solve is that of a `solve` node, or the one that makes the unknowns of a `coupled` node
+consistent, which can have the equations of several operators.
 
 An invocation makes one attempt after another, in one loop over the rows of a table that is
 fixed when the program is built: the node's own method, and then each recovery action. The
@@ -32,7 +35,7 @@ from ..kernels.algebraic import (
     no_work,
     same_bits,
 )
-from ..kernels.explicit import first_failed
+from ..kernels.explicit import RightHandSide, first_failed
 from ..kernels.iteration import (
     Convergence,
     NewtonStep,
@@ -40,6 +43,7 @@ from ..kernels.iteration import (
     RelativeChange,
     iterate,
 )
+from ..kernels.linear.krylov import GMRES, DiagonalPreconditioner
 from ..kernels.linear.rows import BlockLayout
 from ..kernels.relaxation import Relaxation, relax
 from ..numerics import call_operator
@@ -51,6 +55,7 @@ from ..operators.interface import (
     Forcing,
     FrozenSamples,
     HoldingOperator,
+    Operator,
     no_document_fault,
 )
 from ..problem import StateVariable
@@ -69,7 +74,7 @@ from ..schedule import (
 )
 from .bindings import as_index
 from .context import BuildContext
-from .linearization import SOLVE_LINSOLVES, build_solve_linearization
+from .linearization import BLOCK_SOLVERS, SOLVE_LINSOLVES, build_solve_linearization
 from .storage import cell_numbers, group_numbers
 
 
@@ -77,6 +82,16 @@ def _any_method(node: SolveNode, has: Callable[[NonlinearMethod | AlternateMetho
     """Return whether the node's method, or one that it recovers with, has an option."""
     others = (action for action in node.method.recover if isinstance(action, AlternateMethod))
     return has(node.method) or any(map(has, others))
+
+
+def keeps_jacobian_through_subcycle(node: SolveNode) -> bool:
+    """Return whether an iteration of the node has `newton.chord: "subcycle"`."""
+    return _any_method(
+        node,
+        lambda method: (
+            isinstance(method.iteration, Newton) and method.iteration.chord == "subcycle"
+        ),
+    )
 
 
 UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
@@ -87,20 +102,33 @@ UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
         ),
     ),
     (
-        "newton.inexact",
-        lambda node: _any_method(
-            node, lambda method: isinstance(method.iteration, Newton) and method.iteration.inexact
+        "linsolve {0.method.linsolve.kind!r} with precond {0.method.linsolve.precond!r} of a "
+        "solve node",
+        lambda node: (
+            (spec := node.method.linsolve) is not None
+            and spec.precond not in (None, "bjacobi_ilu0", "none")
         ),
     ),
     (
-        "newton.chord 'subcycle'",
+        "linsolve {0.method.linsolve.kind!r} with a fallback of a solve node",
+        lambda node: (spec := node.method.linsolve) is not None and spec.fallback is not None,
+    ),
+    (
+        "linsolve {0.method.linsolve.kind!r} with iterative refinement of a solve node",
+        lambda node: node.method.linsolve is not None and bool(node.method.linsolve.refine),
+    ),
+    (
+        "newton.shift with newton.inexact",
         lambda node: _any_method(
             node,
             lambda method: (
-                isinstance(method.iteration, Newton) and method.iteration.chord == "subcycle"
+                isinstance(method.iteration, Newton)
+                and method.iteration.inexact
+                and method.iteration.shift is not None
             ),
         ),
     ),
+    ("newton.chord 'subcycle'", keeps_jacobian_through_subcycle),
     (
         "ptc.step_limit",
         lambda node: _any_method(
@@ -284,6 +312,8 @@ class Invocation:
 
     node: SolveNode
     context: BuildContext
+    operators: tuple[Operator, ...]
+    """One, or several of which `equations` then says nothing."""
     equations: AlgebraicEquations
     states: tuple[StateVariable, ...]
     lower: _Quantity
@@ -296,13 +326,16 @@ class Invocation:
             if uses(node):
                 raise UnsupportedError(construct.format(node), node.id)
         problem = context.problem
-        equations = problem.algebraic.get(node.operator)
-        if equations is None:
-            raise ConfigError(
-                f"schedule node {node.id!r}: operator {node.operator!r} has no algebraic equations"
-            )
+        for name in node.operators:
+            if name not in problem.algebraic:
+                raise ConfigError(
+                    f"schedule node {node.id!r}: operator {name!r} has no algebraic equations"
+                )
+        equations = AlgebraicEquations()
+        if not node.solved_with:
+            equations = problem.algebraic[node.operator]
         states = context.states(node)
-        if {state.name for state in states} != set(node.unknowns):
+        if node.unknowns and {state.name for state in states} != set(node.unknowns):
             raise ConfigError(
                 f"schedule node {node.id!r}: the unknowns {sorted(node.unknowns)} are not those "
                 f"of operator {node.operator!r}"
@@ -313,6 +346,7 @@ class Invocation:
         return cls(
             node,
             context,
+            tuple(problem.operators[name] for name in node.operators),
             equations,
             states,
             _quantity(lower, -np.inf, *shared),
@@ -542,6 +576,11 @@ class Invocation:
 
     # The equations and the methods
 
+    def residual(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> RightHandSide:
+        """Return the equations at a model state as a function of the unknowns and the time `t`."""
+        system = self._system(self.node.method, u, t, forcing, {})
+        return lambda z, _: system.residual(z, p)
+
     def _system(
         self,
         method: NonlinearMethod,
@@ -555,11 +594,17 @@ class Invocation:
         `held` has the values of the observeds that the solve does not change.
         """
         node, observeds = self.node, self.equations.observeds
-        operator = self.context.problem.operators[node.operator]
+        operators = self.operators
         if held:
-            operator = cast(HoldingOperator, operator).given(held)
+            operators = tuple(cast(HoldingOperator, each).given(held) for each in operators)
             observeds = None if observeds is None else observeds.given(held)
-        unknowns = as_index(operator.writes)
+        operator = operators[0]
+        size = self.context.positions(node).size
+        unknowns = as_index(self.context.positions(node))
+        parts = [
+            as_index(np.searchsorted(self.context.positions(node), each.writes))
+            for each in operators
+        ]
 
         def place(z: jax.Array) -> jax.Array:
             return u.at[unknowns].set(z.astype(u.dtype))
@@ -570,7 +615,15 @@ class Invocation:
             return Evaluation(value, made.fault)
 
         def residual(z: jax.Array, p: jax.Array) -> Evaluation:
-            return in_f64(call_operator(operator.rhs, place(z), p, t, forcing))
+            model = place(z)
+            if len(operators) == 1:
+                return in_f64(call_operator(operator.rhs, model, p, t, forcing))
+            value, fault = jnp.zeros(size), no_document_fault()
+            for each, part in zip(operators, parts, strict=True):
+                made = in_f64(call_operator(each.rhs, model, p, t, forcing))
+                value = value.at[part].set(made.value)
+                fault = first_failed(fault, made.fault)
+            return Evaluation(value, fault)
 
         def sample(z: jax.Array, p: jax.Array) -> FrozenSamples:
             assert observeds is not None
@@ -585,7 +638,7 @@ class Invocation:
             observeds=None if observeds is None else sample,
             layout=None,
             solver=None,
-            linear_blocks=Blocks.whole(operator.writes.size),
+            linear_blocks=Blocks.whole(size),
             block_solve=False,
             independent=False,
             bounded=self._bounded,
@@ -601,30 +654,36 @@ class Invocation:
                 f"schedule node {node.id!r}: operator {operator.name!r} has no Jacobian with "
                 "frozen observeds"
             )
-        differentiated = observeds.frozen if freezes and observeds is not None else operator
-        assert differentiated is not None
+        differentiated = operators
+        if freezes:
+            assert observeds is not None and observeds.frozen is not None
+            differentiated = (observeds.frozen,)
         formed = build_solve_linearization(node, linsolve, self.context, differentiated)
-        by_cell = linsolve.kind != "dense_lu"
+        by_cell = linsolve.kind in BLOCK_SOLVERS
         cells = cell_numbers(operator, self.states) if by_cell else None
 
         def jacobian(z: jax.Array, p: jax.Array, values: _Values) -> Evaluation:
             linear = formed.given({operator.name: values}) if freezes else formed
             return in_f64(linear.jacobian(place(z), p, t, forcing))
 
+        layout, solver = cast(BlockLayout, formed.layout), formed.solver
+        inexact = isinstance(method.iteration, Newton) and method.iteration.inexact
+        if inexact and not isinstance(solver, GMRES):
+            solver = GMRES(layout, solver if by_cell else DiagonalPreconditioner())
         return replace(
             system,
             jacobian=jacobian,
-            layout=cast(BlockLayout, formed.layout),
-            solver=formed.solver,
+            layout=layout,
+            solver=solver,
             linear_blocks=system.linear_blocks if cells is None else Blocks.of(cells),
             block_solve=by_cell,
-            independent=by_cell and self._cells_are_independent,
+            independent=by_cell and not inexact and self._cells_are_independent,
         )
 
     @cached_property
     def _cells_are_independent(self) -> bool:
         """Whether the residual in a cell reads the unknowns of that cell only."""
-        operator = self.context.problem.operators[self.node.operator]
+        (operator,) = self.operators
         couplings = getattr(operator, "couplings", None)
         if couplings is None or self.equations.is_local_to is None:
             return couplings is None and cell_numbers(operator, self.states) is not None
@@ -672,7 +731,10 @@ class Invocation:
         match iteration:
             case Newton():
                 step = NewtonStep(
-                    backtracking=backtracking, chord=bool(iteration.chord), shift=iteration.shift
+                    backtracking=backtracking,
+                    chord=bool(iteration.chord),
+                    shift=iteration.shift,
+                    inexact=iteration.inexact,
                 )
             case Picard():
                 relaxes = any(isinstance(a, UnderrelaxFrozen) for a in method.recover)
@@ -706,7 +768,7 @@ class Invocation:
 
     def _relaxed_blocks(self, method: Relax) -> Blocks:
         """Return the unknowns that stop together in a `relax` method."""
-        operator = self.context.problem.operators[self.node.operator]
+        (operator,) = self.operators
         if method.group:
             return Blocks.of(group_numbers(self.states, method.group_dims))
         cells = cell_numbers(operator, self.states)

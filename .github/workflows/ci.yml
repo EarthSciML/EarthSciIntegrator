@@ -146,7 +146,11 @@ jobs:
         run: |
           julia --project=julia/EarthSciIntegrator.jl -e '
             using Pkg
-            include("tools/julia-ast.jl")
+            # Defer Pkg.add precompilation to Pkg.test, which builds
+            # EarthSciAST again with the test environment and flags.
+            withenv("JULIA_PKG_PRECOMPILE_AUTO" => "0") do
+                include("tools/julia-ast.jl")
+            end
             @info "Julia runner CPU" Sys.CPU_NAME
             if ENV["JULIA_CI_REGISTRY"] == "cached"
                 @info "Resolving against the registry from the matching main CI depot"
@@ -199,6 +203,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - name: Validate the Rust API examples manifest
+        run: cargo metadata --manifest-path docs/api/examples/rust/Cargo.toml --no-deps --format-version 1 > /dev/null
       # rustfmt and clippy run in lint.yml, on a pinned toolchain.
       - name: Check that the planner and earthsci-ast share jsonschema
         run: |
@@ -337,7 +343,13 @@ jobs:
       - run: ruff check . && ruff format --check .
       - run: mypy src
         working-directory: python
-      - run: python -m pytest -q -n auto
+      # Keep other pytest workers off the CPU during solver scaling measurements.
+      - name: Measure solver scaling and run Python tests
+        run: |
+          timing_status=0
+          python -m pytest -q -m solver_timing || timing_status=$?
+          python -m pytest -q -n auto -m "not solver_timing"
+          exit "$timing_status"
         working-directory: python
       # Cases that need a construct this runtime lacks are skipped by name;
       # `check` compares them with python/tests/conformance_expected.json.

@@ -10,12 +10,12 @@ import numpy as np
 from ..errors import ConfigError, UnsupportedError
 from ..numerics import total
 from ..problem import Problem
-from ..schedule import Functional, LeafNode, RunConfig
+from ..schedule import Functional, RunConfig, StepOptions
 from ..tableau import tableau
 
 
-def _root(config: RunConfig) -> LeafNode | None:
-    return config.schedule if isinstance(config.schedule, LeafNode) else None
+def _root(config: RunConfig) -> StepOptions | None:
+    return config.schedule if isinstance(config.schedule, StepOptions) else None
 
 
 UNSUPPORTED: tuple[tuple[str, Callable[[RunConfig], bool]], ...] = (

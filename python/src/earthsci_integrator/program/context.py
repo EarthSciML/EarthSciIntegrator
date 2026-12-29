@@ -17,6 +17,7 @@ import numpy as np
 from ..operators.interface import MapOperator, ReadingMap, SamplingOperator
 from ..problem import Problem, RunOptions, RunSpec, StateVariable
 from ..schedule import (
+    CoupledNode,
     EveryNode,
     MapNode,
     RunConfig,
@@ -68,14 +69,16 @@ class BuildContext:
     """The functional that the run accumulates over time."""
 
     in_parts: bool = False
-    """Whether data can change inside a macro step, which is then cut into parts
-    (`MacroParts`). Only a leaf that is the whole schedule lands on such times."""
+    """Whether data can change inside a macro step, or a stream have a record there. The macro
+    step is then cut into parts (`MacroParts`). Only a leaf that is the whole schedule lands on
+    such times."""
     replayed: bool = False
     """Whether every choice of the run is taken from a tape."""
     for_adjoint: bool = False
     """Whether this is a replay that keeps what the adjoint of its steps reads."""
     map_numbers: Mapping[str, int] = field(default_factory=dict)
-    """`map` nodes, in a replay for an adjoint only. Their cursors, which count invocations,
+    """`map` nodes, and `coupled` nodes with algebraic unknowns, in a replay for an adjoint only.
+    It keeps a model state for each of their invocations, which their cursors count. These
     follow those of the tables."""
 
     @property
@@ -135,6 +138,12 @@ class BuildContext:
         writes = [self.problem.operators[name].writes for name in names]
         return unique_indices(np.concatenate(writes))
 
+    def algebraic_rows(self, node: StepOptions) -> np.ndarray | None:
+        """Return which of the `positions` of a node are algebraic unknowns, as bool, or `None`
+        if none are."""
+        solve = node.initialization if isinstance(node, CoupledNode) else None
+        return None if solve is None else np.isin(self.positions(node), self.positions(solve))
+
     def states(self, node: StepOptions | SolveNode) -> tuple[StateVariable, ...]:
         """Return the states that a node advances or solves for, in the model's order."""
         first = set(self.positions(node).tolist())
@@ -185,6 +194,16 @@ class BuildContext:
         """The `solve` nodes, in the order of `solve_numbers`."""
         return tuple(node for node in walk(self.config.schedule) if isinstance(node, SolveNode))
 
+    @cached_property
+    def initializations(self) -> tuple[SolveNode, ...]:
+        """The solves at the start of the invocations of the `coupled` nodes that have algebraic
+        unknowns. Their entries of `Carry.warm` and `Counts.solves` follow those of `solves`."""
+        return tuple(
+            solve
+            for node in walk(self.config.schedule)
+            if isinstance(node, CoupledNode) and (solve := node.initialization) is not None
+        )
+
     def last_pass_positions(self, node: SolveNode) -> np.ndarray:
         """Return the positions of the states that the `last_pass` of a `solve` node sets."""
         states = [self.problem.layout.positions(state) for state, _ in node.last_pass]
@@ -231,6 +250,8 @@ def build_context(
     nodes = tuple(walk(root))
     leaves = [node for node in nodes if isinstance(node, StepOptions)]
     timed = _with_host_times(root, spec.config.step.dt is not None)
+    output = spec.config.output
+    writes_streams = output is not None and bool(output.sinks)
     return BuildContext(
         problem=spec.problem,
         config=spec.config,
@@ -259,7 +280,7 @@ def build_context(
         in_parts=(
             isinstance(root, StepOptions)
             and not root.takes_one_step
-            and spec.forcing_times.size > 0
+            and (spec.forcing_times.size > 0 or (writes_streams and not replayed))
             # Every change ends a macro step that limits choose.
             and not spec.config.step.limits
             # The reverse sweep takes every step of such a leaf as a macro step.
@@ -267,7 +288,15 @@ def build_context(
         ),
         replayed=replayed,
         for_adjoint=for_adjoint,
-        map_numbers=_number(node.id for node in nodes if for_adjoint and isinstance(node, MapNode)),
+        map_numbers=_number(
+            node.id
+            for node in nodes
+            if for_adjoint
+            and (
+                isinstance(node, MapNode)
+                or (isinstance(node, CoupledNode) and node.initialization is not None)
+            )
+        ),
     )
 
 

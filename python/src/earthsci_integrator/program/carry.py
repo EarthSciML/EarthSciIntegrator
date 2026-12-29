@@ -61,7 +61,8 @@ class Counts(NamedTuple):
     rejected: jax.Array
     work: Work
     solves: SolveWork
-    """Each field is int64[solve nodes], indexed by `solve_numbers`."""
+    """Each field is int64[solves], first the `solve` nodes by `solve_numbers` and then
+    `BuildContext.initializations`."""
 
     def with_solve(self, solve: int, work: SolveWork) -> "Counts":
         """Return the counts with the work of an invocation of a `solve` node added."""
@@ -83,6 +84,14 @@ class Paused(NamedTuple):
     """int64: the step attempts of a leaf that chooses its steps."""
     carried: Any
     """What its method keeps from the last step, a pytree that only the method reads."""
+    reusable: jax.Array
+    """f64: the size of the last step, if the next can reuse its last evaluation, or NaN. Only a
+    leaf whose fixed steps the program counts reads it."""
+    integral: jax.Array
+    """f64: that of the functional over the parts so far."""
+    watch: Any = None
+    """A `Watch`, which says which side of its switching surfaces the leaf is on, and what its
+    search for a crossing knows. `None` for a leaf without any."""
 
 
 class TrialHolds(NamedTuple):
@@ -120,7 +129,7 @@ class Carry(NamedTuple):
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
     """f64: the model's initial value of the unknowns of each `solve` node, indexed by
-    `solve_numbers`. A node with `warm_start: "initial"` starts from them, and so does a
+    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with `warm_start: "initial"` starts from them, and so does a
     recovery that reverts to them."""
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
@@ -202,11 +211,12 @@ class SolutionTable(NamedTuple):
 
 
 class MacroParts(NamedTuple):
-    """How the rows of a call make up macro steps, when data changes inside some of them.
+    """How the rows of a call make up macro steps, when the host acts inside some of them.
 
-    A macro step is cut where data changes, because a call has the data of one epoch only. Each
-    part is then a row of `SegmentInputs`. The leaf that is the whole schedule goes on in each
-    part where it stopped in the one before, as if nothing had come between.
+    A macro step is cut where data changes, because a call has the data of one epoch only, and
+    where a stream has a record. Each part is then a row of `SegmentInputs`. The leaf that is
+    the whole schedule goes on in each part where it stopped in the one before, as if nothing
+    had come between.
     """
 
     continues: jax.Array
@@ -217,6 +227,13 @@ class MacroParts(NamedTuple):
     """f64[M]: the length of its macro step."""
     taken: jax.Array
     """int32[M]: the rows of the leaf's table that earlier parts of the macro step took."""
+    changes: jax.Array
+    """bool[M]: whether data changes at the end of a part inside a macro step."""
+    keeps_mode: jax.Array
+    """bool[M]: whether a leaf goes on in the mode, between its switching surfaces, of the part
+    before. It does if the part `continues`, unless data that a switching function reads changes
+    where it starts. The function can then change its sign without a crossing, so the mode is
+    decided again, as at the start of an invocation."""
 
 
 class SegmentInputs(NamedTuple):
@@ -349,7 +366,7 @@ def initial_carry(
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
         warm=tuple(
             jnp.asarray(context.problem.u0[context.positions(node)], jnp.float64)
-            for node in context.solves
+            for node in (*context.solves, *context.initializations)
         ),
         integrals=jnp.zeros(0 if context.integrand is None else 1, jnp.float64),
         cursors=initial_cursors(context),
@@ -359,7 +376,8 @@ def initial_carry(
             rejected=jnp.zeros(leaves, jnp.int64),
             work=Work(*(jnp.zeros(leaves, jnp.int64) for _ in Work._fields)),
             solves=jax.tree.map(
-                lambda _: jnp.zeros(len(context.solves), jnp.int64), no_solve_work()
+                lambda _: jnp.zeros(len(context.solves) + len(context.initializations), jnp.int64),
+                no_solve_work(),
             ),
         ),
         records=empty_records(steps=0, recoveries=0, samples=0, state_size=u.size, dtype=u.dtype),
@@ -372,6 +390,18 @@ def initial_cursors(context: BuildContext) -> jax.Array:
     """Return `Carry.cursors` before the first invocation."""
     solves = len(context.solves) if context.replayed else 0
     return jnp.zeros((context.solve_cursors + solves, 2), jnp.int32)
+
+
+def with_kept_state(carry: Carry, number: int, context: BuildContext) -> Carry:
+    """Return the carry of a replay for an adjoint, with the model state kept for the node that
+    has this number in `map_numbers`."""
+    place = context.map_cursors + number, 0
+    kept = carry.records.kept
+    assert kept is not None  # such a replay has it
+    kept = kept.with_state(number, carry.cursors[place], carry.u)
+    return carry._replace(
+        cursors=carry.cursors.at[place].add(1), records=carry.records._replace(kept=kept)
+    )
 
 
 def record_buffers(

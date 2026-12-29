@@ -51,8 +51,6 @@ from earthsci_integrator.schedule import (
     Newton,
     NonlinearMethod,
     ObservedLimit,
-    Output,
-    OutputSink,
     Picard,
     PrecisionRoles,
     PseudoTransient,
@@ -887,17 +885,13 @@ def test_a_run_configuration_runs():
 
 # What the runtime runs
 
-STREAMED = Output(
-    times=(1.0,),
-    stream_only=False,
-    time_units="s",
-    sinks=(OutputSink(path="p", group="", times=(1.0,), axes={}, variables={}),),
-)
-
 ROSENBROCK = {"leaf": "a", "alg": "Rodas4", "dt": 1}
 
 NOT_IMPLEMENTED = [
-    ("the coupled node", CoupledNode(id="n", operators=("a",), alg="Rodas4")),
+    (
+        "frozen of a coupled node",
+        CoupledNode(id="n", operators=("a",), alg="Rodas4", frozen=(FrozenOperator("b"),)),
+    ),
     (
         "a subcycle with tolerance.locate",
         parse_node({"subcycle": LEAF, "tolerance": {"hold": ["m.q"], "locate": ["m.q"]}}),
@@ -911,11 +905,29 @@ NOT_IMPLEMENTED = [
         "an every node with hold 'tendency'",
         EveryNode(id="n", child=parse_node(LEAF), period=1.0, hold="tendency"),
     ),
-    (
-        "linsolve 'gmres' of a solve node",
-        method_of({"newton": {}, "linsolve": {"gmres": {"rtol": 1e-6}}}),
+    *(
+        (f"linsolve {kind!r} of a solve node", method_of({"newton": {}, "linsolve": kind}))
+        for kind in ("bicgstab", "block_tridiagonal", "matrix_free", "banded", "static_block_lu")
     ),
-    ("newton.inexact", method_of({**NEWTON, "newton": {"inexact": True}})),
+    *(
+        (
+            f"linsolve 'gmres' with precond {name!r} of a solve node",
+            method_of({"newton": {}, "linsolve": {"gmres": {"precond": name}}}),
+        )
+        for name in ("asm_lu", "column_bjacobi")
+    ),
+    (
+        "linsolve 'gmres' with a fallback of a solve node",
+        method_of({"newton": {}, "linsolve": {"gmres": {"fallback": "none"}}}),
+    ),
+    (
+        "linsolve 'block_lu' with iterative refinement of a solve node",
+        method_of({"newton": {}, "linsolve": {"block_lu": {"refine": 1}}}),
+    ),
+    (
+        "newton.shift with newton.inexact",
+        method_of({**NEWTON, "newton": {"inexact": True, "shift": 0.5}}),
+    ),
     ("newton.chord 'subcycle'", method_of({**NEWTON, "newton": {"chord": "subcycle"}})),
     ("ptc.step_limit", method_of({"ptc": {"step_limit": 0.0625}})),
     (
@@ -925,7 +937,23 @@ NOT_IMPLEMENTED = [
     ("linesearch 'strong_wolfe'", method_of({**NEWTON, "linesearch": "strong_wolfe"})),
     ("anderson acceleration", method_of({**NEWTON, "anderson": 3})),
     ("jacobian 'fd'", parse_node({**ROSENBROCK, "jacobian": "fd"})),
-    ("linsolve 'gmres'", parse_node({**ROSENBROCK, "linsolve": "gmres"})),
+    ("jacobian 'ad'", parse_node({**ROSENBROCK, "jacobian": "ad"})),
+    *(
+        (f"linsolve {kind!r}", parse_node({**ROSENBROCK, "linsolve": kind}))
+        for kind in ("bicgstab", "block_tridiagonal", "matrix_free")
+    ),
+    *(
+        (
+            f"linsolve 'gmres' with {option} {name!r}",
+            parse_node({**ROSENBROCK, "linsolve": {"gmres": {option: name}}}),
+        )
+        for option in ("precond", "fallback")
+        for name in ("asm_lu", "column_bjacobi")
+    ),
+    (
+        "linsolve 'sparse_block_lu' with iterative refinement",
+        parse_node({**ROSENBROCK, "linsolve": {"sparse_block_lu": {"refine": 2}}}),
+    ),
     (
         "dt_scope 'cell' of a leaf that chooses its own steps",
         parse_node({"leaf": "a", "alg": "Tsit5", "control": {"dt_scope": "cell"}}),
@@ -938,6 +966,7 @@ NOT_IMPLEMENTED = [
         for abstol in ("m.scale", {"x": "m.scale"})
         for raw in (
             {"leaf": "a", "alg": "Tsit5", "control": {"abstol": abstol}},
+            {"coupled": "a", "control": {"abstol": abstol}},
             {"subcycle": LEAF, "tolerance": {"abstol": abstol}},
         )
     ),
@@ -960,8 +989,29 @@ def test_the_table_agrees_with_the_functions_that_build_a_node(construct, node):
         assert (error.value.construct, error.value.node) == (construct, node.id)
 
 
+@pytest.mark.parametrize(
+    ("kind", "factors", "construct"),
+    [
+        ("gmres", "f64", "linsolve 'gmres' of a coupled node"),
+        ("block_lu", "f32", "factors in f32 of a coupled node"),
+    ],
+)
+def test_solvers_of_leaves_that_a_coupled_node_does_not_have(kind, factors, construct):
+    linsolve = LinsolveSpec(kind=kind)
+    node = CoupledNode(id="n", operators=("a",), alg="Rosenbrock23", dt=1.0, linsolve=linsolve)
+    context = context_of(problem(), node, precision={"n": PrecisionRoles(factors=factors)})
+    for refuse in (
+        lambda: require_supported(context.config),
+        lambda: build_node(node, context),
+    ):
+        with pytest.raises(UnsupportedError) as error:
+            refuse()
+        assert (error.value.construct, error.value.node) == (construct, "n")
+
+
 def test_a_low_precision_is_not_supported():
     for precision in (
+        {"default": PrecisionRoles(factors="f32")},
         {"default": PrecisionRoles(state="f32")},
         {"root": PrecisionRoles(rhs="f32")},
     ):
@@ -972,6 +1022,73 @@ def test_a_low_precision_is_not_supported():
         ):
             with pytest.raises(UnsupportedError, match="a precision other than f64"):
                 refuse()
+
+
+@pytest.mark.parametrize(
+    ("kind", "factors", "construct"),
+    [
+        ("block_lu", "f16", "factors in f16"),
+        ("block_lu", "bf16", "factors in bf16"),
+        *((kind, "f32", f"factors in f32 of linsolve {kind!r}") for kind in ("dense_lu", "gmres")),
+    ],
+)
+def test_only_the_factors_of_block_lu_have_a_low_precision(kind, factors, construct):
+    node = parse_node({"leaf": "a", "alg": "Rosenbrock23", "dt": 1, "linsolve": kind})
+    context = context_of(problem(), node, precision={node.id: PrecisionRoles(factors=factors)})
+    for refuse in (
+        lambda: require_supported(context.config),
+        lambda: build_node(node, context),
+    ):
+        with pytest.raises(UnsupportedError) as error:
+            refuse()
+        assert error.value.construct == construct
+
+
+def test_an_explicit_method_has_no_factors_in_f32():
+    node = parse_node(LEAF)
+    context = context_of(problem(), node, precision={node.id: PrecisionRoles(factors="f32")})
+    with pytest.raises(UnsupportedError, match="factors in f32 of a method without a matrix"):
+        require_supported(context.config)
+
+
+def test_factors_of_block_lu_in_f32_are_supported():
+    node = parse_node({"leaf": "a", "alg": "Rosenbrock23", "dt": 1, "linsolve": "block_lu"})
+    precision = {node.id: PrecisionRoles(factors="f32")}
+    require_supported(context_of(problem(), node, precision=precision).config)
+
+
+@pytest.mark.parametrize("role", ["jacobian", "factors"])
+@pytest.mark.parametrize("source", ["default", "a", "chemistry"])
+def test_a_classical_rosenbrock_method_needs_an_exact_matrix(role, source):
+    def parsed(alg):
+        return parse(
+            {**ROSENBROCK, "alg": alg, "linsolve": "block_lu", "id": "chemistry"},
+            precision={source: {role: "f32"}},
+        )
+
+    for alg in ("Rodas4", "Rodas5P", "ROS3P"):
+        with pytest.raises(ConfigError, match=r"chemistry.*f64") as error:
+            parsed(alg)
+        assert str(error.value).startswith(
+            f"/precision/{source}: precision_low_with_classical_rosenbrock"
+        )
+    for alg in ("Rosenbrock23", "TRBDF2"):
+        assert getattr(parsed(alg).precision["chemistry"], role) == "f32"
+
+
+@pytest.mark.parametrize("key", ["default", "a", "chemistry"])
+def test_a_precision_that_is_refused_is_named_by_the_entry_that_set_it(key):
+    # The pointers are those of the planner (spec/planner-errors.json).
+    node = {**ROSENBROCK, "alg": "Rodas4", "linsolve": "block_lu", "id": "chemistry"}
+    others = {name: {"state": "f64", "tables": "f64"} for name in ("default", "a", "chemistry")}
+    for role, code in (
+        ("rhs", "precision_rhs_below_state"),
+        ("jacobian", "precision_low_with_classical_rosenbrock"),
+        ("factors", "precision_low_with_classical_rosenbrock"),
+    ):
+        given = {**others, key: {**others[key], role: "f32"}}
+        with pytest.raises(ConfigError, match=f"^/precision/{key}: {code}: "):
+            parse(node, precision=given)
 
 
 def test_what_the_builders_accept_is_supported():
@@ -994,8 +1111,10 @@ def test_the_increment_of_an_array_is_not_supported():
 @pytest.mark.parametrize(
     ("construct", "settings"),
     [
-        ("restart files", {"restart": Restart(path="r")}),
-        ("output streams", {"output": STREAMED}),
+        (
+            "restart files of a run without step.dt or step.limits",
+            {"step": MacroStep(), "restart": Restart(path="/r", times=(1.0,))},
+        ),
     ],
 )
 def test_the_table_agrees_with_run_on_the_settings(construct, settings):
@@ -1031,3 +1150,16 @@ def test_the_supported_cases_are_all_here():
     # five stiff runs, five of Robertson's problem, three of the photostationary cells, four
     # split runs of advection and reaction, one with substeps, and one map.
     assert len(CASES) == 51
+
+
+@pytest.mark.parametrize("scope", ["cell", "shard"])
+@pytest.mark.parametrize("step", [{"dt": 1}, {}])
+def test_coupled_steps_are_global(scope, step):
+    with pytest.raises(ConfigError, match="dt_scope_not_local"):
+        parse({"coupled": "a", "control": {"dt_scope": scope}, **step})
+
+
+@pytest.mark.parametrize("target", ["one", "b"])
+def test_coupled_nodes_cannot_be_sharded(target):
+    with pytest.raises(ConfigError, match=f"/partition/shards/{target}"):
+        parse({"id": "one", "coupled": ["a", "b"]}, partition={"shards": {target: 2}})
