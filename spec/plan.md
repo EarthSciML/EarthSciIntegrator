@@ -993,7 +993,7 @@ The host is planned and run once, over the whole field: a run holds its state an
 
 | Construct | Pointer | Removed by |
 |---|---|---|
-| A coupling across the lift other than a `variable_map`, or a term over the whole field (transport) in the equation of a lifted variable | `/model` | L7 (#378) |
+| A coupling across the lift other than a `variable_map`, or a term over the whole field (transport) in the equation of a lifted variable; a start value that a component which is not lifted gives a lifted state | `/model` | L7 (#378) |
 | Beside a host: a `schedule` that is not a `sequence` | `/schedule` | L7 (#378) |
 | Beside a host: a node of the root sequence that uses both sides, and is not a map from one side to the other | `/schedule/sequence/<i>` | L7 (#378) |
 | Beside a host: `uses_increment` of a node on the other side of a piece of the other side | `/schedule/sequence/<i>/uses_increment` | L7 (#378) |

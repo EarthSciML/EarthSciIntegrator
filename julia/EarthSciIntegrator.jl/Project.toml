@@ -24,7 +24,7 @@ DataStructures = "0.18, 0.19"
 Blosc = "0.7"
 Serialization = "1"
 DiffEqCallbacks = "4"
-EarthSciAST = "=0.23.1"
+EarthSciAST = "=0.23.2"
 # Pinned: a patch release of EarthSciASTDiff may change the product documents (0.9.3 did), which the planners must build alike.
 EarthSciASTDiff = "=0.9.6"
 EarthSciIO = "0.5"
@@ -38,4 +38,4 @@ TOML = "1"
 julia = "1.10"
 
 [sources]
-EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "f4ed207b5c3e3546066b7edd60828706d472bef7", subdir = "pkg/EarthSciAST.jl"}
+EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "25a439ab3976d33cfb9ac1c9ab8665bfeece9c2e", subdir = "pkg/EarthSciAST.jl"}
