@@ -344,10 +344,12 @@ jobs:
       - run: mypy src
         working-directory: python
       # Keep other pytest workers off the CPU during solver scaling measurements.
-      - name: Measure solver scaling
-        run: python -m pytest -q -m solver_timing
-        working-directory: python
-      - run: python -m pytest -q -n auto -m "not solver_timing"
+      - name: Measure solver scaling and run Python tests
+        run: |
+          timing_status=0
+          python -m pytest -q -m solver_timing || timing_status=$?
+          python -m pytest -q -n auto -m "not solver_timing"
+          exit "$timing_status"
         working-directory: python
       # Cases that need a construct this runtime lacks are skipped by name;
       # `check` compares them with python/tests/conformance_expected.json.
