@@ -81,7 +81,9 @@ function PR.frozen_values(limit::_ProfileInterruptedLimit, u, p, t)
     return [[0.0]]
 end
 
-function _overlapping_profiles(expected_groups)
+# `reached` is whether the second group starts before the first one fails: as
+# lanes of one batch the groups run together, alone one after another.
+function _overlapping_profiles(expected_groups; reached)
     sensitivity = _profile_case("toy_robertson", "adjoint_rodas4")
     failed = _profile_case("toy_subcycle_groups", "tolerance")
     healthy = _profile_case("toy_subcycle_groups", "tolerance")
@@ -122,8 +124,8 @@ function _overlapping_profiles(expected_groups)
     end
     report = profile_report()
     aborted = _row(report, "subcycles", "interrupted/groups")
-    @test aborted["trials_by_group"] == [1, 0]
-    @test aborted["substeps_by_group"] == [2, 0]
+    @test aborted["trials_by_group"] == [1, reached ? 1 : 0]
+    @test aborted["substeps_by_group"] == [2, reached ? 2 : 0]
     @test _row(report, "subcycles", "root/groups")["trials_by_group"] == 2 .* expected_groups
 
     roots = filter(n -> n["path"] == "root", report["nodes"])
@@ -252,7 +254,31 @@ end
     end
 
     @testset "overlapping forward runs and replay" begin
-        _overlapping_profiles(sub["trials_by_group"])
+        lanes = EarthSciIntegrator.LANE_CALLS
+        for on in (true, false)
+            before, lanes.on = lanes.on, on
+            try
+                _overlapping_profiles(sub["trials_by_group"]; reached = on)
+            finally
+                lanes.on = before
+            end
+        end
+    end
+
+    @testset "singular first attempt" begin
+        # With Rodas4 and h = 1 only the first cell has W = 4 - 4.
+        # Zero states give zero error on both the retry and the remainder.
+        run = _profile_case(joinpath(REPO, "tests", "profile"), "singular")
+        _, r = _run_profiled!(run)
+        PR.require_run_success(run)
+        _agrees_with_tape(run, r)
+        leaf = _row(r, "leaves", "chem_leaf")
+        @test (leaf["singular"], leaf["rejected"], leaf["steps"]) == (1, 1, 3)
+        @test (leaf["jacobians"], leaf["factorizations"]) == (3, 4)
+
+        # Earlier version-1 reports did not record singular rejections.
+        delete!(leaf, "singular")
+        @test occursin("N/A", sprint(io -> profile_table(io, r)))
     end
 
     @testset "scoped Rosenbrock leaf" begin
@@ -266,10 +292,13 @@ end
             leaf = _row(r, "leaves", "root/chem")
             attempts = leaf["steps"] + leaf["rejected"]
             @test attempts > 0
-            @test leaf["jacobians"] == leaf["factorizations"] == attempts
+            @test leaf["factorizations"] == attempts
+            # One Jacobian a step: an attempt after a rejection keeps it.
+            @test leaf["rejected"] > 0
+            @test leaf["jacobians"] == leaf["steps"]
             docs = Dict(d["document"] => d["served"] for d in r["documents"] if d["at"] == "lanes")
             @test docs["chemistry.rhs"] > 0
-            @test docs["chemistry.jacobian"] == attempts
+            @test docs["chemistry.jacobian"] == leaf["steps"]
         end
     end
 

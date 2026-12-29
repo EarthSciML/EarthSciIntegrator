@@ -242,6 +242,33 @@ impl StaticBlockPattern {
         self.slots.get(&(row * self.n + col)).copied()
     }
 
+    /// Resolves each `(entry, row, column)` point of `ncells` blocks to
+    /// `(entry, offset)` in their storage, the cells innermost
+    /// ([`crate::linalg::MatrixStorage::StaticBlock`]). `None` when a point
+    /// is no entry of the pattern: such a point may only add zero, which
+    /// [`crate::linalg::MatrixStorage::add`] checks at each value.
+    pub fn offsets(
+        &self,
+        ncells: usize,
+        points: impl Iterator<Item = (usize, usize, usize)>,
+    ) -> Option<Vec<(usize, usize)>> {
+        points
+            .map(|(k, row, col)| {
+                let c = row % ncells;
+                if c != col % ncells {
+                    return None;
+                }
+                let slot = self.slot(row / ncells, col / ncells)?;
+                Some((k, slot * ncells + c))
+            })
+            .collect()
+    }
+
+    /// The slot of each pivot's diagonal.
+    pub(crate) fn diagonal(&self) -> &[usize] {
+        &self.diag
+    }
+
     /// Forms σM − J in slot order, rounding each diagonal subtraction once.
     pub(crate) fn shift<T: Scalar>(
         &self,
@@ -261,6 +288,72 @@ impl StaticBlockPattern {
                     let k = slot * nc + c;
                     out[k] = sigma - jac[k];
                 }
+            }
+        }
+    }
+
+    /// [`StaticBlockLu::factor_single`] over the lanes of a block at once;
+    /// whether each succeeded. The operations are the same whatever the
+    /// values are.
+    pub(crate) fn factor_block<T: Scalar, const W: usize>(&self, lu: &mut [[T; W]]) -> [bool; W] {
+        let lu = &mut lu[..self.entries.len()];
+        let mut ok = [true; W];
+        let mut u = 0;
+        for p in 0..self.n {
+            let piv = lu[self.diag[p]];
+            let mut inv = piv;
+            let mut plain = true;
+            for l in 0..W {
+                ok[l] &= piv[l] != T::zero() && piv[l].is_finite();
+                inv[l] = T::from_f64(1.0) / piv[l];
+                plain &= inv[l].is_finite();
+            }
+            for &l in &self.lower_slot[self.lower_start[p]..self.lower_start[p + 1]] {
+                let v = &mut lu[l];
+                if plain {
+                    (0..W).for_each(|l| v[l] *= inv[l]);
+                } else {
+                    (0..W).for_each(|l| v[l] = lu_multiple(v[l], piv[l], inv[l]));
+                }
+            }
+            let end = self.update_end[p];
+            for &[t, l, r] in &self.triples[u..end] {
+                let (a, b) = (lu[l as usize], lu[r as usize]);
+                let t = &mut lu[t as usize];
+                (0..W).for_each(|l| t[l] -= a[l] * b[l]);
+            }
+            u = end;
+        }
+        // Zero in a lane whose factors are all finite, else not a number.
+        let mut lost = [T::zero(); W];
+        for v in lu.iter() {
+            (0..W).for_each(|l| lost[l] += v[l] * T::zero());
+        }
+        (0..W).for_each(|l| ok[l] &= lost[l] == T::zero());
+        ok
+    }
+
+    /// [`StaticBlockLu::solve`] over the lanes of a block at once; `b` by
+    /// variable in leaf order.
+    pub(crate) fn solve_block<T: Scalar, const W: usize>(&self, lu: &[[T; W]], b: &mut [[T; W]]) {
+        let (lu, b) = (&lu[..self.entries.len()], &mut b[..self.n]);
+        for p in 0..self.n {
+            let x = b[self.order[p]];
+            let at = self.lower_start[p]..self.lower_start[p + 1];
+            for (&i, &s) in self.lower_row[at.clone()].iter().zip(&self.lower_slot[at]) {
+                let (a, y) = (&lu[s], &mut b[i]);
+                (0..W).for_each(|l| y[l] -= a[l] * x[l]);
+            }
+        }
+        for q in (0..self.n).rev() {
+            let d = &lu[self.diag[q]];
+            let y = &mut b[self.order[q]];
+            (0..W).for_each(|l| y[l] = y[l] / d[l]);
+            let x = *y;
+            let at = self.ucol_start[q]..self.ucol_start[q + 1];
+            for (&i, &s) in self.ucol_row[at.clone()].iter().zip(&self.ucol_slot[at]) {
+                let (a, y) = (&lu[s], &mut b[i]);
+                (0..W).for_each(|l| y[l] -= a[l] * x[l]);
             }
         }
     }
@@ -294,6 +387,10 @@ impl<T: Scalar> StaticBlockLu<T> {
             pattern,
             ok: false,
         }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of_val(&self.lu[..]) + std::mem::size_of_val(&self.inv[..])
     }
 
     pub(crate) fn empty_like(&self) -> Self {
@@ -742,6 +839,22 @@ mod tests {
         b[2 * n + 3] = 1e300;
         b[3 * n + 2] = 1e300;
         assert!(!lu.factor_one(&b));
+    }
+
+    #[test]
+    fn offsets_are_those_add_writes_to() {
+        let pattern = Arc::new(StaticBlockPattern::new(3, &[2, 0, 1], [(0, 2), (1, 0)]).unwrap());
+        let points = [(5, 0, 0), (4, 1, 5), (3, 2, 0), (7, 3, 3), (4, 1, 5)];
+        let offsets = pattern.offsets(2, points.into_iter()).unwrap();
+        for (&(k, row, col), &(source, at)) in points.iter().zip(&offsets) {
+            let mut m = crate::linalg::MatrixStorage::<f64>::static_block(2, pattern.clone());
+            m.add(row, col, 1.0);
+            assert_eq!(source, k);
+            assert_eq!(m.data().iter().position(|&v| v != 0.0), Some(at));
+        }
+        // Between two cells, and outside the pattern.
+        assert!(pattern.offsets(2, [(0, 0, 1)].into_iter()).is_none());
+        assert!(pattern.offsets(2, [(0, 2, 4)].into_iter()).is_none());
     }
 
     #[test]

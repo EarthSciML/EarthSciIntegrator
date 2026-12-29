@@ -20,6 +20,7 @@ from .context import BuildContext
 from .doubling import StepDoubling
 from .limits import StepLimits
 from .locating import Begin, Locating
+from .split_rules import observeds_of
 from .status import ReturnCode
 
 if TYPE_CHECKING:
@@ -57,6 +58,7 @@ def _with_table_substeps(
     if tolerance is not None and tolerance.locate:
         # The run held the regimes at each trial's start, which a tape does not have.
         raise UnsupportedError("the replay of a subcycle with tolerance.locate", node.id)
+    earlier = False
     for leaf in walk(node.child) if tolerance is not None and tolerance.hold else ():
         if isinstance(leaf, StepOptions) and {"leaf", "node"} & set(leaf.bind_dt.values()):
             # The run held values from the whole substep, whose sizes a tape does not have.
@@ -64,6 +66,24 @@ def _with_table_substeps(
                 "the replay of a subcycle with tolerance.hold whose leaf binds its step size",
                 node.id,
             )
+        if isinstance(leaf, StepOptions):
+            held = {name for owner, name in context.trial_observeds if owner == leaf.id}
+            if earlier and held:
+                # The tape omits the whole leg that supplied this leaf's starting state.
+                raise UnsupportedError(
+                    "replay of tolerance.hold sampled after another leaf", node.id
+                )
+            periodic = {entry.operator for entry in leaf.frozen if entry.period is not None}
+            if held and periodic:
+                # Only unconditional readers sample at the start when a cached tendency
+                # fires in the second half. Replay skips the whole leg that sampled it.
+                for name in set(leaf.evaluated) - periodic:
+                    held.difference_update(observeds_of(context.problem.operators[name]))
+                if held:
+                    raise UnsupportedError(
+                        "replay of tolerance.hold read only by periodic frozen operators", node.id
+                    )
+            earlier = True
     table_number = len(context.table_numbers) + context.subcycle_numbers[node.id]
 
     def advance(
@@ -176,6 +196,7 @@ def _with_doubled_substeps(
     doubling = StepDoubling.of(node, context, staged, limits)
     assert node.tolerance is not None
     locating = Locating.of(node, doubling) if node.tolerance.locate else None
+    first = node.tolerance.first_step
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
@@ -192,6 +213,7 @@ def _with_doubled_substeps(
                 lambda carry: (carry, jnp.asarray(proposal)),
                 carry,
             )
+            is_first = taken == 0
             left = MOST_SUBSTEPS - taken
             if locating is None:
                 made = doubling.accepted_pair(
@@ -209,15 +231,16 @@ def _with_doubled_substeps(
                     interval,
                     inputs,
                     left,
-                    is_first=jnp.isnan(proposal),
+                    is_first=is_first,
                 )
             reached = jnp.where(made.accepted, made.end, t)
             return Substeps(made.carry, reached, taken + made.trials, made.proposal, begin)
 
+        proposal = jnp.float64(jnp.nan if first is None else first)
         begin = None
         if locating is not None:
             carry, begin = locating.begin(carry, local, interval.t0, inputs)
-        start = Substeps(carry, interval.t0, jnp.int32(0), jnp.float64(jnp.nan), begin)
+        start = Substeps(carry, interval.t0, jnp.int32(0), proposal, begin)
         return run_substeps(pair, start, interval.t1, limits), local
 
     return advance

@@ -64,6 +64,70 @@
     end
     @test close(u, [T, q])
 
+    # The fixture `held_switching_start`: x starts exactly on `x > 1`, and the
+    # rate that decides its side is a held input. From the side the comparison
+    # takes as written the first step would be a crossing located within
+    # rounding of the start.
+    @testset "a start on a switching surface, $case (§5.4.1)" for case in ("rodas4", "tsit5", "frozen")
+        source = joinpath(PFIX, "held_switching_start")
+        plan = joinpath(source, "$case.golden")
+        if case == "frozen"
+            # Only the frozen sum supplies x's positive starting rate.
+            config = JSON.parsefile(joinpath(source, "rodas4.run.json"))
+            config["model"] = joinpath(source, "model.esm")
+            leaf = config["schedule"]["sequence"][1]
+            leaf["leaf"] = "s"
+            leaf["frozen"] = ["m"]
+            dir = mktempdir()
+            input = joinpath(dir, "frozen.run.json")
+            write(input, JSON.json(config))
+            plan = joinpath(dir, "plan")
+            EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(input), plan)
+        end
+        run, pp = EarthSciIntegrator.build_plan_run(plan)
+        if case == "frozen"
+            @test !haskey(pp.plan["operators"]["m"], "held")
+        else
+            @test pp.plan["operators"]["m"]["held"] == ["Rad.heat"]
+        end
+        forward!(run; history = true)
+        @test run.retcode == "Success"
+        records = [r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord]
+        @test records[1].steps[1][2] > 1.0e-6
+        state = Dict(zip(("M.x", "Rad.y", "S.c"), run.outputs[end][2]))
+        @test close([state["M.x"], state["Rad.y"], state["S.c"]], [1.5, 0.5, 2.0])
+    end
+
+    @testset "firing inside the first step of the next invocation" begin
+        source = joinpath(PFIX, "held_switching_start")
+        model = JSON.parsefile(joinpath(source, "model.esm"))
+        model["solver"]["time_span"]["end"] = 2
+        rad = model["models"]["Rad"]
+        rad["variables"]["y"]["default"] = 0
+        rad["equations"][2]["rhs"] = 4
+        config = JSON.parsefile(joinpath(source, "rodas4.run.json"))
+        leaf = config["schedule"]["sequence"][1]
+        leaf["leaf"] = "s"
+        leaf["control"]["dt0"] = 1
+        leaf["control"]["maxiters"] = 2
+        leaf["frozen"] = [Dict("every" => "m", "period" => 2, "phase" => 1.5, "hold" => "tendency")]
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            input = joinpath(dir, "every.run.json")
+            write(input, JSON.json(config))
+            plan = joinpath(dir, "plan")
+            EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(input), plan)
+            run, _ = EarthSciIntegrator.build_plan_run(plan)
+            forward!(run; history = true)
+            @test run.retcode == "Success"
+            # x stays on the surface until t=1. The firing at 1.5 replaces
+            # its zero rate with +2 for the entire step, with no crossing.
+            records = [r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord]
+            @test records[3].steps == [(1.0, 1.0)]
+            @test close(run.outputs[end][2], [3.0, 8.0, 3.0])
+            @test EarthSciIntegrator.replay(run)[1] == run.outputs[end][2]
+        end
+    end
 
     # D187: the fixture `held_lifted_observed`, whose leaf `transfer` holds
     # Mtc.kg, an observed declared without a shape that its couplings lift

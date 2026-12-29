@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from earthsci_integrator.clock import (
+    RecordedSolutions,
     build_clock,
     fixed_step_rhs_calls,
     limited_inputs,
@@ -412,3 +413,22 @@ def test_maps_take_no_steps():
     assert clock.leaves == ()
     assert fixed_step_rhs_calls(clock, context, 2) == 0
     assert segment_inputs(clock, context, 0, 2, capacity=2).tables == ()
+
+
+def test_segments_share_solution_sizes(monkeypatch):
+    clock, context = clock_of(spec_of(small_problem(), root_leaf(0.1), (0.0, 1.0), 0.25))
+    rows = np.arange(4.0)[:, None]
+    node = RecordedSolutions(macro=np.array([0, 0, 1, 3]), z=rows, last_pass=rows)
+    clock = replace(clock, solutions=(node,))
+    calls = []
+    original = RecordedSolutions.most_within
+
+    def counted(self, capacity):
+        calls.append(capacity)
+        return original(self, capacity)
+
+    monkeypatch.setattr(RecordedSolutions, "most_within", counted)
+    for first in (0, 2):
+        inputs = segment_inputs(clock, context, first, 2, capacity=2)
+        assert inputs.solutions[0].z.shape == (3, 1)
+    assert calls == [2]

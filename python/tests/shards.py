@@ -22,7 +22,11 @@ RECORD = TESTS / "data" / "test_file_seconds.json"
 
 def all_files() -> list[str]:
     """Every test file, as pytest finds them, relative to `python/`."""
-    return sorted(path.relative_to(TESTS.parent).as_posix() for path in TESTS.rglob("test_*.py"))
+    return sorted(
+        path.relative_to(TESTS.parent).as_posix()
+        for path in TESTS.rglob("*.py")
+        if (path.name.startswith("test_") or path.name.endswith("_test.py")) and path.is_file()
+    )
 
 
 def divide(files: Iterable[str], seconds: Mapping[str, float], count: int) -> list[list[str]]:

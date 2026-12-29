@@ -46,6 +46,19 @@ class Counts:
     solves: SolveCounts = _NO_SOLVES
     locations: LocationCounts = _NO_LOCATIONS
 
+    @classmethod
+    def from_carry(cls, counts: Any) -> "Counts":
+        """The cumulative work counted by the device, transferred to the host."""
+        return cls(
+            accepted=int(np.sum(counts.accepted)),
+            rejected=int(np.sum(counts.rejected)),
+            rhs_calls=int(np.sum(counts.work.rhs)),
+            jacobians=int(np.sum(counts.work.jacobians)),
+            factorizations=int(np.sum(counts.work.factorizations)),
+            solves=SolveCounts(*(int(np.sum(count)) for count in counts.solves)),
+            locations=LocationCounts(*map(int, counts.locations)),
+        )
+
     def __add__(self, other: "Counts") -> "Counts":
         own = {n: getattr(self, n) + getattr(other, n) for n in vars(self) if n not in _OF_NODES}
         return Counts(
@@ -135,6 +148,8 @@ def write_file(
     point: RestartPoint,
 ) -> Path:
     """Write a restart file, which has its name only once it is complete and on the disk."""
+    import msgpack
+
     path = directory / file_name(point.checkpoint.macro_index)
     counts = {
         name: count._asdict() if name in _OF_NODES else count
@@ -156,8 +171,15 @@ def write_file(
     unfinished = directory / f".{path.name}.tmp"
     try:
         with open(unfinished, "wb") as file:
-            for part in _packed(content):
+            # The last entry checks the exact bytes of all preceding entries.
+            header = msgpack.Packer().pack_map_header(len(content) + 1)
+            digest = hashlib.sha256(header)
+            file.write(header)
+            for part in _entries(content):
+                digest.update(part)
                 file.write(part)
+            file.write(msgpack.packb("sha256"))
+            file.write(msgpack.packb(digest.digest()))
             file.flush()
             os.fsync(file.fileno())
         unfinished.rename(path)
@@ -173,6 +195,7 @@ def read_file(
     times: Sequence[float],
     context: BuildContext,
     start: Checkpoint,
+    stops: np.ndarray,
 ) -> RestartPoint:
     """Read a restart file of the run with this identity and these restart times, whose start
     is `start`.
@@ -186,7 +209,8 @@ def read_file(
         return ConfigError(f"restart file {path}: {what}")
 
     try:
-        content = msgpack.unpackb(path.read_bytes())
+        data = path.read_bytes()
+        content = msgpack.unpackb(data)
     except (OSError, ValueError, msgpack.UnpackException) as error:
         raise refused(str(error) or type(error).__name__) from error
     if not isinstance(content, dict) or (content.get("format"), content.get("version")) != (
@@ -205,6 +229,11 @@ def read_file(
         # Compared as text, because `macro_dt` can be a NaN. It has every bit of the others.
         if repr(theirs) != repr(ours):
             raise refused(f"{what} ({name} {theirs!r}, this run's {ours!r})")
+    packer = msgpack.Packer()
+    trailer = packer.pack("sha256") + packer.pack(content.get("sha256"))
+    prefix = memoryview(data)[: -len(trailer)]
+    if not data.endswith(trailer) or hashlib.sha256(prefix).digest() != content.get("sha256"):
+        raise refused("it is damaged: checksum mismatch")
     try:
         checkpoint = _checkpoint_from(content["checkpoint"], context, start)
         theirs, ours = (
@@ -222,6 +251,9 @@ def read_file(
         raise refused(f"it is damaged: {error!r}") from error
     if context.has_limited_steps and theirs != ours:
         raise refused("written with other restart times, which are tstops under step.limits")
+    end = np.searchsorted(stops, checkpoint.t, side="right")
+    if content.get("stops_sha256") != hashlib.sha256(stops[:end]).hexdigest():
+        raise refused("restart_run_mismatch: written with other integration stops")
     return RestartPoint(checkpoint=checkpoint, counts=counts, records=records)
 
 
@@ -298,6 +330,14 @@ def _checkpoint_from(raw: Any, context: BuildContext, start: Checkpoint) -> Chec
     )
 
 
+def _entries(content: Mapping[str, Any]) -> Any:
+    import msgpack
+
+    for name, item in content.items():
+        yield msgpack.packb(name)
+        yield from _packed(item)
+
+
 def _packed(value: Any) -> Any:
     """Yield the MessagePack bytes of a value, with an array's numbers in its element type."""
     import msgpack
@@ -305,9 +345,7 @@ def _packed(value: Any) -> Any:
     packer = msgpack.Packer()
     if isinstance(value, dict):
         yield packer.pack_map_header(len(value))
-        for name, item in value.items():
-            yield packer.pack(name)
-            yield from _packed(item)
+        yield from _entries(value)
     elif isinstance(value, np.ndarray) and value.dtype.kind == "f":
         # As the packer would write each number: a type byte, then the big-endian bits.
         yield packer.pack_array_header(value.size)

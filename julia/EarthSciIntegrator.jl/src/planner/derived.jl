@@ -146,7 +146,8 @@ probe_document(m::PlanModel, terms::AbstractVector) = _rhs_document(m, "probe", 
 
 function _rhs_document(
         m::PlanModel, name::AbstractString, terms::AbstractVector, probe::Bool;
-        zrhs::AbstractDict = Dict{String, Any}(), extra::AbstractVector = Any[], extra_refs::AbstractVector = String[]
+        zrhs::AbstractDict = Dict{String, Any}(), extra::AbstractVector = Any[], extra_refs::AbstractVector = String[],
+        starts::AbstractVector = Any[]
     )
     flat = m.flat
     # §6.1.1: the observeds the terms reference and those every `ic` equation
@@ -238,6 +239,12 @@ function _rhs_document(
             Dict{String, Any}("lhs" => Dict{String, Any}("op" => "ic", "args" => Any[x]), "rhs" => _ser(e))
         )
     end
+    # §6.16: the initialization system, of the initial-state document only.
+    for eq in starts
+        lhs, rhs = _ser(eq.lhs), _ser(eq.rhs)
+        targets = sort!(collect(_started!(_started!(Set{String}(), lhs), rhs)))
+        push!(component_model!(models, component_of(first(targets)))["equations"], Dict{String, Any}("lhs" => lhs, "rhs" => rhs))
+    end
     # §6.1.5: the operator definitions the references reach.
     attach_operators!(models, m.operators)
     isets = Dict{String, Any}(k => Dict{String, Any}("kind" => "interval", "size" => n) for (k, n) in m.sizes)
@@ -250,6 +257,42 @@ function _rhs_document(
     ds = forcing_stubs(m, fed)
     ds === nothing || (doc["data_sources"] = ds)
     return doc
+end
+
+"""The variables whose starting value `ic(x)` the serialized expression `e` names, added to `out`."""
+function _started!(out::Set{String}, e)
+    if e isa AbstractDict
+        get(e, "op", nothing) == "ic" && union!(out, String[String(a) for a in e["args"] if a isa AbstractString])
+        foreach(v -> _started!(out, v), values(e))
+    elseif e isa AbstractVector
+        foreach(v -> _started!(out, v), e)
+    end
+    return out
+end
+
+"""
+    initial_state_document(m) -> Dict or nothing
+
+§6.16: the initial-state document, which a run's initial state is built from
+when a derived document's own would not be the model's: an `ic` equation reads
+a data-fed parameter, which a document of an operator that does not read it
+declares as an ordinary one (§6.3), or the model has an initialization system,
+which no operator's document carries. `nothing` otherwise.
+
+It is the right-hand-side document of no terms, as the state document is
+(§6.11), with the data-fed parameters the `ic` equations read declared with
+their `data` rule, and with the equations of the initialization system after
+the `ic` equations.
+"""
+function initial_state_document(m::PlanModel)
+    starts = m.flat.initialization_equations
+    fed = String[n for n in ic_read_names(m.flat) if haskey(m.forcing, n)]
+    isempty(fed) && isempty(starts) && return nothing
+    refs = String[]
+    for e in start_expressions(m.flat)
+        append!(refs, EarthSciAST.free_variables(e))
+    end
+    return _rhs_document(m, "initial-state", Term[], false; extra_refs = refs, starts)
 end
 
 """

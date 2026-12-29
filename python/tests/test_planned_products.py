@@ -9,7 +9,7 @@ import pytest
 from differentiated_plans import STRUCTURED, adjoint, structured_plan
 from earthsci_integrator import load_plan, toy_problem
 from earthsci_integrator.conformance.cases import Plans
-from earthsci_integrator.operators.planned_products import lattices
+from earthsci_integrator.operators.planned_products import _runs, lattices
 from planner import PLANNER, needs_compiler, needs_planner
 from test_planned_operators import _ONE_LEAF, SUITE, over_the_model, rosenbrock_case, states
 
@@ -187,6 +187,14 @@ BANDS = {
         [np.arange(n)[:, None] + [100 * n, 200 * n, 300 * n] for n in range(1, 9)]
     ),
 }
+
+
+def test_many_run_lengths_fall_back_without_sorting(monkeypatch):
+    points = BANDS["many lengths"]
+    monkeypatch.setattr(np, "unique", lambda *_: pytest.fail("sorted all run lengths"))
+    [(length, starts)] = _runs(points)
+    assert length == 1
+    np.testing.assert_array_equal(starts, points)
 
 
 @pytest.mark.parametrize("name", BANDS)

@@ -370,14 +370,16 @@ def test_what_an_operator_reads_and_is_given(name, tmp_path, rng):
         expected = term(np, u, problem.p, 0.0, values)
         # A few additions and multiplications of numbers near 1.
         np.testing.assert_allclose(given.rhs(*here).value, expected, rtol=0, atol=1e-13)
-        at_state = operator.given(operator.sample(operator.observeds, *here).values)
-        np.testing.assert_allclose(
-            at_state.rhs(*here).value, term(np, u, problem.p, 0.0, {}), rtol=0, atol=1e-13
-        )
-        if operator.observeds:
-            with pytest.raises(ConfigError, match="without values of the observeds"):
+        if operator.right_hand_side.observeds:
+            with pytest.raises(ConfigError, match="held observed"):
                 operator.rhs(*here)
         samples = operator.sample(term.observeds, *here).values
+        np.testing.assert_allclose(
+            operator.given(samples).rhs(*here).value,
+            term(np, u, problem.p, 0.0, {}),
+            rtol=0,
+            atol=1e-13,
+        )
         for key, value in samples.items():
             at = term.formulas[key](
                 np, u, problem.p, 0.0, lambda k, term=term: term.formulas[k](np, u, (), 0.0, None)

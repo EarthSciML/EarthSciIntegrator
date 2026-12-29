@@ -5,6 +5,7 @@ host there, and the loop goes on to the next segment while the writer thread wai
 and writes. No restart file is written before the records it counts are on the disk.
 """
 
+import hashlib
 import warnings
 from collections import defaultdict
 from collections.abc import Callable
@@ -35,8 +36,8 @@ from .restart import (
 from .results import Checkpoint
 from .streams import Background, BehindError, Streams, read_fields
 
-type CountWork = Callable[[Any, int, int], Counts]
-"""From the counts of a carry and the macro steps it went from and to, the run's work."""
+type CountWork = Callable[[int, int], Counts]
+"""The work counted by the host over a range of macro steps."""
 
 
 class RunFiles:
@@ -62,10 +63,15 @@ class RunFiles:
         self._writer: Background | None = None
         self._identity: dict[str, Any] = {}
         if self._restart is not None:
+            # A sample at an existing boundary adds no integration stop.
+            self._stops = np.union1d(clock.stops, clock.macro.bounds[1:]).astype("<f8", copy=False)
+            self._digest = hashlib.sha256()
+            self._hashed = 0
             device = context.options.device or jax.devices()[0]
             self._identity = run_identity(context, spec.tspan, start.u, start.p, device.platform)
         self.start = start
         """The checkpoint from which the run goes on."""
+        self._host_work = Counts()
         self.before = Counts()
         """The work that the run did before it."""
         self._reached = start.t
@@ -85,6 +91,7 @@ class RunFiles:
             self._streams.create(t0, overwrite=source)
             for number, stream in enumerate(self._streams.all):
                 self._streams.append(number, t0, [self.start.u[a : a + n] for a, n in stream.spans])
+        self._counted = self.start.macro_index
         if self._streams.all or self._restart is not None:
             self._writer = Background()
         return self
@@ -143,16 +150,22 @@ class RunFiles:
         assert self._restart is not None
         boundary, counts = jax.tree.map(np.asarray, point)
         checkpoint = Checkpoints([jax.tree.map(lambda x: x[None], boundary)])[0]
+        # Device counters are cumulative. Count only new invocations on the host.
+        self._host_work += self._count(self._counted, checkpoint.macro_index)
+        self._counted = checkpoint.macro_index
+        # Hash only the new stops, since later ones may change on resume.
+        end = int(np.searchsorted(self._stops, t, side="right"))
+        self._digest.update(self._stops[self._hashed : end])
+        self._hashed = end
         self._streams.sync(t)
         write_file(
             Path(self._restart.path),
-            self._identity,
+            {**self._identity, "stops_sha256": self._digest.hexdigest()},
             self._restart.times,
             self._context,
             RestartPoint(
                 checkpoint=checkpoint,
-                counts=self.before
-                + self._count(counts, self.start.macro_index, checkpoint.macro_index),
+                counts=self.before + self._host_work + Counts.from_carry(counts),
                 records=tuple((s.sink.path, s.sink.group, s.records) for s in self._streams.all),
             ),
         )
@@ -177,7 +190,9 @@ class RunFiles:
         _make(directory)
         while files:
             path = files.pop()
-            point = read_file(path, self._identity, restart.times, self._context, self.start)
+            point = read_file(
+                path, self._identity, restart.times, self._context, self.start, self._stops
+            )
             self._check_boundary(path, point.checkpoint)
             try:
                 self._resume(point)

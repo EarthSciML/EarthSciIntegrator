@@ -20,7 +20,6 @@ from ..clock import (
     segment_inputs,
 )
 from ..errors import ConfigError, ForcingReadError, RunError, UnsupportedError
-from ..kernels.location import LocationCounts
 from ..numerics import require_64_bit
 from ..operators.interface import Forcing
 from ..parts import cut_into_parts
@@ -29,6 +28,7 @@ from ..problem import Problem, RunSpec
 from ..program.carry import Carry, SegmentProgram, initial_carry, record_buffers
 from ..program.composite import build_program
 from ..program.context import BuildContext, build_context, visits_per_macro_step
+from ..program.forcing import ForcingEpochs
 from ..program.leaf import paused_leaf
 from ..program.records import (
     CLIPS,
@@ -61,7 +61,7 @@ from .checkpoints import (
 )
 from .forcing import DeviceForcing
 from .restart import Counts
-from .results import Checkpoint, Failure, ForwardRun, Recovery, SolveCounts
+from .results import Checkpoint, Failure, ForwardRun, Recovery
 from .run_files import RunFiles
 from .tape import Recorded, make_tape
 from .walk import walk_of
@@ -158,24 +158,17 @@ class Stepper:
         self._segment = build_program(context)
         self._program: Program | None = None
 
-    def work(self, counts: Any, first: int, last: int) -> Counts:
-        """Return the work of macro steps `first` to `last - 1`, of which `counts` is the
-        carry's part.
-
-        The host counts the steps from tables, and the program the steps it chooses.
-        """
-        clock, context, work = self.clock, self.context, counts.work
+    def work(self, first: int, last: int) -> Counts:
+        """Return the work counted by the host for macro steps first through last - 1."""
+        clock, context = self.clock, self.context
         factored = fixed_step_factorizations(clock, context, last, first)
         rhs_calls = fixed_step_rhs_calls(clock, context, last, first)
         steps = [leaf.within(first, last)[1] for leaf in clock.leaves]
         return Counts(
-            accepted=int(sum(s.stop - s.start for s in steps) + np.sum(counts.accepted)),
-            rejected=int(np.sum(counts.rejected)),
-            rhs_calls=int(rhs_calls + np.sum(work.rhs)),
-            jacobians=int(factored + np.sum(work.jacobians)),
-            factorizations=int(factored + np.sum(work.factorizations)),
-            solves=SolveCounts(*(int(np.sum(count)) for count in jax.device_get(counts.solves))),
-            locations=LocationCounts(*map(int, jax.device_get(counts.locations))),
+            accepted=int(sum(s.stop - s.start for s in steps)),
+            rhs_calls=rhs_calls,
+            jacobians=factored,
+            factorizations=factored,
         )
 
     def run(
@@ -210,7 +203,7 @@ class Stepper:
             failure=failure,
             final_time=end.t,
             final_state=end.u,
-            **vars(self.work(carry.counts, first, done)),
+            **vars(self.work(first, done) + Counts.from_carry(jax.device_get(carry.counts))),
             tape=(
                 make_tape(clock, context, recorded, start, done) if spec.options.history else None
             ),
@@ -501,8 +494,10 @@ class Program:
             return np.arange(done + 1, done + count + 1) % every == 0
         return self._kept[done + 1 : done + count + 1]
 
-    def _within_reach(self, first: int, t: float, count: int, until: float) -> tuple[int, float]:
-        """Return `count` and `until` for the longest call from `t` whose data can be read.
+    def _within_reach(
+        self, first: int, t: float, count: int, until: float
+    ) -> tuple[int, float, ForcingEpochs]:
+        """Return the step count, end and data for the longest call from `t` whose data can be read.
 
         It is one macro step shorter than asked for when only the end of the last one needs
         data that cannot be read. The host cannot leave out the last of the macro steps that
@@ -510,19 +505,20 @@ class Program:
         step alone needs such data.
         """
         try:
-            self._forcing.load(t, until)
+            forcing = self._forcing.of_call(t, until)
         except ForcingReadError:
             if count == 1 or self.context.has_limited_steps:
                 raise
             count -= 1
             until = float(self.clock.macro.bounds[first + count])
-            self._forcing.load(t, until)
-        return count, until
+            forcing = self._forcing.of_call(t, until)
+        return count, until, forcing
 
-    def _call(self, carry: Carry, first: int, t: float, count: int, until: float) -> Carry:
+    def _call(
+        self, carry: Carry, first: int, t: float, count: int, until: float, forcing: ForcingEpochs
+    ) -> Carry:
         """Take `count` macro steps from number `first`, or fewer if something ends the call."""
         options = self.context.options
-        forcing = self._forcing.of_call(t, until)
         if self.context.has_limited_steps:
             numbers = limited_inputs(
                 self.clock,
@@ -611,11 +607,11 @@ class Program:
             if self._parts.begins_several(done):
                 begun = _Begun(len(drained), _without_buffers(carry))
             try:
-                count, until = self._within_reach(done, t, *ahead)
+                count, until, forcing = self._within_reach(done, t, *ahead)
             except ForcingReadError as error:
                 failure = self._read_failure(error, done, t)
                 break
-            carry = self._call(carry, done, t, count, until)
+            carry = self._call(carry, done, t, count, until, forcing)
             # Copied, because the next call reuses the memory these could be views of.
             code, reached, completed, full, fill, needed = jax.tree.map(
                 np.array,

@@ -557,6 +557,8 @@ def test_the_fields_of_a_file(tmp_path):
     for name in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
         assert 0 <= raw.pop(name) <= getattr(result, name)
     del raw["checkpoint"]
+    assert len(raw.pop("sha256")) == 32
+    assert len(raw.pop("stops_sha256")) == 64
     assert raw == {
         "format": "earthsci-integrator-restart",
         "version": 1,
@@ -717,3 +719,42 @@ def test_the_identity_of_a_plan():
     assert with_(("schedule", "reltol"), 1e-4) != identity
     assert with_(("inputs", "model", "sha256"), "cc") != identity
     assert with_(("restart", "times"), [0.5, 1.0]) != identity
+
+
+def test_saveat_changes_before_a_restart(tmp_path):
+    problem, node, step = SCHEDULES["macro steps that limits choose"]()
+    spec = spec_of(problem, node, (0.0, 1.0), None, [1.0], step=step)
+    directory = tmp_path / "r"
+    run(restarting(spec, directory, (0.5,)), saveat=[0.2])
+    resume = restarting(spec, directory, (0.5,), "latest")
+    with pytest.raises(ConfigError, match="other integration stops"):
+        run(resume)
+    run(resume, saveat=[0.2, 0.8])
+
+
+def test_checkpoint_state_corruption(written):
+    import msgpack
+
+    path = Path(written.config.restart.start_from)
+    raw = content_of(path)
+    raw["checkpoint"]["u"][0] += 1.0
+    path.write_bytes(msgpack.packb(raw))
+    refused(written, "checksum mismatch")
+
+
+def test_restart_work_counts_each_invocation_once(tmp_path, monkeypatch):
+    from earthsci_integrator.host import driver
+
+    ranges = []
+    original = driver.fixed_step_rhs_calls
+
+    def counted(clock, context, last, first):
+        ranges.append((first, last))
+        return original(clock, context, last, first)
+
+    monkeypatch.setattr(driver, "fixed_step_rhs_calls", counted)
+    spec = simple_run(tmp_path, times=(0.25, 0.5, 0.75, 1.0))
+    node = leaf("root", "advection", alg="BS3", dt=0.125)
+    whole = run(replace(spec, config=replace(spec.config, schedule=node)))
+    assert sorted(ranges) == [(0, 1), (0, 4), (1, 2), (2, 3), (3, 4)]
+    assert content_of(files_in(tmp_path / "restarts")[-1])["rhs_calls"] == whole.rhs_calls

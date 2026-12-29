@@ -190,3 +190,12 @@ class _Checked:
     def sample(self, names, u, p, t, forcing):
         samples = self.operator.sample(names, u, p, t, forcing)
         return samples._replace(fault=failing(t >= 0.25))
+
+
+def test_cached_frozen_tendency_skips_the_held_input_check():
+    model = problem()
+    operators = {**model.operators, "feed": _Checked(model.operators["feed"])}
+    model = replace(model, operators=operators, documents=("one", "two"))
+    node = node_of("Heun", "held", dt=0.05, frozen=(FrozenOperator("feed", 1.0),))
+    result = run(spec_of(model, node, (0.0, 0.5), 0.1))
+    assert result.succeeded, result.failure

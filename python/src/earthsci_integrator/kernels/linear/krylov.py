@@ -3,7 +3,6 @@ a leaf (§4.5)."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import Any, NamedTuple, Protocol
 
 import jax
@@ -14,7 +13,7 @@ from jax import lax
 from ...operators.interface import SparseBlockLayout
 from ...schedule import LinsolveSpec
 from .incomplete import IncompleteLU
-from .rows import BlockLayout, product, product_transposed
+from .rows import BlockLayout, ordered_product, product_transposed
 
 type _Map = Callable[[jax.Array], jax.Array]
 type _Three = tuple[jax.Array, jax.Array, jax.Array]
@@ -98,7 +97,7 @@ def gmres(
             """Take one vector of the basis out of `w`, and rotate the element of the new
             column that this gives with the one before it."""
             i, w, column, last = state
-            h = jnp.dot(w, cycle.basis[i])
+            h = _dot(w, cycle.basis[i])
             w = w - h * cycle.basis[i]
             before = jnp.where(i > 0, i - 1, length)  # past the end for the first element
             cosine = jnp.where(i > 0, cycle.cosines[i - 1], 1.0)
@@ -108,7 +107,7 @@ def gmres(
 
         start = jnp.int32(0), w, jnp.zeros_like(cycle.rotated), jnp.zeros((), b.dtype)
         _, w, column, last = lax.while_loop(lambda state: state[0] <= j, orthogonalize, start)
-        beyond = _norm(w)
+        beyond = two_norm(w)
         radius = jnp.sqrt(last * last + beyond * beyond)
         cosine = jnp.where(radius == 0, 1.0, last / _nonzero(radius))
         sine = jnp.where(radius == 0, 0.0, beyond / _nonzero(radius))
@@ -126,58 +125,60 @@ def gmres(
             singular=radius == 0,
         )
 
-    def run_cycle(state: _State) -> _State:
-        r = lax.cond(state.iterations == 0, lambda x: b, lambda x: b - apply(x), state.x)
-        size_of_r = _norm(r)
-        limit = jnp.minimum(length, maxiter - state.iterations)
-        cycle = lax.while_loop(
-            lambda cycle: ~cycle.ended & (cycle.length < limit),
-            iterate,
-            state.cycle._replace(
-                basis=state.cycle.basis.at[0].set(r / _nonzero(size_of_r)),
-                rest=size_of_r,
-                length=jnp.int32(0),
-                ended=~(size_of_r > tolerance) | ~jnp.isfinite(size_of_r),
-                singular=jnp.bool_(False),
-            ),
-        )
-        x = state.x + precondition(_combination(cycle) @ cycle.basis)
-        x = jnp.where(cycle.length == 0, state.x, x)
-        if by_residual:
-            # The last pass finds the iterations used up, or nothing left to do.
-            converged, ended = size_of_r <= tolerance, (cycle.length == 0) | cycle.singular
-        else:
-            converged = (jnp.abs(cycle.rest) <= tolerance) & ~cycle.singular
-            ended = cycle.ended | (state.iterations + cycle.length >= maxiter)
+    def check(x: jax.Array, cycle: _Cycle, iterations: jax.Array, r: jax.Array) -> _State:
+        """Start another cycle only if the true residual still needs work."""
+        norm = two_norm(r)
         return _State(
-            x=jnp.where(jnp.isfinite(size_of_r), x, jnp.nan),
-            cycle=cycle,
-            iterations=state.iterations + cycle.length,
-            converged=converged,
-            ended=ended,
-        )
-
-    zeros = jnp.zeros(length, b.dtype)
-    end = lax.while_loop(
-        lambda state: ~state.ended,
-        run_cycle,
-        _State(
-            x=jnp.zeros_like(b),
-            cycle=_Cycle(
-                basis=jnp.zeros((length, size), b.dtype),
-                columns=jnp.zeros((length, length), b.dtype),
-                cosines=zeros,
-                sines=zeros,
-                rotated=zeros,
-                rest=jnp.zeros((), b.dtype),
+            x=jnp.where(jnp.isfinite(norm), x, jnp.nan),
+            cycle=cycle._replace(
+                basis=cycle.basis.at[0].set(r / _nonzero(norm)),
+                rest=norm,
                 length=jnp.int32(0),
                 ended=jnp.bool_(False),
                 singular=jnp.bool_(False),
             ),
-            iterations=jnp.int32(0),
-            converged=jnp.bool_(False),
-            ended=jnp.bool_(False),
-        ),
+            iterations=iterations,
+            converged=norm <= tolerance,
+            ended=~(norm > tolerance) | ~jnp.isfinite(norm) | (iterations >= maxiter),
+        )
+
+    def run_cycle(state: _State) -> _State:
+        limit = jnp.minimum(length, maxiter - state.iterations)
+        cycle = lax.while_loop(
+            lambda cycle: ~cycle.ended & (cycle.length < limit),
+            iterate,
+            state.cycle,
+        )
+        weights = _combination(cycle)
+        correction = lax.fori_loop(
+            0, cycle.length, lambda i, x: x + weights[i] * cycle.basis[i], jnp.zeros_like(b)
+        )
+        x = state.x + precondition(correction)
+        iterations = state.iterations + cycle.length
+        converged = (jnp.abs(cycle.rest) <= tolerance) & ~cycle.singular
+        done = cycle.singular if by_residual else cycle.ended | (iterations >= maxiter)
+        return lax.cond(
+            done,
+            lambda: _State(x, cycle, iterations, converged, done),
+            lambda: check(x, cycle, iterations, b - apply(x)),
+        )
+
+    zeros = jnp.zeros(length, b.dtype)
+    empty = _Cycle(
+        basis=jnp.zeros((length, size), b.dtype),
+        columns=jnp.zeros((length, length), b.dtype),
+        cosines=zeros,
+        sines=zeros,
+        rotated=zeros,
+        rest=jnp.zeros((), b.dtype),
+        length=jnp.int32(0),
+        ended=jnp.bool_(False),
+        singular=jnp.bool_(False),
+    )
+    end = lax.while_loop(
+        lambda state: ~state.ended,
+        run_cycle,
+        check(jnp.zeros_like(b), empty, jnp.int32(0), b),
     )
     return KrylovSolution(end.x, end.iterations, end.converged)
 
@@ -196,8 +197,13 @@ def _combination(cycle: _Cycle) -> jax.Array:
     return lax.while_loop(lambda state: state[0] >= 0, eliminate, start)[2]
 
 
-def _norm(x: jax.Array) -> jax.Array:
-    return jnp.sqrt(jnp.dot(x, x))
+def _dot(x: jax.Array, y: jax.Array) -> jax.Array:
+    return lax.scan(lambda total, term: (total + term, None), jnp.zeros((), x.dtype), x * y)[0]
+
+
+def two_norm(x: jax.Array) -> jax.Array:
+    """Euclidean norm with a left-to-right sum (§15.3)."""
+    return jnp.sqrt(_dot(x, x))
 
 
 def _nonzero(x: jax.Array) -> jax.Array:
@@ -304,7 +310,7 @@ class GMRES:
 
         The transposed system has the transposed preconditioner, also applied on the right.
         """
-        multiply = product_transposed if transposed else product
+        multiply = product_transposed if transposed else ordered_product
         own = self.preconditioner
         precondition = own.solve_transposed if transposed else own.solve
         return gmres(
@@ -313,7 +319,8 @@ class GMRES:
             b,
             tolerance=tolerance,
             restart=self.restart,
-            maxiter=self.maxiter,
+            # For inexact Newton with block LU, P = A (§15.3).
+            maxiter=1 if self.factors_blocks else self.maxiter,
             by_residual=self.by_residual,
         )
 
@@ -366,22 +373,25 @@ class LeafGMRES:
         solvers = tuple(replace(own, rtol=min(own.rtol, limit)) for own in self.solvers)
         return replace(self, solvers=solvers)
 
-    def factor(self, matrix: jax.Array) -> tuple[tuple[_Attempt, ...], jax.Array]:
-        """Factor the preconditioners, and say for each cell whether one can be used."""
+    def factor(self, matrix: jax.Array) -> tuple[_Attempt, jax.Array]:
+        """Factor the primary preconditioner and report whether either attempt is usable."""
         cells = matrix.T[:, :, None]
-        made = tuple(_Attempt(*self._each(own.factor)(cells)) for own in self.solvers)
-        return made, jnp.any(jnp.stack([own.usable for own in made]), axis=0)
+        primary = _Attempt(*self._each(self.solvers[0].factor)(cells))
+        # Only the identity can rescue an unusable ILU, and it is always usable.
+        if len(self.solvers) == 2 and isinstance(self.solvers[1].preconditioner, Unpreconditioned):
+            return primary, jnp.ones_like(primary.usable)
+        return primary, primary.usable
 
-    def solve(self, factors: tuple[_Attempt, ...], b: jax.Array) -> jax.Array:
+    def solve(self, factors: _Attempt, b: jax.Array) -> jax.Array:
         """Return the solution x of A x = b, or NaN in the cells that miss the tolerance."""
         return self.attempt(factors, b).x
 
-    def solve_transposed(self, factors: tuple[_Attempt, ...], b: jax.Array) -> jax.Array:
+    def solve_transposed(self, factors: _Attempt, b: jax.Array) -> jax.Array:
         """Return the solution x of Aᵀ x = b, or NaN in the cells that miss the tolerance."""
         return self.attempt(factors, b, transposed=True).x
 
     def attempt(
-        self, factors: tuple[_Attempt, ...], b: jax.Array, *, transposed: bool = False
+        self, factors: _Attempt, b: jax.Array, *, transposed: bool = False
     ) -> KrylovSolution:
         """Return the same as `solve` or `solve_transposed`, with the iterations in each cell,
         those of the fallback included, and whether it converged."""
@@ -393,17 +403,24 @@ class LeafGMRES:
             ) -> KrylovSolution:
                 # A zero right-hand side takes no iteration.
                 right = jnp.where(usable & needed, b, 0.0)
-                found = own.solve(factors, right, own.rtol * _norm(right), transposed=transposed)
+                found = own.solve(factors, right, own.rtol * two_norm(right), transposed=transposed)
                 return found._replace(converged=found.converged & usable)
 
             return self._each(cell)(*attempt, needed, by_cell)
 
-        found = run(self.solvers[0], factors[0], jnp.ones(self.layout.cells, bool))
-        for own, attempt in zip(self.solvers[1:], factors[1:], strict=True):
+        first = self.solvers[0]
+        found = run(first, factors, jnp.ones(self.layout.cells, bool))
+        if len(self.solvers) == 2:
+            fallback = self.solvers[1]
             missed = ~found.converged
-            again = lax.cond(
-                jnp.any(missed), partial(run, own, attempt, missed), lambda found=found: found
-            )
+
+            def retry() -> KrylovSolution:
+                attempt = factors
+                if type(first.preconditioner) is not type(fallback.preconditioner):
+                    attempt = _Attempt(*self._each(fallback.factor)(factors.factors.matrix))
+                return run(fallback, attempt, missed)
+
+            again = lax.cond(jnp.any(missed), retry, lambda: found)
             found = KrylovSolution(
                 x=jnp.where(missed[:, None], again.x, found.x),
                 iterations=found.iterations + jnp.where(missed, again.iterations, 0),

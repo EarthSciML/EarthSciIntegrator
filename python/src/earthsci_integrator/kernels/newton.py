@@ -16,6 +16,7 @@ from jax import lax
 
 from ..operators.interface import DocumentFault, no_document_fault
 from .explicit import RightHandSide
+from .linearized import Linearized
 
 MOST_ITERATIONS = 10
 _FIRST_INCREMENT = 1e-5
@@ -57,10 +58,9 @@ class Stage(NamedTuple):
     """Returns its argument with zeros in the rows of algebraic equations."""
 
 
-type StageCorrection = Callable[[RightHandSide, Stage, jax.Array], jax.Array]
-"""Takes the right-hand side, a stage and the z at which its iteration ended, and returns the z
-to use. The checks of a gradient need one, because the derivative of a step is that of the
-exact solution of its stages."""
+type StageCorrection = Callable[[RightHandSide, Linearized, Stage, jax.Array], jax.Array]
+"""Return the corrected stage increment given the right-hand side, its linearization,
+the stage and the last iterate. Gradient checks differentiate the exact stage solution."""
 
 
 class NewtonResult(NamedTuple):
@@ -151,5 +151,4 @@ def newton_stage(
         fault=no_document_fault(),
     )
     end = lax.while_loop(keep_going, iterate, start)
-    z = end.z if options.correct is None else options.correct(f, stage, end.z)
-    return NewtonResult(z, end.converged, end.iterations, end.rate, end.fault)
+    return NewtonResult(end.z, end.converged, end.iterations, end.rate, end.fault)

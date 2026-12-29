@@ -6,6 +6,7 @@ from itertools import chain
 
 import pytest
 
+import shards
 from shards import TESTS, divide, reported_seconds
 
 
@@ -23,8 +24,26 @@ def test_every_file_is_in_one_part(count):
         for index in range(count)
     ]
     assert all(printed)
-    present = sorted(f"tests/{path.name}" for path in TESTS.iterdir() if path.match("test_*.py"))
+    present = sorted(
+        path.relative_to(TESTS.parent).as_posix()
+        for path in set(TESTS.rglob("test_*.py")) | set(TESTS.rglob("*_test.py"))
+        if path.is_file()
+    )
     assert sorted(chain(*printed)) == present
+
+
+def test_nested_files_matching_either_or_both_patterns(tmp_path, monkeypatch):
+    tests = tmp_path / "tests"
+    nested = tests / "nested"
+    nested.mkdir(parents=True)
+    for name in ("planner_test.py", "test_solver.py", "test_both_test.py", "helper.py"):
+        (nested / name).touch()
+    monkeypatch.setattr(shards, "TESTS", tests)
+    assert shards.all_files() == [
+        "tests/nested/planner_test.py",
+        "tests/nested/test_both_test.py",
+        "tests/nested/test_solver.py",
+    ]
 
 
 def test_there_is_no_part_past_the_last():

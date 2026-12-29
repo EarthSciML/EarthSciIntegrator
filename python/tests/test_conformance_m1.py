@@ -242,14 +242,15 @@ def test_steps_of_an_order_check():
     assert macro["schedule"] == config["schedule"]
 
 
-def test_command_line(in_repository, without_subcycles, tmp_path, capsys):
+@pytest.mark.parametrize("flags", [[], ["--with-gradient"]])
+def test_command_line(in_repository, without_subcycles, tmp_path, capsys, flags):
     runs, skipped = "forced_decay.Heun.fixed", "advection_reaction.subcycle.fixed"
     arguments = ["--suite", "m1", "--out", str(tmp_path / "out"), "--only", runs, skipped]
 
     assert runner.main(["check", *arguments]) == 1
     assert f"no {runs}.json and no {runs}.tape.jsonl" in capsys.readouterr().out
 
-    assert runner.main(["run", *arguments]) == 0
+    assert runner.main(["run", *flags, *arguments]) == 0
     output = capsys.readouterr().out
     assert f"RAN      {runs}" in output
     assert f"SKIPPED  {skipped}: " in output

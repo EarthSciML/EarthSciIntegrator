@@ -90,6 +90,7 @@ from .schedule import (
     Underrelax,
     UnderrelaxFrozen,
     children,
+    names_a_value,
     walk,
 )
 from .tableau import tableau
@@ -260,6 +261,19 @@ class _Reader:
         options = self.step_options(
             {**raw, "alg": "Rodas4" if alg == "auto" else alg}, path, operators
         )
+        if options["control"].dt_scope != "global":
+            raise _refusal(
+                "dt_scope_not_local",
+                f"schedule node {path!r}, control/dt_scope",
+                "a coupled node steps globally",
+            )
+        for name in (node_id, *operators):
+            if name in self.partitions and self.partitions[name].shards is not None:
+                raise _refusal(
+                    "run_config_invalid",
+                    f"/partition/shards/{name}",
+                    f"coupled node {node_id!r} cannot be sharded",
+                )
         algebraic = tuple(name for name in operators if name in (self.algebraic or ()))
         initialize = None
         if self.algebraic is None or algebraic:
@@ -273,6 +287,16 @@ class _Reader:
 
     def strang(self, raw: Json, path: str, node_id: str) -> StrangNode:
         return StrangNode(id=node_id, children=self.nodes(raw["strang"], path))
+
+    def tolerance(self, raw: Json, path: str) -> SubcycleTolerance:
+        given: dict[str, Any] = {
+            key: tuple(value) if isinstance(value, list) else value
+            for key, value in raw.items()
+            if key != "abstol_dims"  # Where a named abstol repeats; `abstol` still names it.
+        }
+        if "first_step" in raw:
+            given["first_step"] = self.seconds(raw, "first_step", path)
+        return SubcycleTolerance(**given)
 
     def subcycle(self, raw: Json, path: str, node_id: str) -> SubcycleNode:
         child = self.node(raw["subcycle"], f"{path}.subcycle")
@@ -293,7 +317,7 @@ class _Reader:
             after=raw.get("after"),
             group=tuple(raw.get("group", ())),
             group_dims=_tuples(raw.get("group_dims", {})),
-            tolerance=_tolerance(raw["tolerance"]) if "tolerance" in raw else None,
+            tolerance=self.tolerance(raw["tolerance"], path) if "tolerance" in raw else None,
         )
 
     def every(self, raw: Json, path: str, node_id: str) -> EveryNode:
@@ -603,13 +627,6 @@ def _domain(raw: Json) -> Domain:
     if isinstance(raw.get("nonnegative"), list):
         given["nonnegative"] = tuple(raw["nonnegative"])
     return Domain(**given)
-
-
-def _tolerance(raw: Json) -> SubcycleTolerance:
-    given: dict[str, Any] = {
-        key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()
-    }
-    return SubcycleTolerance(**given)
 
 
 def _partition(raw: Json) -> LeafPartition:
@@ -1048,6 +1065,11 @@ _NOT_SUPPORTED: tuple[
         "a subcycle with tolerance.reuse_jacobian 'trial'",
         lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
     ),
+    (
+        SubcycleNode,
+        "an abstol that names a model value",
+        lambda node, _: node.tolerance is not None and names_a_value(node.tolerance.abstol),
+    ),
     (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
     *((SolveNode, construct, _applies(test)) for construct, test in UNSUPPORTED_OPTIONS),
@@ -1078,6 +1100,11 @@ _NOT_SUPPORTED: tuple[
         StepOptions,
         "dt_scope {0.control.dt_scope!r} of a leaf that chooses its own steps",
         lambda leaf, _: leaf.is_adaptive and leaf.control.dt_scope != "global",
+    ),
+    (
+        StepOptions,
+        "an abstol that names a model value",
+        lambda leaf, _: names_a_value(leaf.control.abstol),
     ),
     (
         StepOptions,

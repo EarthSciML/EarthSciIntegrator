@@ -205,6 +205,8 @@ pub(crate) enum Counter {
     Steps,
     /// Leaf: rejected steps.
     Rejected,
+    /// Leaf: of those, the ones whose `W` was singular.
+    Singular,
     /// Leaf or solve: Jacobians formed.
     Jacobians,
     /// Leaf: Jacobians taken from a kept one instead of formed (D219).
@@ -217,6 +219,8 @@ pub(crate) enum Counter {
     Iterations,
     /// Solve: blocks still iterating, summed over the passes.
     BlocksIterated,
+    /// Solve: solves whose passes the lanes' kernel made.
+    KernelSolves,
     /// Solve: evaluations for the start values and bounds.
     StartEvaluations,
     /// Solve: evaluations for the reported (`last_pass`) observeds.
@@ -228,15 +232,17 @@ pub(crate) enum Counter {
 }
 
 impl Counter {
-    const ALL: [Counter; 12] = [
+    const ALL: [Counter; 14] = [
         Counter::Steps,
         Counter::Rejected,
+        Counter::Singular,
         Counter::Jacobians,
         Counter::JacobianReuses,
         Counter::Factorizations,
         Counter::Attempts,
         Counter::Iterations,
         Counter::BlocksIterated,
+        Counter::KernelSolves,
         Counter::StartEvaluations,
         Counter::ObservedEvaluations,
         Counter::Rounds,
@@ -690,13 +696,14 @@ pub fn report() -> Value {
                     "invocations": s.invocations,
                     "steps": c(Counter::Steps),
                     "rejected": c(Counter::Rejected),
+                    "singular": c(Counter::Singular),
                     "jacobians": c(Counter::Jacobians),
                     "jacobian_reuses": c(Counter::JacobianReuses),
                     "factorizations": c(Counter::Factorizations),
                 }));
             }
             if kind == "solve" || has_solve {
-                solves.push(json!({
+                let mut row = json!({
                     "layout": layout.key,
                 "path": path,
                     "invocations": s.invocations,
@@ -707,7 +714,11 @@ pub fn report() -> Value {
                     "factorizations": if kind == "solve" { c(Counter::Factorizations) } else { 0 },
                     "start_evaluations": c(Counter::StartEvaluations),
                     "observed_evaluations": c(Counter::ObservedEvaluations),
-                }));
+                });
+                if c(Counter::KernelSolves) > 0 {
+                    row["kernel_solves"] = json!(c(Counter::KernelSolves));
+                }
+                solves.push(row);
             }
             if kind == "subcycle" && !s.groups.is_empty() {
                 let col = |k: usize| -> Vec<u64> { s.groups.iter().map(|g| g[k]).collect() };
@@ -931,6 +942,7 @@ pub fn format_table(r: &Value) -> String {
             "invocations",
             "steps",
             "rejected",
+            "singular",
             "jacobians",
             "jacobian_reuses",
             "factorizations",
