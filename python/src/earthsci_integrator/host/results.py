@@ -42,7 +42,9 @@ class Recovery:
 
 
 class SolveCounts(NamedTuple):
-    """The work of all `solve` nodes, by the rules of spec/methods.md §15.10.
+    """The work of all `solve` nodes and of the initializations of `coupled` nodes, by the rules
+    of spec/methods.md §15.10. An initialization's Jacobians and factorizations are not counted
+    (spec/profile.md §3.3).
 
     An evaluation counts once, whether for the whole domain or for the blocks that need it.
     """
@@ -88,7 +90,8 @@ class Checkpoint:
 class ForwardRun:
     """The result of a run.
 
-    A run that fails keeps everything up to its last completed macro step.
+    A run that fails keeps everything up to its last completed macro step, and the outputs that it
+    reached inside the next one.
     """
 
     times: np.ndarray

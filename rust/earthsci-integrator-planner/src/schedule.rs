@@ -291,6 +291,8 @@ fn is_path_form(id: &str) -> bool {
 
 /// What the schedule checks need besides the tree.
 pub struct CheckContext<'a> {
+    /// Sources of maps between recorded lift sides (§7.8), absent from either side's operators.
+    pub crossing_sources: &'a BTreeSet<String>,
     pub rc: &'a RunConfig,
     pub info: &'a ModelInfo,
     pub ops: &'a BTreeMap<String, Operator>,
@@ -1985,11 +1987,22 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
                 .into_iter()
                 .find(is_discrete)
         })
-        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
-    let Some(p) = discrete else {
-        return Ok(());
-    };
-    let hit = cx.rc.at("/step/hit");
+        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete))
+        .or_else(|| {
+            crate::derived::forcing_of(cx.info, cx.crossing_sources)
+                .into_iter()
+                .find(is_discrete)
+        });
+    match discrete {
+        Some(p) => require_refresh_hit(cx.rc, &p),
+        None => Ok(()),
+    }
+}
+
+/// `step.hit` names `forcing_refresh`, as the time-varying data-fed parameter
+/// `p` requires.
+fn require_refresh_hit(rc: &RunConfig, p: &str) -> Result<()> {
+    let hit = rc.at("/step/hit");
     if hit
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|h| h == "forcing_refresh"))

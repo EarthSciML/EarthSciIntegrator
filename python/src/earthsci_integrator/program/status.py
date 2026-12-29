@@ -29,6 +29,9 @@ class ReturnCode(IntEnum):
     LocationFailure = 9
     Failure = 10
     """A check of a document failed. The specification calls this an error, not a code."""
+    Unsupported = 11
+    """The trajectory needs what this runtime does not implement: `Status.details` starts with a
+    `switching.Obstacle` and the surfaces it is about. The host raises `UnsupportedError`."""
 
 
 class Status(NamedTuple):

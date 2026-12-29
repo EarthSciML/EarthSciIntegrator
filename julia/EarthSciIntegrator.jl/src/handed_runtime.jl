@@ -141,7 +141,7 @@ function handed_values(F, u, p, t, fs = nothing)
     d = F.observeds
     gc = group_cell_program(d)
     gc === nothing && return frozen_values(F, u, p, t, fs)
-    blocks = cell_read_blocks(d, gc.sets)
+    blocks = cell_state_blocks(d, gc.sets).all
     return evaluate_frozen(F, u, p, t, fs) do du
         map(F.fdofs) do ds
             isempty(ds) && return Tuple{Int, Float64}[]

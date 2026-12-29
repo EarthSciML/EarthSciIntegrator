@@ -42,7 +42,9 @@ use earthsci_integrator_solvers::linalg::{
     CellBlockLayout, ColumnAxis, ColumnLayout, ColumnVar, PreparedScatter, ReducedScatter,
     SparseBlockMatrix,
 };
+use earthsci_integrator_solvers::static_block::StaticBlockPattern;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
+use lru::LruCache;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -531,6 +533,10 @@ pub(crate) struct ColumnPoints {
 /// A cell block layout and the storage offsets resolved for one leaf operator.
 pub(crate) type BlockOffsets = (Arc<CellBlockLayout>, Vec<(usize, usize)>);
 
+/// The pattern and number of cells of a leaf's `static_block_lu` storage, and
+/// the offsets in it resolved for one operator; `None` when they cannot be.
+pub(crate) type StaticOffsets = (Arc<StaticBlockPattern>, usize, Option<Vec<(usize, usize)>>);
+
 /// Where the Jacobian's band-field values are accumulated for this leaf.
 /// A column layout is immutable, so its offsets can be resolved once.
 enum JacScatter<'a, T> {
@@ -539,6 +545,8 @@ enum JacScatter<'a, T> {
     Indexed(&'a mut MatrixStorage<T>, &'a [(usize, usize, usize)]),
     /// Sparse blocks with dense storage, at offsets resolved once.
     Offsets(&'a mut SparseBlockMatrix<T>, &'a [(usize, usize)]),
+    /// Blocks of one fixed pattern, at offsets resolved once.
+    Static(&'a mut [T], &'a [(usize, usize)]),
 }
 
 impl<'a, T: Scalar> JacScatter<'a, T> {
@@ -572,7 +580,7 @@ impl<'a, T: Scalar> JacScatter<'a, T> {
 
     fn add(&mut self, value: impl Fn(usize) -> T) {
         match self {
-            Self::Column(data, points) => {
+            Self::Column(data, points) | Self::Static(data, points) => {
                 for &(k, offset) in points.iter() {
                     data[offset] += value(k);
                 }
@@ -763,17 +771,35 @@ pub mod field_work {
 /// together that have equal values of an array have one buffer of it, as the
 /// lanes of a call must ([`ForcingSet::replace`]).
 #[derive(Default)]
-struct SharedBuffers(Mutex<Vec<Vec<std::sync::Weak<[f64]>>>>);
+struct SharedBuffers(Mutex<Vec<ArrayBuffers>>);
+
+#[derive(Default)]
+struct ArrayBuffers {
+    by_hash: HashMap<u64, Vec<std::sync::Weak<[f64]>>>,
+    sweep_at: usize,
+}
 
 impl SharedBuffers {
     /// The buffer in use of array `k` with the bits of `values`, else
     /// `values`, which is in use from here on.
     fn shared(&self, k: usize, values: Arc<[f64]>) -> Arc<[f64]> {
+        use std::hash::Hasher;
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for x in &*values {
+            hash.write_u64(x.to_bits());
+        }
         let mut arrays = self.0.lock().expect("shared buffers");
         if arrays.len() <= k {
-            arrays.resize_with(k + 1, Vec::new);
+            arrays.resize_with(k + 1, ArrayBuffers::default);
         }
-        let used = &mut arrays[k];
+        let ArrayBuffers { by_hash, sweep_at } = &mut arrays[k];
+        // Sweep dead keys only after enough insertions to pay for a scan.
+        if by_hash.len() >= *sweep_at {
+            by_hash.retain(|_, bucket| bucket.iter().any(|b| b.strong_count() > 0));
+            *sweep_at = 2 * by_hash.len().max(1);
+            by_hash.shrink_to(*sweep_at);
+        }
+        let used = by_hash.entry(hash.finish()).or_default();
         used.retain(|b| b.strong_count() > 0);
         let equal = |b: &Arc<[f64]>| {
             b.len() == values.len()
@@ -816,27 +842,24 @@ struct CachedArraySet {
     fields: Option<Vec<Arc<[f64]>>>,
 }
 
-/// A forcing set built under a parameter scope: the array inputs it is
-/// for, the scope's id, the base forcing's id, the array parameters' epoch,
-/// and the set.
-struct ScopedSet {
-    inputs: u64,
-    params: u64,
-    forcing: u64,
-    arrays: u64,
-    set: ForcingSet,
-}
+/// Array inputs, scope, base forcing and array epoch.
+type ScopedSets = LruCache<(u64, u64, u64, u64), ForcingSet>;
 
 /// The parameter scopes live on a thread: each parameter vector's address,
 /// length and id. And the forcing sets each array inputs last took under
-/// them on this thread, by its reader index, the most recent last: a copy
+/// them on this thread, by its reader index: a copy
 /// of what the scope holds for every thread ([`ScopeShared`]), so that a
 /// hit takes no lock.
 #[derive(Default)]
 struct ParamScopes {
     live: Vec<LiveParams>,
+    by_address: HashMap<(usize, usize), usize>,
+    by_id: HashMap<u64, usize>,
+    // Indices shadowed by each live entry and the previous column count.
+    previous: Vec<(Option<usize>, Option<usize>, usize)>,
+    columns: usize,
     bound: HashMap<(usize, usize), BoundParams>,
-    sets: Vec<Vec<ScopedSet>>,
+    sets: Vec<Option<ScopedSets>>,
     /// Idle binding buffers for scopes without array parameters, by scope id.
     copies: Vec<(u64, Vec<f64>)>,
 }
@@ -847,11 +870,40 @@ struct ParamScopes {
 /// evict each other.
 const SCOPED_SETS: usize = 4;
 
-/// The parameter scopes open on the thread, at least one: a lifted run takes
-/// the columns of a chunk through a node one after another, each with a
-/// scope, and none may evict what another computed.
+/// How many columns the thread's macro step takes together, at least one: a
+/// lifted run takes the columns of a chunk through a node one after another,
+/// each with its scope live only while it runs, or through a shared call with
+/// all of them live. None may evict what another computed, and columns with
+/// equal arrays share a buffer from the first node on.
 fn columns_open() -> usize {
-    PARAMS.with(|c| c.borrow().live.len()).max(1)
+    PARAMS.with(|c| c.borrow().columns.max(1))
+}
+
+impl ParamScopes {
+    fn push(&mut self, e: LiveParams) {
+        let i = self.live.len();
+        self.previous.push((
+            self.by_address.insert(e.at, i),
+            self.by_id.insert(e.id, i),
+            self.columns,
+        ));
+        self.columns = self.columns.max(e.columns);
+        self.live.push(e);
+    }
+
+    fn pop(&mut self) {
+        let e = self.live.pop().unwrap();
+        let (address, id, columns) = self.previous.pop().unwrap();
+        self.columns = columns;
+        self.by_address.remove(&e.at);
+        self.by_id.remove(&e.id);
+        if let Some(i) = address {
+            self.by_address.insert(e.at, i);
+        }
+        if let Some(i) = id {
+            self.by_id.insert(e.id, i);
+        }
+    }
 }
 
 thread_local! {
@@ -883,6 +935,8 @@ pub(crate) struct ParamScope<'p> {
 struct LiveParams {
     at: (usize, usize),
     id: u64,
+    /// The columns its macro step takes together.
+    columns: usize,
     /// What the scope holds for every thread it is entered on.
     shared: Option<Arc<ScopeShared>>,
     #[cfg(debug_assertions)]
@@ -1137,13 +1191,17 @@ pub(crate) struct ParamContext(Vec<LiveParams>);
 /// parameters live on the thread while other columns run.
 pub(crate) struct ParamCache<'p> {
     p: &'p [f64],
+    columns: usize,
     shared: Arc<ScopeShared>,
 }
 
 impl<'p> ParamCache<'p> {
-    pub(crate) fn new(p: &'p [f64], arrays: bool) -> Self {
+    /// The cache of the parameters `p` of one of `columns` columns that a
+    /// macro step takes together.
+    pub(crate) fn new(p: &'p [f64], arrays: bool, columns: usize) -> Self {
         Self {
             p,
+            columns,
             shared: Arc::new(ScopeShared {
                 buffers: arrays.then(BindingBuffers::default),
                 ..Default::default()
@@ -1152,7 +1210,7 @@ impl<'p> ParamCache<'p> {
     }
 
     pub(crate) fn enter(&self) -> ParamScope<'p> {
-        ParamScope::activate(self.p, Arc::clone(&self.shared))
+        ParamScope::activate(self.p, self.columns, Arc::clone(&self.shared))
     }
 }
 
@@ -1160,7 +1218,7 @@ impl<'p> ParamScope<'p> {
     /// The scope of the parameters `p`, with thread-local binding buffers.
     #[cfg(test)]
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
-        Self::activate(p, Arc::default())
+        Self::activate(p, 1, Arc::default())
     }
 
     /// The scope of a held vector's values, for a reverse pass over steps
@@ -1168,6 +1226,7 @@ impl<'p> ParamScope<'p> {
     pub(crate) fn enter_held(held: &'p Arc<HeldParams>) -> ParamScope<'p> {
         Self::activate(
             held.as_slice(),
+            1,
             Arc::new(ScopeShared {
                 held: Arc::clone(held),
                 ..Default::default()
@@ -1198,20 +1257,35 @@ impl<'p> ParamScope<'p> {
     /// has no field and the scope's forcing sets are not used; an adjoint's
     /// tape still holds the vector once for the scope's steps.
     pub(crate) fn enter_with_binding_buffers(p: &'p [f64], arrays: bool) -> ParamScope<'p> {
-        Self::activate(p, ParamCache::new(p, arrays).shared)
+        ParamCache::new(p, arrays, 1).enter()
     }
 
-    fn activate(p: &'p [f64], shared: Arc<ScopeShared>) -> ParamScope<'p> {
+    fn activate(p: &'p [f64], columns: usize, shared: Arc<ScopeShared>) -> ParamScope<'p> {
+        Self::enter_all([(p, columns, shared)])
+    }
+
+    pub(crate) fn enter_columns<'a>(columns: impl Iterator<Item = &'a ParamCache<'p>>) -> Self
+    where
+        'p: 'a,
+    {
+        Self::enter_all(columns.map(|c| (c.p, c.columns, c.shared.clone())))
+    }
+
+    fn enter_all(columns: impl IntoIterator<Item = (&'p [f64], usize, Arc<ScopeShared>)>) -> Self {
         #[cfg(debug_assertions)]
         let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
         ParamScope::push(
-            vec![LiveParams {
-                at: (p.as_ptr() as usize, p.len()),
-                id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                shared: Some(shared),
-                #[cfg(debug_assertions)]
-                origin: Arc::clone(&origin),
-            }],
+            columns
+                .into_iter()
+                .map(|(p, columns, shared)| LiveParams {
+                    at: (p.as_ptr() as usize, p.len()),
+                    id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    columns,
+                    shared: Some(shared),
+                    #[cfg(debug_assertions)]
+                    origin: Arc::clone(&origin),
+                })
+                .collect(),
             #[cfg(debug_assertions)]
             Some(origin),
         )
@@ -1221,7 +1295,12 @@ impl<'p> ParamScope<'p> {
         pushed: Vec<LiveParams>,
         #[cfg(debug_assertions)] origin: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> ParamScope<'p> {
-        PARAMS.with(|c| c.borrow_mut().live.extend_from_slice(&pushed));
+        PARAMS.with(|c| {
+            let mut c = c.borrow_mut();
+            for e in &pushed {
+                c.push(e.clone());
+            }
+        });
         ParamScope {
             pushed,
             #[cfg(debug_assertions)]
@@ -1268,15 +1347,31 @@ impl Drop for ParamScope<'_> {
         }
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
-            for e in self.pushed.iter().rev() {
-                if let Some(i) = c.live.iter().rposition(|x| x == e) {
-                    c.live.remove(i);
-                }
+            if self.pushed.is_empty() {
+                return;
+            }
+            // Normally the guard owns the whole suffix. If an outer guard
+            // ends first, restore the entries above it with fresh indices.
+            let start = c
+                .live
+                .windows(self.pushed.len())
+                .rposition(|w| w == self.pushed)
+                .unwrap();
+            let tail = c.live[start + self.pushed.len()..].to_vec();
+            while c.live.len() > start {
+                c.pop();
+            }
+            for entry in tail {
+                c.push(entry);
             }
             let ParamScopes {
-                live, copies, sets, ..
+                live,
+                copies,
+                by_id,
+                sets,
+                ..
             } = &mut *c;
-            copies.retain(|(id, _)| live.iter().any(|e| e.id == *id));
+            copies.retain(|(id, _)| by_id.contains_key(id));
             if live.is_empty() {
                 sets.clear();
             }
@@ -1287,7 +1382,7 @@ impl Drop for ParamScope<'_> {
 /// The live parameter scope of `p` on this thread, if any.
 fn live_params<'a>(c: &'a ParamScopes, p: &[f64]) -> Option<&'a LiveParams> {
     let at = (p.as_ptr() as usize, p.len());
-    let e = c.live.iter().rev().find(|e| e.at == at)?;
+    let e = &c.live[*c.by_address.get(&at)?];
     #[cfg(debug_assertions)]
     debug_assert!(
         e.origin.load(std::sync::atomic::Ordering::Acquire),
@@ -1411,7 +1506,7 @@ impl Drop for BoundParamBuffer {
                     .lock()
                     .expect("parameter buffers")
                     .push(values),
-                BindingPool::Local(id) if c.live.iter().any(|e| e.id == *id) => {
+                BindingPool::Local(id) if c.by_id.contains_key(id) => {
                     c.copies.push((*id, values));
                 }
                 BindingPool::Local(_) => {}
@@ -1420,24 +1515,15 @@ impl Drop for BoundParamBuffer {
     }
 }
 
-/// A base forcing's id, the generation of the kept values, and that forcing
-/// with the kept buffers added.
-type KeptEntry = (u64, u64, Arc<Forcing>);
-
 /// One shared buffer per kept observed.
 type KeptBuffers = Vec<Arc<[f64]>>;
 
-/// Kept values evaluated: the versions of the array parameters and the
-/// bits of the scalar parameters they read, their generation, and the
-/// values.
 struct KeptValues {
-    versions: Vec<u64>,
-    /// The epoch of the array parameters at which `versions` were last
-    /// found current (D260).
-    arrays: u64,
-    bits: Vec<u64>,
-    generation: u64,
-    values: KeptBuffers,
+    // Reuse the lookup key on hits. Its prefix holds the watched array
+    // versions at epoch, followed by the watched parameter bits.
+    epoch: Option<u64>,
+    key: Vec<u64>,
+    entries: LruCache<Vec<u64>, KeptGeneration>,
 }
 
 /// A generation of the kept values and the values (one buffer per kept
@@ -1478,9 +1564,9 @@ pub(crate) struct Kept {
     /// the values depend on.
     arrays: Vec<String>,
     versions: crate::forcing::ArrayVersions,
-    /// The last few values evaluated, most recent last: a run may alternate
+    /// The most recently used values: a run may alternate
     /// between parameter vectors (a request's and the plan's own).
-    values: Mutex<Vec<KeptValues>>,
+    values: Mutex<KeptValues>,
     /// The buffers of `names`.
     buffers: SharedBuffers,
     generation: std::sync::atomic::AtomicU64,
@@ -1489,7 +1575,7 @@ pub(crate) struct Kept {
     #[cfg(feature = "xla")]
     lowered: std::sync::OnceLock<Arc<crate::xla_step::OpLowering>>,
     /// The last few base forcings with the kept buffers added.
-    cache: Mutex<Vec<KeptEntry>>,
+    cache: Mutex<LruCache<(u64, u64), Arc<Forcing>>>,
 }
 
 impl std::fmt::Debug for Kept {
@@ -1567,13 +1653,17 @@ impl Kept {
             empty: Forcing::empty(),
             arrays,
             versions: doc.timeline.array_versions(),
-            values: Mutex::new(Vec::new()),
+            values: Mutex::new(KeptValues {
+                epoch: None,
+                key: Vec::new(),
+                entries: LruCache::unbounded(),
+            }),
             buffers: SharedBuffers::default(),
             generation: std::sync::atomic::AtomicU64::new(0),
             evaluations: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "xla")]
             lowered: std::sync::OnceLock::new(),
-            cache: Mutex::new(Vec::new()),
+            cache: Mutex::new(LruCache::unbounded()),
         })
     }
 
@@ -1592,51 +1682,34 @@ impl Kept {
     /// which the bits of its scalars, the indices of `p` its array slots
     /// take, and the versions of its run-time array parameters detect.
     fn values(&self, p: &[f64]) -> Result<KeptGeneration, String> {
-        // D260: the watched parameters compared in place, run by run, and
-        // the array parameters' versions looked up only after a set changed
-        // some array parameter's values.
-        let same = |bits: &[u64]| {
-            let mut at = 0;
-            self.watch_runs.iter().all(|&(k, n)| {
-                let b = &bits[at..at + n];
-                at += n;
-                b.iter().zip(&p[k..k + n]).all(|(&b, x)| b == x.to_bits())
-            })
-        };
         let mut cache = self.values.lock().expect("kept values");
-        let arrays = self.versions.epoch();
-        if let Some(i) = cache
-            .iter()
-            .position(|v| v.arrays == arrays && same(&v.bits))
-        {
-            let v = cache.remove(i);
-            let out = (v.generation, v.values.clone());
-            cache.push(v);
-            return Ok(out);
+        let KeptValues {
+            epoch,
+            key,
+            entries,
+        } = &mut *cache;
+        key.resize(self.arrays.len(), 0);
+        key.extend(self.watch.iter().map(|&k| p[k].to_bits()));
+        if self.arrays.is_empty() || *epoch == Some(self.versions.epoch()) {
+            if let Some(hit) = entries.get(key) {
+                return Ok(hit.clone());
+            }
         }
+        // Hold the versions stable through forcing_set on a miss. An
+        // unrelated array update can leave the watched versions unchanged.
         let snapshot = (!self.arrays.is_empty()).then(|| self.versions.lock());
-        // Under the versions' lock, which every set that raises it holds.
-        let arrays = self.versions.epoch();
-        let versions: Vec<u64> = snapshot
-            .as_ref()
-            .map(|versions| {
-                self.arrays
-                    .iter()
-                    .map(|n| versions.get(n).map_or(0, |v| v.0))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(i) = cache
-            .iter()
-            .position(|v| v.versions == versions && same(&v.bits))
-        {
-            let mut v = cache.remove(i);
-            v.arrays = arrays;
-            let out = (v.generation, v.values.clone());
-            cache.push(v);
-            return Ok(out);
+        if let Some(versions) = &snapshot {
+            let current = self.versions.epoch();
+            if *epoch != Some(current) {
+                *epoch = Some(current);
+                for (v, name) in key.iter_mut().zip(&self.arrays) {
+                    *v = versions.get(name).map_or(0, |v| v.0);
+                }
+                if let Some(hit) = entries.get(key) {
+                    return Ok(hit.clone());
+                }
+            }
         }
-        let bits: Vec<u64> = self.watch.iter().map(|&k| p[k].to_bits()).collect();
         if crate::lanes::node_stopped() == Some(true) {
             return Err(crate::lanes::STOPPED.to_string());
         }
@@ -1663,16 +1736,10 @@ impl Kept {
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        if cache.len() >= 4 * columns_open() {
-            cache.remove(0);
+        if entries.len() >= 4 * columns_open() {
+            entries.pop_lru();
         }
-        cache.push(KeptValues {
-            versions,
-            arrays,
-            bits,
-            generation,
-            values: values.clone(),
-        });
+        entries.put(key.clone(), (generation, values.clone()));
         Ok((generation, values))
     }
 
@@ -1681,10 +1748,8 @@ impl Kept {
     fn extend(&self, base: &Forcing, p: &[f64]) -> Result<Arc<Forcing>, String> {
         let (generation, values) = self.values(p)?;
         let mut cache = self.cache.lock().expect("kept forcing");
-        if let Some((_, _, f)) = cache
-            .iter()
-            .find(|(b, g, _)| *b == base.id() && *g == generation)
-        {
+        let key = (base.id(), generation);
+        if let Some(f) = cache.get(&key) {
             return Ok(f.clone());
         }
         let mut bufs = base.bufs().clone();
@@ -1693,9 +1758,9 @@ impl Kept {
         }
         let f = Arc::new(Forcing::new(bufs));
         if cache.len() >= 8 * columns_open() {
-            cache.remove(0);
+            cache.pop_lru();
         }
-        cache.push((base.id(), generation, f.clone()));
+        cache.put(key, f.clone());
         Ok(f)
     }
 }
@@ -2087,7 +2152,7 @@ impl ArrayInputs {
         if changed {
             return None;
         }
-        c.live.iter().rev().find(|e| e.id == bound.source)
+        c.by_id.get(&bound.source).map(|&i| &c.live[i])
     }
 
     /// The forcing set: under a parameter scope of `p` the set built first
@@ -2114,12 +2179,11 @@ impl ArrayInputs {
         let found = PARAMS.with(|c| {
             let c = c.borrow();
             let live = self.scope_of(&c, p)?;
-            let hit = c.sets.get(self.reader).and_then(|kept| {
-                kept.iter()
-                    .rev()
-                    .find(|e| (e.inputs, e.params, e.forcing, e.arrays) == key(live.id))
-                    .map(|e| e.set.clone())
-            });
+            let hit = c
+                .sets
+                .get(self.reader)
+                .and_then(Option::as_ref)
+                .and_then(|kept| kept.peek(&key(live.id)).cloned());
             Some(match hit {
                 Some(set) => Err(set),
                 None => Ok((live.id, live.shared.clone())),
@@ -2148,20 +2212,14 @@ impl ArrayInputs {
                 return;
             }
             if c.sets.len() <= self.reader {
-                c.sets.resize_with(self.reader + 1, Vec::new);
+                c.sets.resize_with(self.reader + 1, || None);
             }
             let sets = SCOPED_SETS * c.live.len().max(1);
-            let kept = &mut c.sets[self.reader];
+            let kept = c.sets[self.reader].get_or_insert_with(LruCache::unbounded);
             if kept.len() >= sets {
-                kept.remove(0);
+                kept.pop_lru();
             }
-            kept.push(ScopedSet {
-                inputs: self.id,
-                params,
-                forcing: forcing.id(),
-                arrays,
-                set: set.clone(),
-            });
+            kept.put(key(params), set.clone());
         });
         Ok(set)
     }
@@ -4722,6 +4780,33 @@ impl PlannedOperator {
         true
     }
 
+    /// Assemble into blocks of one fixed pattern, resolving offsets once per
+    /// pattern. With a point outside it, use the ordinary indexed path and its
+    /// value-dependent check.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn jac_static_blocks<T: Scalar>(
+        &self,
+        (ncells, pattern, data): (usize, &Arc<StaticBlockPattern>, &mut [T]),
+        leaf_dofs: Option<&[usize]>,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        cache: &mut Option<StaticOffsets>,
+    ) -> bool {
+        if (cache.as_ref()).is_none_or(|(q, n, _)| !Arc::ptr_eq(q, pattern) || *n != ncells) {
+            let offsets = match leaf_dofs {
+                Some(dofs) => pattern.offsets(ncells, self.leaf_points(dofs)),
+                None => pattern.offsets(ncells, self.points.iter().copied()),
+            };
+            *cache = Some((Arc::clone(pattern), ncells, offsets));
+        }
+        let Some((_, _, Some(offsets))) = cache else {
+            return false;
+        };
+        self.assemble(u, p, t, JacScatter::Static(data, offsets));
+        true
+    }
+
     /// The shifted documents when `p` carries shifts (spec/methods.md §16.2).
     fn shifted(&self, p: &[f64]) -> Option<&Switching> {
         self.switching.as_ref().filter(|s| p.len() > s.n_params)
@@ -4757,6 +4842,7 @@ impl PlannedOperator {
 
     /// Records the first evaluation fault.
     fn record(&self, doc: &str, e: String) {
+        crate::switching::note_fault(|| format!("operator {}: its {doc} document: {e}", self.name));
         crate::lanes::record_fault(&self.fault, || format!("its {doc} document: {e}"));
     }
 
@@ -8350,14 +8436,8 @@ fn load_plan_impl<T: Scalar>(
     // declares, and a run may set only those.
     {
         let (names, declared) = (&host_slots.names, files.declared.borrow());
-        let missing: Vec<&str> = names.difference(&declared).map(String::as_str).collect();
-        if !missing.is_empty() {
-            return Err(cfg(format!(
-                "the array parameters {} are named as set at run time, and no document of the plan declares one as a shaped parameter with a value and no `update`",
-                missing.join(", ")
-            )));
-        }
         timeline.name_array_inputs(names.clone(), declared.clone());
+        timeline.check_array_inputs(names)?;
     }
     let plan = LoadedPlan {
         problem,
@@ -10966,19 +11046,16 @@ fn build_operator(
         }
         _ => Structure::Dense,
     };
-    // The block's elimination order (D246): `ordering` holds 1-based
-    // positions in `vars`.
+    // The block's elimination order (D246) is that of `vars`; `ordering` says
+    // where each stands among the variables sorted by name (spec/plan.md §5.4).
     let block_order = if blockable {
-        let vars = st["block"]["vars"].as_array().cloned().unwrap_or_default();
-        st["block"]["ordering"]
+        st["block"]["vars"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|k| {
-                k.as_u64()
-                    .and_then(|k| vars.get((k as usize).checked_sub(1)?))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad(format!("structure.block.ordering entry {k}")))
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| bad(format!("structure.block.vars entry {v}")))
             })
             .filter_map(|name| name.map(|v| dofs.dofs_of(v)).transpose())
             .collect::<Result<Vec<_>, _>>()?
@@ -11646,7 +11723,7 @@ mod tests {
 
         assert_eq!(
             size_of::<LiveParams>(),
-            size_of::<((usize, usize), u64, Option<Arc<ScopeShared>>)>()
+            size_of::<((usize, usize), u64, usize, Option<Arc<ScopeShared>>)>()
         );
         assert_eq!(size_of::<ParamScope<'_>>(), size_of::<Vec<LiveParams>>());
     }
@@ -11662,6 +11739,41 @@ mod tests {
         // As on a thread that outlived the scope: the copy is still there.
         let _entered = context.enter();
         PARAMS.with(|c| live_params(&c.borrow(), &p).map(|e| e.id));
+    }
+
+    #[test]
+    fn shared_buffers_keep_live_matches_across_sweeps() {
+        let buffers = SharedBuffers::default();
+        let _scope = ParamCache::new(&[], true, 128).enter();
+        let first = buffers.shared(0, Arc::from([0.0]));
+        for i in 1..128 {
+            buffers.shared(0, Arc::from([i as f64]));
+        }
+        assert!(Arc::ptr_eq(&first, &buffers.shared(0, Arc::from([0.0]))));
+        assert_eq!(
+            buffers.shared(0, Arc::from([-0.0]))[0].to_bits(),
+            (-0.0f64).to_bits()
+        );
+    }
+
+    #[test]
+    fn column_scopes_restore_shadowed_parameters_and_width() {
+        let p = [[1.0]; 128];
+        let outer = ParamCache::new(&p[0], true, 2);
+        let _scope = outer.enter();
+        let id = || PARAMS.with(|c| live_params(&c.borrow(), &p[0]).unwrap().id);
+        let first = id();
+        let columns = p.each_ref().map(|x| ParamCache::new(x, true, p.len()));
+        let batch = ParamScope::enter_columns(columns.iter());
+        assert_ne!(id(), first);
+        assert_eq!(columns_open(), p.len());
+        for x in &p {
+            assert!(ParamScope::has_binding_buffers(x));
+        }
+        drop(batch);
+        assert_eq!(id(), first);
+        assert_eq!(columns_open(), 2);
+        assert!(!ParamScope::has_binding_buffers(&p[1]));
     }
 
     #[test]
@@ -11754,8 +11866,9 @@ mod tests {
             assert_eq!(switched.buffer(0), [3.0, 4.0]);
             PARAMS.with(|c| {
                 let c = c.borrow();
-                let cached = c.sets[inputs.reader].last().unwrap();
-                assert_eq!(cached.set.epoch(), switched.epoch());
+                let sets = c.sets[inputs.reader].as_ref().unwrap();
+                let (_, cached) = sets.peek_mru().unwrap();
+                assert_eq!(cached.epoch(), switched.epoch());
             });
         }
         assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));

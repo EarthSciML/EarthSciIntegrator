@@ -178,6 +178,8 @@ const CASES: &[(&str, &str)] = &[
     ("held_inputs", "together"),
     ("held_inputs", "split_linearized"),
     ("held_inputs", "together_linearized"),
+    ("held_switching_start", "rodas4"),
+    ("held_switching_start", "tsit5"),
     ("held_lifted_observed", "split"),
     ("toy_column_staggered", "linearized"),
     ("cell_block_leaf", "linearized"),

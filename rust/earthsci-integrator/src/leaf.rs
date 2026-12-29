@@ -9,7 +9,9 @@ use crate::forcing::{StageHoldScope, StepHolds, StepScope, StepSpan};
 use crate::operator::{
     Call, ForcingKind, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
 };
-use crate::planned::{BlockOffsets, BoundParamBuffer, ColumnPoints, PlannedOperator};
+use crate::planned::{
+    BlockOffsets, BoundParamBuffer, ColumnPoints, PlannedOperator, StaticOffsets,
+};
 use crate::tape::{LeafPersist, Retcode};
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind, Decision};
@@ -2246,6 +2248,10 @@ impl<T: Scalar> LeafSpec<T> {
         } else {
             NewtonMode::Fixed
         };
+        // Whether `w` holds J(u, t) of the step to attempt: the attempt before
+        // it was rejected. Not with switching surfaces, whose crossings are
+        // located by further steps, nor with a trial's own reuse.
+        let jac_kept = Cell::new(false);
         // One step of size h from (u, t) into `w`: E when wanted, the time of
         // its first stage, and whether W was singular.
         let trial_reuse = call.replay.is_none()
@@ -2304,6 +2310,9 @@ impl<T: Scalar> LeafSpec<T> {
                         let match_point = use_cache && !trial;
                         let mut reused = false;
                         let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| {
+                            if jac_kept.get() {
+                                return;
+                            }
                             if match_point {
                                 let mut cached = None;
                                 b.model(uu, &[], |state, _| {
@@ -2509,12 +2518,41 @@ impl<T: Scalar> LeafSpec<T> {
         // (spec/methods.md §16.3, §16.6), with the parameters as the
         // invocation receives them.
         let run_err = |e: String| Error::Unimplemented(format!("leaf {}: {e}", self.id));
-        let mut mon: Vec<f64> = Vec::new();
-        if let Some(s) = sw {
+        // A decision's own evaluations: a fault in one is the leaf's error,
+        // not the rates its NaN would give (spec/plan.md §5.4.1).
+        let decide = |t: f64, d: &mut dyn FnMut() -> Result<(), String>| {
+            let (r, fault) = crate::switching::catching_fault(d);
+            if let Some(f) = fault {
+                return Err(Error::Run(format!(
+                    "leaf {}: deciding the sides of its switching surfaces at t = {t:?}: {f}",
+                    self.id
+                )));
+            }
+            r.map_err(run_err)
+        };
+        // The mode is that of the first step's field, with the held inputs and
+        // the frozen sum a step of size `h` from here takes (spec/plan.md
+        // §5.4.1, spec/run-config.md §4.6).
+        let start = |mon: &mut Vec<f64>, pbuf: &mut [f64], u: &[T], h: f64| -> Result<(), Error> {
+            let Some(s) = sw else { return Ok(()) };
             b.set_step(t0, t1 - t0);
             s.set_scale(t1 - t0);
-            s.start(u, call.p, t0).map_err(run_err)?;
-            mon = s.monitors(u, call.p, t0);
+            let pb = self.params(call.p, pbuf, Some(h), call);
+            let mut prepare = || b.freeze(u, pb, t0, h, &held);
+            decide(t0, &mut || s.start_with(u, call.p, t0, &mut prepare))?;
+            // An `every` entry fires only on a step.
+            held.borrow_mut().pending.clear();
+            *mon = s.monitors(u, call.p, t0);
+            Ok(())
+        };
+        let mut mon: Vec<f64> = Vec::new();
+        // A frozen firing or a held input bound to the leaf step can
+        // change the starting side on each attempt.
+        let size_dependent = !self.frozen.is_empty() || (leaf_bound && b.holds.is_some());
+        if let Some((steps, _)) = call.replay {
+            start(&mut mon, pbuf, u, steps.first().map_or(t1 - t0, |s| s[1]))?;
+        } else if !size_dependent {
+            start(&mut mon, pbuf, u, t1 - t0)?;
         }
         // After every accepted step (spec/methods.md §16.6): when a monitor
         // crossed, the decisions at its end; a change of mode drops the
@@ -2529,7 +2567,7 @@ impl<T: Scalar> LeafSpec<T> {
             let end = s.monitors(u, call.p, t);
             if crate::switching::Switched::<T>::crossed(mon, &end) {
                 let before = s.mode.borrow().clone();
-                s.after(mon, &end, u, call.p, t).map_err(run_err)?;
+                decide(t, &mut || s.after(mon, &end, u, call.p, t))?;
                 if *s.mode.borrow() != before {
                     *cache = None;
                 }
@@ -2648,6 +2686,10 @@ impl<T: Scalar> LeafSpec<T> {
                 // DeltaMin = 1e-5 (rosenbrock.f90:339-340).
                 None if kpp_rule => fix(dtmin.max(1e-5), t0),
                 None => {
+                    let cap = dtmax.min(stops.next_after(t0).0 - t0);
+                    if size_dependent {
+                        start(&mut mon, pbuf, u, cap)?;
+                    }
                     // The build refuses a "leaf" binding here (spec/methods.md §9).
                     let pb = self.params(call.p, pbuf, Some(0.0), call);
                     let inp = InitDtInput {
@@ -2656,7 +2698,7 @@ impl<T: Scalar> LeafSpec<T> {
                         dtmin,
                         // Capped at the first stop, as OrdinaryDiffEqCore's
                         // _determine_initdt does (spec/methods.md §9).
-                        dtmax: dtmax.min(stops.next_after(t0).0 - t0),
+                        dtmax: cap,
                         tol,
                         order: self.method.order(),
                         small: 1e-6,
@@ -2729,6 +2771,9 @@ impl<T: Scalar> LeafSpec<T> {
             ) {
                 out.retcode = rc;
                 break;
+            }
+            if out.accepted == 0 && size_dependent {
+                start(&mut mon, pbuf, u, h)?;
             }
             let tnew = if is_stop { ts } else { t + h };
             if is_stop && h < eps_f64(t) {
@@ -2811,6 +2856,7 @@ impl<T: Scalar> LeafSpec<T> {
                 };
                 if let Some(hn) = reject_to {
                     out.rejected += 1;
+                    jac_kept.set(sw.is_none() && !trial_reuse && self.keeps_jacobian());
                     hctrl = hn;
                     prev_accepted = false;
                     continue;
@@ -2870,6 +2916,7 @@ impl<T: Scalar> LeafSpec<T> {
             )?;
             held.borrow_mut().commit();
             after_step(&mut cache, &mut mon, u, (t, tnew, h))?;
+            jac_kept.set(false);
             prev_accepted = true;
             t = tnew;
         }
@@ -2997,6 +3044,7 @@ impl<T: Scalar> LeafSpec<T> {
             // E = 2 can pass accept_safety); the new size is the
             // controller's rejection size for E = 2, with no change
             // to KPP's rejection flags.
+            crate::profile::count(&self.id, crate::profile::Counter::Singular, 1);
             let ev = ctrl.evaluate(cs, e);
             Decided::Reject(ctrl.rejection_size(cs, &ev, h))
         } else if newton_fail {
@@ -3157,6 +3205,7 @@ struct OperatorJacWork<T> {
     column: Option<ColumnPoints>,
     reduced: ReducedScatter,
     block_offsets: Option<BlockOffsets>,
+    static_offsets: Option<StaticOffsets>,
 }
 
 impl<T: Scalar> BoundWork<T> {
@@ -3183,6 +3232,7 @@ impl<T: Scalar> BoundWork<T> {
                     column: None,
                     reduced: ReducedScatter::default(),
                     block_offsets: None,
+                    static_offsets: None,
                 })
                 .collect(),
         }
@@ -3639,7 +3689,9 @@ impl<T: Scalar> Bound<'_, T> {
         if !partial
             && !matches!(
                 out,
-                MatrixStorage::Banded { .. } | MatrixStorage::SparseBlock(_)
+                MatrixStorage::Banded { .. }
+                    | MatrixStorage::SparseBlock(_)
+                    | MatrixStorage::StaticBlock { .. }
             )
         {
             for op in leaf.part_ops(part) {
@@ -3698,6 +3750,18 @@ impl<T: Scalar> Bound<'_, T> {
                                 &mut sc.block_offsets,
                             )
                     }
+                    MatrixStorage::StaticBlock {
+                        ncells,
+                        pattern,
+                        data,
+                    } => planned.jac_static_blocks(
+                        (*ncells, pattern, data),
+                        dofs,
+                        model_u,
+                        p,
+                        t,
+                        &mut sc.static_offsets,
+                    ),
                     _ => false,
                 };
                 if assembled {
@@ -4305,6 +4369,55 @@ mod tests {
                     }
                 }
                 assert_eq!(cached, indexed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fixed_pattern_jacobian_resolves_its_offsets_once() {
+        use earthsci_integrator_solvers::static_block::StaticBlockPattern;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/plans/fixtures/cell_block_wide/rodas4.golden");
+        let plan = load_plan::<f64>(&dir).unwrap();
+        let spec = RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, None).unwrap();
+        let (u, p, t) = (spec.u0(), &spec.problem.p, spec.tspan.0);
+        let leaf = &spec.schedule.leaves[0];
+        assert!(!leaf.is_partial());
+        let x = leaf.gather(&u);
+        let bound = leaf.bound(&u);
+        bound.set_step(t, spec.macro_dt);
+        // One cell with every entry, eliminated in two orders.
+        let n = x.len();
+        let all = (0..n * n).map(|k| (k / n, k % n));
+        let back: Vec<usize> = (0..n).rev().collect();
+        let patterns = [
+            StaticBlockPattern::new(n, &(0..n).collect::<Vec<_>>(), all.clone()).unwrap(),
+            StaticBlockPattern::new(n, &back, all).unwrap(),
+        ]
+        .map(Arc::new);
+        for pattern in &patterns {
+            let empty = || MatrixStorage::StaticBlock {
+                ncells: 1,
+                pattern: pattern.clone(),
+                data: vec![0.0; n * n],
+            };
+            let mut ptr = None;
+            for _ in 0..2 {
+                let mut cached = empty();
+                bound.jac(&mut cached, &x, p, t);
+                let work = bound.w.borrow();
+                let sc = &work.as_ref().unwrap().jac[0];
+                let (of, _, offsets) = sc.static_offsets.as_ref().unwrap();
+                assert!(Arc::ptr_eq(of, pattern));
+                let at = offsets.as_ref().expect("entries of the pattern").as_ptr();
+                assert_eq!(*ptr.get_or_insert(at), at);
+                let mut indexed = empty();
+                let _scope = bound.scope();
+                for op in &leaf.ops {
+                    op.jac(&mut indexed, &u, p, t);
+                }
+                assert_eq!(cached.data(), indexed.data());
+                assert!(cached.data().iter().any(|&v| v != 0.0));
             }
         }
     }

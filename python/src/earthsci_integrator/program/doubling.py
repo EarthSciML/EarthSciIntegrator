@@ -19,7 +19,15 @@ from ..kernels.explicit import first_failed
 from ..kernels.linearized import no_work
 from ..kernels.norms import Tolerances, error_norm
 from ..operators.interface import Evaluation, no_document_fault
-from ..schedule import LeafNode, ScheduleNode, SequenceNode, SubcycleNode, names_a_value, walk
+from ..schedule import (
+    CoupledNode,
+    LeafNode,
+    ScheduleNode,
+    SequenceNode,
+    SubcycleNode,
+    names_a_value,
+    walk,
+)
 from ..tableau import tableau
 from ..time_arithmetic import midpoint, stop_rule
 from .carry import Carry, Interval, Local, SegmentInputs, make_interval
@@ -327,6 +335,12 @@ def _check(node: SubcycleNode, leaves: list[LeafNode], context: BuildContext) ->
     }.items():
         if present:
             raise UnsupportedError(construct, node.id)
+    for child in walk(node.child):
+        if isinstance(child, CoupledNode):
+            raise ConfigError(
+                f"schedule node {child.id!r}: subcycle_group_invalid: the child of a subcycle with "
+                "tolerance holds no coupled node"
+            )
     if not leaves:
         raise ConfigError(f"schedule node {node.id!r}: a tolerance needs a leaf in the child")
     for leaf in leaves if tolerance.reuse_jacobian else ():

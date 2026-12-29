@@ -113,7 +113,7 @@ def _conditions(guard: Index | None) -> list[Index]:
 
 _ARITHMETIC = {"+": np.add, "-": np.subtract, "*": np.multiply}
 
-_COMPARISONS = {
+_COMPARISONS: dict[str, np.ufunc] = {
     "<": np.less,
     "<=": np.less_equal,
     ">": np.greater,

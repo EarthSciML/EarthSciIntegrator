@@ -38,6 +38,7 @@ from .carry import (
     SegmentInputs,
     SegmentProgram,
     make_interval,
+    with_kept_state,
 )
 from .context import BuildContext
 from .limits import StepLimits
@@ -403,13 +404,7 @@ def build_map(node: MapNode, context: BuildContext) -> NodeFunction:
             inputs.buffers,
         )
         if number is not None:
-            place = context.map_cursors + number, 0
-            kept = carry.records.kept
-            assert kept is not None  # such a replay has it
-            kept = kept.with_state(number, carry.cursors[place], carry.u)
-            carry = carry._replace(
-                cursors=carry.cursors.at[place].add(1), records=carry.records._replace(kept=kept)
-            )
+            carry = with_kept_state(carry, number, context)
         carry = _checked(carry, result.fault, node_number, t)
         usable = carry.status.code == ReturnCode.Success
 
