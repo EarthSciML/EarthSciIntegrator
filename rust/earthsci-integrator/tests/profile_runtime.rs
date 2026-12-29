@@ -8,7 +8,7 @@
 use earthsci_integrator::algebraic::{Entries, FrozenEval};
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::{ForwardRun, LimitEntry, RunSpec, SNode};
+use earthsci_integrator::schedule::{ForwardRun, LimitEntry, NodeRounds, RunSpec, SNode};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
@@ -349,7 +349,13 @@ fn profile_counts() {
     // A relax solve at cells (D190): cell 1 stops after pass 4, cell 2
     // after pass 9.
     let rc = fixtures().join("box_relax_group").join("grouped.run.json");
-    let (run, r) = profiled(&rc, &scratch("box_relax_group"), None, 1);
+    let spec = build_spec(&rc, &scratch("box_relax_group"));
+    // In calls shared by its cells the solve takes the same passes, and all
+    // of them are made there.
+    let (run, shared) = profile_forward(&spec);
+    agrees_with_tape(&run, &shared, "box_relax_group in lanes", None);
+    spec.set_node_rounds(NodeRounds::Off);
+    let (run, r) = profile_forward(&spec);
     agrees_with_tape(&run, &r, "box_relax_group", None);
     assert_eq!(r["run"]["runs"], json!(1));
     let path = r["nodes"][0]["path"].as_str().unwrap().to_string();
@@ -359,6 +365,14 @@ fn profile_counts() {
         "jacobians": 0, "factorizations": 0, "start_evaluations": 1, "observed_evaluations": 0,
     });
     assert_eq!(s, &want, "{r:#}");
+    let mut in_lanes = want.clone();
+    in_lanes["kernel_solves"] = json!(1);
+    assert_eq!(row(&shared, "solves", &path), &in_lanes, "{shared:#}");
+    let documents = shared["documents"].as_array().unwrap();
+    let at = |at: &str| {
+        (documents.iter()).any(|d| d["document"] == "salt.frozen_residual" && d["at"] == at)
+    };
+    assert!(at("lanes") && !at("cells"), "{shared:#}");
     let docs: BTreeMap<String, (u64, u64)> = r["documents"]
         .as_array()
         .unwrap()

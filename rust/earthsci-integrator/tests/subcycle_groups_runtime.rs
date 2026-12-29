@@ -2037,13 +2037,13 @@ fn groups_of_several_columns_share_calls() {
                 // Each cell of a column has two salts.
                 let one = if case == "whole" { 2 * N } else { N };
                 assert!(chunk == 1 || widths.last() > Some(&one), "{what}");
+                // A solve over a column that runs by itself makes shared calls too.
+                assert!(case != "whole" || !widths.is_empty(), "{what}");
                 // The last chunk may hold fewer columns.
                 let batches = [chunk, X - X / chunk * chunk];
                 let full = |w: &usize| batches.iter().any(|n| *w == n * N || *w == 2 * n * N);
                 match rounds {
                     NodeRounds::DirectMasked => assert!(widths.iter().all(full), "{what}"),
-                    // A solve over one whole column shares with none.
-                    _ if case == "whole" && chunk == 1 => assert!(widths.is_empty(), "{what}"),
                     _ => assert!(case == "newton" || !widths.iter().all(full), "{what}"),
                 }
             }
