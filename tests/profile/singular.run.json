@@ -1,0 +1,15 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "operators": {"chem": {"select": {"components": "Box"}}},
+  "step": {"dt": 1},
+  "schedule": {
+    "id": "chem_leaf",
+    "leaf": "chem",
+    "alg": "Rodas4",
+    "jacobian": "symbolic",
+    "linsolve": "static_block_lu",
+    "partition": {"lanes": 2},
+    "control": {"dt0": 1, "dt_scope": "cell", "reltol": 1e-4, "abstol": 1e-8}
+  }
+}

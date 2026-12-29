@@ -92,6 +92,7 @@ fn bytes_per_group(cells: usize) -> (f64, f64) {
 
 #[test]
 fn what_a_group_holds_does_not_grow_with_the_domain() {
+    static_lanes_reuse_storage();
     let ((small, built_small), (large, built_large)) = (bytes_per_group(30), bytes_per_group(120));
     println!("bytes per group: {small} over 30 cells, {large} over 120");
     // One number more for each cell of the domain would be 720 bytes more.
@@ -125,4 +126,33 @@ fn split_leaves_share_parameter_names() {
     pb.param_names[0].push_str(&"x".repeat(4096));
     let extra = allocated(&pb) - short;
     assert!(extra < 8192, "split allocated {extra} extra bytes");
+}
+
+/// A repeated factorization and stage solve need no temporary lane vectors.
+fn static_lanes_reuse_storage() {
+    use earthsci_integrator_solvers::ros_lanes::StaticLanes;
+    use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
+    use earthsci_integrator_solvers::static_block::StaticBlockPattern;
+    use earthsci_integrator_solvers::tableau::tableau;
+    use std::sync::Arc;
+
+    let m = Rosenbrock::from_tableau(tableau("Rodas4").unwrap()).unwrap();
+    let pattern = Arc::new(StaticBlockPattern::new(1, &[0], []).unwrap());
+    let mut works: Vec<_> = (0..19)
+        .map(|_| m.static_block_workspace::<f64>(1, 1, pattern.clone()))
+        .collect();
+    let mut lanes = StaticLanes::default();
+    let mut attempt = || {
+        let input = works.iter().enumerate().map(|(l, w)| (l, w, 1.0));
+        assert!(lanes.factor(&m, input).unwrap().iter().all(|&ok| ok));
+        let rhs = works
+            .iter_mut()
+            .enumerate()
+            .map(|(l, w)| (l, w, 1.0, false));
+        assert!(lanes.stage_solve(&m, 0, rhs));
+    };
+    attempt();
+    let before = ALLOCATED.load(Ordering::Relaxed);
+    attempt();
+    assert_eq!(ALLOCATED.load(Ordering::Relaxed), before);
 }

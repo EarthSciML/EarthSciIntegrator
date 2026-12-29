@@ -134,7 +134,7 @@ fn a_backend_pass_switched_off_runs_for_no_document() {
     let (rd, ro) = (tape_pass(&d, "read_axes"), tape_pass(&o, "read_axes"));
     assert!(rd.on && rd.builds == d.builds, "{d}");
     assert!(ro.on && ro.builds == 0 && ro.fired == 0, "{o}");
-    // The other backend passes are untouched.
+    // The other backend passes are unaffected.
     for (a, b) in d.passes.iter().zip(&o.passes) {
         assert_eq!(a.name, b.name);
         assert_eq!(a.backend, b.backend);
