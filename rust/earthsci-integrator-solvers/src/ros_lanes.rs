@@ -24,7 +24,12 @@
 //!
 //! [`RosWork`]: crate::rosenbrock::RosWork
 
-use crate::rosenbrock::{RosForm, Rosenbrock};
+use crate::linalg::{LinearSolver, MatrixStorage};
+use crate::rosenbrock::{RosForm, RosWork, Rosenbrock};
+use crate::static_block::StaticBlockPattern;
+use crate::static_lanes::StaticBlockLanes;
+use crate::Scalar;
+use std::sync::Arc;
 
 /// The operations a lock-step Rosenbrock attempt needs from a backend,
 /// each over the lanes `lanes` (indices into the backend's batch,
@@ -50,6 +55,115 @@ pub trait RosLanes {
     fn stage_solve(&mut self, lanes: &[usize], i: usize);
     /// The step's end and error norm ([`Rosenbrock::finish`]).
     fn finish(&mut self, lanes: &[usize]);
+}
+
+/// The linear algebra of a batch whose lanes all solve one block each over the
+/// same `static_block_lu` pattern (spec/methods.md §4.2): every lane's
+/// factorization, and every lane's stage solve, as one pass over the pattern
+/// with the lanes innermost ([`StaticBlockLanes`]). Each lane's result is that
+/// of [`Rosenbrock::factor_formed`] and [`Rosenbrock::stage_solve`] bit for
+/// bit. Keep one for the batch's whole run: its buffers are used again.
+#[derive(Debug)]
+pub struct StaticLanes<T> {
+    lu: Option<StaticBlockLanes<T>>,
+    /// The lanes of the last factorization, ascending.
+    lanes: Vec<usize>,
+    /// Whether that factorization served its lanes.
+    serves: bool,
+}
+
+impl<T> Default for StaticLanes<T> {
+    fn default() -> Self {
+        StaticLanes {
+            lu: None,
+            lanes: Vec::new(),
+            serves: false,
+        }
+    }
+}
+
+/// The pattern and the Jacobian's slots of a lane [`StaticLanes`] serves.
+fn static_lane<T: Scalar>(w: &RosWork<T>) -> Option<(&Arc<StaticBlockPattern>, &[T])> {
+    match (&w.lu, &w.jac) {
+        (
+            LinearSolver::StaticBlock(_),
+            MatrixStorage::StaticBlock {
+                ncells: 1,
+                pattern,
+                data,
+            },
+        ) if w.mass.is_none() => Some((pattern, data)),
+        _ => None,
+    }
+}
+
+impl<T: Scalar> StaticLanes<T> {
+    /// Factors `σI − J`, `σ = 1/(h·γ)`, of every lane from the Jacobian in its
+    /// workspace; `works` gives each lane's index, workspace and `h`, the
+    /// indices ascending. Returns whether each succeeded, or `None`, with
+    /// nothing done, when a lane has another solver, several cells or another
+    /// pattern.
+    pub fn factor<'w>(
+        &mut self,
+        m: &Rosenbrock,
+        works: impl Iterator<Item = (usize, &'w RosWork<T>, f64)> + Clone,
+    ) -> Option<&[bool]> {
+        self.serves = false;
+        self.lanes.clear();
+        let mut pattern: Option<&Arc<StaticBlockPattern>> = None;
+        for (l, w, _) in works.clone() {
+            let (p, _) = static_lane(w)?;
+            if !pattern.is_none_or(|q| Arc::ptr_eq(p, q)) {
+                return None;
+            }
+            pattern = Some(p);
+            self.lanes.push(l);
+        }
+        let pattern = pattern?;
+        if !self
+            .lu
+            .as_ref()
+            .is_some_and(|lu| Arc::ptr_eq(lu.pattern(), pattern))
+        {
+            self.lu = Some(StaticBlockLanes::new(pattern.clone()));
+        }
+        let lu = self.lu.as_mut().expect("just set");
+        lu.factor_iter(
+            self.lanes.len(),
+            works.map(|(_, w, h)| {
+                let (_, jac) = static_lane(w).expect("validated above");
+                (jac, T::from_f64(1.0 / (h * m.w_gamma())))
+            }),
+        );
+        self.lanes.iter().for_each(|_| crate::counters::factored());
+        self.serves = true;
+        Some(lu.ok())
+    }
+
+    /// Stage `i`'s solve ([`Rosenbrock::stage_solve`]) of lanes the last
+    /// [`StaticLanes::factor`] served and found regular: `works` gives each
+    /// lane's index, workspace, `h` and whether it formed `f_t`, the indices
+    /// ascending. `false`, with nothing done, when it served none.
+    pub fn stage_solve<'w>(
+        &mut self,
+        m: &Rosenbrock,
+        i: usize,
+        works: impl Iterator<Item = (usize, &'w mut RosWork<T>, f64, bool)>,
+    ) -> bool {
+        let (true, Some(lu)) = (self.serves, self.lu.as_mut()) else {
+            return false;
+        };
+        // By place in the factorization; a lane that has left has none.
+        let mut works = works.peekable();
+        lu.solve_iter(self.lanes.iter().map(|l| {
+            let (_, w, h, has_ft) = works.next_if(|(index, ..)| index == l)?;
+            m.stage_rhs(w, i, h, has_ft);
+            // Solve directly in the destination stage.
+            w.k[i].copy_from_slice(&w.r);
+            Some(&mut w.k[i][..])
+        }));
+        true
+    }
 }
 
 /// Whether [`attempt`] runs the method: the transformed form.

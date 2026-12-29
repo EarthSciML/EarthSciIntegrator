@@ -167,6 +167,90 @@ fn the_cells_documents_do_not_depend_on_the_field() {
     assert_eq!(of_cell(&files("size-9", &host(9), &run_config()).1), small);
 }
 
+/// The host reads `Column.warm`, which follows the parameter `Wind.h`.
+fn reads_a_parameter_of_the_host() -> Value {
+    let mut doc = host(2);
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["h"] = json!({"type": "parameter", "default": 3.0});
+    wind["variables"]["h_of"] = json!({"type": "unknown", "shape": GRID});
+    let field = json!({
+        "op": "faq", "args": [], "output_idx": ["i", "k"], "expr": "h",
+        "ranges": {"i": {"from": "x"}, "k": {"from": "lev"}}
+    });
+    let equations = wind["equations"].as_array_mut().unwrap();
+    equations.push(eq(json!("h_of"), field));
+    equations.push(eq(d("s"), times(json!(-1.0), json!("s"))));
+    equations.push(eq(json!("s_out"), times(json!(2.0), json!("s"))));
+    wind["variables"]["s"] = json!({"type": "unknown", "default": 1.0});
+    wind["variables"]["s_out"] = json!({"type": "unknown"});
+    doc["coupling"][0]["from"] = json!("Wind.h_of");
+    doc["coupling"][2]["from"] = json!("Column.warm");
+    doc
+}
+
+/// Makes the host set `Wind.h` in a run config.
+type SetIn = fn(&mut Value, Value);
+
+/// The value is taken once, so a node of the host that sets the parameter
+/// would not see it with the value it sets.
+#[test]
+fn a_value_of_the_cells_with_a_parameter_that_a_node_sets_is_refused() {
+    let doc = reads_a_parameter_of_the_host();
+    files("own-value", &doc, &run_config());
+    let set = json!({"Wind.h": "node"});
+    let cases: [(&str, SetIn); 7] = [
+        ("node", |rc, set| {
+            rc["schedule"]["sequence"][0]["bind_dt"] = set;
+        }),
+        ("nested-node", |rc, set| {
+            let mut wind = leaf("wind");
+            wind["bind_dt"] = set;
+            rc["schedule"]["sequence"][0] = json!({"subcycle": wind, "n": 2});
+        }),
+        ("operator", |rc, set| {
+            rc["operators"]["wind"]["bind_dt"] = set;
+        }),
+        ("map-operator", |rc, set| {
+            rc["operators"]["back"]["bind_dt"] = set;
+        }),
+        ("map-target", |rc, _| {
+            rc["operators"]["back"]["map"]["Wind.h"] = json!("Wind.s_out");
+        }),
+        ("uses-increment", |rc, _| {
+            let sequence = rc["schedule"]["sequence"].as_array_mut().unwrap();
+            sequence[0]["id"] = json!("w");
+            let mut wind = leaf("wind");
+            wind["uses_increment"] = json!([{"from": "w", "states": {"Wind.h": "Wind.s"}}]);
+            sequence.insert(1, wind);
+        }),
+        ("scale-param", |rc, _| {
+            rc["schedule"]["sequence"][0] = json!({
+                "solve": "wind", "unknowns": ["Wind.s"],
+                "method": {
+                    "newton": {}, "converged": {"residual": 1e-12}, "maxiter": 10,
+                    "recover": [{"scale_param": "Wind.h", "by": 2}]
+                }
+            });
+        }),
+    ];
+    for (case, change) in cases {
+        let mut rc = run_config();
+        change(&mut rc, set.clone());
+        let Err(e) = try_plan(case, &doc, &rc) else {
+            panic!("{case}: planned")
+        };
+        let e = e.to_string();
+        for part in [
+            codes::UNSUPPORTED_LIFT,
+            "\"/model\"",
+            "Column.warm",
+            "the parameter Wind.h",
+        ] {
+            assert!(e.contains(part), "{case}: {e}: no {part:?}");
+        }
+    }
+}
+
 /// One change to the document and the run config, with the pointer and part
 /// of the message of its refusal.
 type Refusal = (

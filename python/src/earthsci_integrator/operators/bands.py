@@ -6,7 +6,7 @@ follows from the row's subscripts. A guard leaves out the points of the box at w
 false. The places are computed once, on the host.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import reduce
 from math import prod
@@ -113,7 +113,7 @@ def _conditions(guard: Index | None) -> list[Index]:
 
 _ARITHMETIC = {"+": np.add, "-": np.subtract, "*": np.multiply}
 
-_COMPARISONS: dict[str, Callable[[Any, Any], np.ndarray]] = {
+_COMPARISONS: dict[str, np.ufunc] = {
     "<": np.less,
     "<=": np.less_equal,
     ">": np.greater,
