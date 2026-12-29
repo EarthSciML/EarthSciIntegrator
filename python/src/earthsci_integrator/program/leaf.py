@@ -1015,7 +1015,7 @@ def _refuse_unsupported(node: LeafNode, context: BuildContext) -> None:
     }
     for construct, applies in UNSUPPORTED_PRECISIONS:
         if applies(node, context.config.precision):
-            raise UnsupportedError(construct, node.id)
+            raise UnsupportedError(construct.format(node), node.id)
     for construct, present in refused.items():
         if present:
             raise UnsupportedError(construct, node.id)

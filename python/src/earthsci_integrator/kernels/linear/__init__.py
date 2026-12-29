@@ -1,13 +1,13 @@
-"""Direct solvers for the matrices of the linearly implicit and implicit methods.
+"""Solvers for the matrices of the linearly implicit and implicit methods.
 
 A method forms `shifted(layout, jacobian, sigma)`, factors it once per step attempt, and
 solves with the factors as often as it needs. The solvers never raise in a program: a
 matrix that cannot be factored gives a flag that is false, and the caller must then not
-use what `solve` returns.
+use what `solve` returns. An iterative solver that does not converge returns NaN.
 """
 
 from collections.abc import Callable, Sequence
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -15,6 +15,7 @@ import numpy as np
 
 from ...errors import ConfigError, UnsupportedError
 from ...operators.interface import (
+    BlockDiagonalLayout,
     CellBlockLayout,
     ColumnLayout,
     DecoupledLayout,
@@ -32,6 +33,8 @@ from .block_reduction import (
 )
 from .decoupled import DecoupledSolver
 from .dense import DenseLU
+from .krylov import LeafGMRES
+from .refined import Refined, SinglePrecisionBlockLU
 from .reordered import Reordered
 from .static_block import StaticBlockLU
 
@@ -40,9 +43,12 @@ __all__ = [
     "BlockLU",
     "DecoupledSolver",
     "DenseLU",
+    "LeafGMRES",
     "LinearSolver",
     "ReducedBlockLU",
+    "Refined",
     "Reordered",
+    "SinglePrecisionBlockLU",
     "StaticBlockLU",
     "independent_blocks",
     "make_solver",
@@ -53,7 +59,7 @@ __all__ = [
 
 
 class LinearSolver(Protocol):
-    """A direct solver for matrices of one layout. It is static, like an operator."""
+    """A solver for matrices of one layout. It is static, like an operator."""
 
     def factor(self, matrix: jax.Array) -> tuple[Any, jax.Array]:
         """Factor `matrix`, stored as its layout says.
@@ -111,24 +117,35 @@ def shifted(
     return jnp.where(diagonal, sigma - jacobian, -jacobian)
 
 
-DIRECT_SOLVERS = ("dense_lu", "block_lu", "sparse_block_lu", "static_block_lu", "banded")
+SOLVERS = ("dense_lu", "block_lu", "sparse_block_lu", "static_block_lu", "banded", "gmres")
 """The kinds of `linsolve` that `make_solver` knows."""
 
+_PRECONDITIONERS = ("bjacobi_ilu0", "none")
+
 UNSUPPORTED_SOLVERS: tuple[tuple[str, Callable[[LinsolveSpec], bool]], ...] = (
+    ("linsolve {0.kind!r}", lambda spec: spec.kind not in SOLVERS),
     (
-        "linsolve {0.kind!r} of a leaf (the specification gives no algorithm for it there)",
-        lambda spec: spec.kind not in DIRECT_SOLVERS,
+        "linsolve {0.kind!r} with precond {0.precond!r}",
+        lambda spec: spec.precond not in (None, *_PRECONDITIONERS),
     ),
     (
-        "refine above 0 of linsolve {0.kind!r} (it needs low-precision factors, M5)",
-        lambda spec: bool(spec.refine),
+        "linsolve {0.kind!r} with fallback {0.fallback!r}",
+        lambda spec: spec.fallback not in (None, *_PRECONDITIONERS),
+    ),
+    (
+        "linsolve {0.kind!r} with iterative refinement",
+        lambda spec: bool(spec.refine) and spec.kind != "block_lu",
     ),
 )
-"""What the linear solver of a leaf cannot be, each with whether it is so."""
+"""What a linear solver cannot be, each with whether it is so.
+
+The specification refuses the solvers `bicgstab` and `matrix_free` and the preconditioners `asm_lu`
+and `column_bjacobi`, which have no definition, and has `sparse_block_lu` make no sweeps of
+refinement (spec/methods.md §4.5). It has no algorithm for `block_tridiagonal`."""
 
 
 def require_supported_solver(spec: LinsolveSpec, node: str | None = None) -> None:
-    """Raise `UnsupportedError` for a linear solver that a leaf cannot have."""
+    """Raise `UnsupportedError` for a solver, or an option of one, that this package lacks."""
     for construct, applies in UNSUPPORTED_SOLVERS:
         if applies(spec):
             raise UnsupportedError(construct.format(spec), node)
@@ -139,23 +156,36 @@ def make_solver(
     layout: MatrixLayout,
     node: str | None = None,
     elimination: Sequence[int] | None = None,
+    factors: Literal["f64", "f32"] = "f64",
 ) -> LinearSolver:
     """Return the solver that `spec` asks for, for matrices stored as `layout` says.
 
     `node` is the id of the schedule node, for the error message. `static_block_lu` needs
-    `elimination`, the order in which it eliminates the unknowns of a block.
+    `elimination`, the order in which it eliminates the unknowns of a block. `factors` is the
+    precision of the factors, which only those of `block_lu` can have below f64.
     """
     require_supported_solver(spec, node)
+    if factors != "f64" and spec.kind != "block_lu":
+        raise UnsupportedError(f"factors in {factors} of linsolve {spec.kind!r}", node)
+    if factors == "f64" and spec.refine:
+        raise UnsupportedError(
+            f"refine above 0 of linsolve {spec.kind!r} with factors in f64", node
+        )
     if isinstance(layout, DecoupledLayout):
-        return DecoupledSolver(make_solver(spec, layout.inner, node, elimination), layout)
+        inner = make_solver(spec, layout.inner, node, elimination, factors)
+        return DecoupledSolver(inner, layout)
     where = f" (schedule node {node!r})" if node is not None else ""
+    if spec.kind == "gmres":
+        if not isinstance(layout, SparseBlockLayout):
+            raise ConfigError(f"linsolve 'gmres' needs a Jacobian stored by its entries{where}")
+        return LeafGMRES.of(spec, layout)
     if spec.kind == "banded":
         if not isinstance(layout, ColumnLayout):
             raise ConfigError(f"linsolve 'banded' needs a Jacobian stored by columns{where}")
         solver = BandedLU(layout.size, layout.border, layout.lower, layout.upper)
         return Reordered(solver, layout.order)
     if isinstance(layout, CellBlockLayout) and spec.kind in ("block_lu", "sparse_block_lu"):
-        return Reordered(make_solver(spec, layout.blocks, node), layout.order)
+        return Reordered(make_solver(spec, layout.blocks, node, factors=factors), layout.order)
     if spec.kind in ("sparse_block_lu", "static_block_lu") and isinstance(
         layout, SparseBlockLayout
     ):
@@ -175,7 +205,14 @@ def make_solver(
         return DenseLU()
     if layout.structure != "block_diagonal":
         raise ConfigError(f"linsolve {spec.kind!r} needs a block-diagonal Jacobian{where}")
-    return BlockLU(pivot=spec.pivot is not False)
+    pivot = spec.pivot is not False
+    if factors == "f64":
+        return BlockLU(pivot)
+    blocks = SinglePrecisionBlockLU(pivot)
+    if not spec.refine:
+        return blocks
+    assert isinstance(layout, BlockDiagonalLayout)
+    return Refined(blocks, layout, spec.refine)
 
 
 def _reduction_of(

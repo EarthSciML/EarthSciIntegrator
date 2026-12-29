@@ -33,9 +33,10 @@ def plain_ilu0(matrix, entries=None):
     return a
 
 
-def plain_ilu0_solve(factors, b):
+def plain_ilu0_solve(factors, b, *, transposed=False):
     lower, upper = np.tril(factors, -1) + np.eye(len(b)), np.triu(factors)
-    return np.linalg.solve(upper, np.linalg.solve(lower, b))
+    first, second = (upper.T, lower.T) if transposed else (lower, upper)
+    return np.linalg.solve(second, np.linalg.solve(first, b))
 
 
 def _dot(x, y):
@@ -49,8 +50,14 @@ def _product(matrix, x):
     return np.array([_dot(row, x) for row in matrix])
 
 
-def plain_gmres(matrix, b, precondition, tolerance, *, restart=None, maxiter=None):
-    """Solve A x = b to a residual of 2-norm `tolerance`, from zero."""
+def plain_gmres(
+    matrix, b, precondition, tolerance, *, restart=None, maxiter=None, by_residual=False
+):
+    """Solve A x = b to a residual of 2-norm `tolerance`, from zero.
+
+    With `by_residual`, the rule of a leaf (§4.5), only the residual itself is tested, and not the
+    estimate that ends a cycle.
+    """
     size = len(b)
     maxiter = maxiter or size
     restart = min(restart or size, maxiter)
@@ -92,7 +99,9 @@ def plain_gmres(matrix, b, precondition, tolerance, *, restart=None, maxiter=Non
             if upper[i, i] != 0:
                 y[i] = (g[i] - _dot(upper[i, i + 1 :], y[i + 1 :])) / upper[i, i]
         x = x + precondition(_product(np.array(basis).T, y))
-        if ended:
+        if by_residual and radius == 0:
+            return PlainSolution(x, total, False)
+        if ended and not by_residual:
             return PlainSolution(x, total, abs(g[-1]) <= tolerance)
 
 

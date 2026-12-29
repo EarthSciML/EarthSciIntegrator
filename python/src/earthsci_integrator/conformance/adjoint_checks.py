@@ -18,8 +18,20 @@ from ..adjoint.objective import adjoint_of, differentiated, functional_value
 from ..host.replay import Spans, clock_of_run
 from ..host.results import ForwardRun
 from ..kernels.explicit import RightHandSide
+from ..kernels.linear import (
+    BlockLU,
+    DecoupledSolver,
+    LeafGMRES,
+    LinearSolver,
+    Refined,
+    Reordered,
+    SinglePrecisionBlockLU,
+)
+from ..kernels.linear.krylov import LEAF_ITERATIONS, LEAF_RESTART
+from ..kernels.linear.rows import BlockLayout, product
 from ..kernels.linearized import Linearized
 from ..kernels.newton import Stage
+from ..operators.interface import DecoupledLayout
 from ..problem import RunSpec
 from ..program.carry import Carry, SegmentInputs
 
@@ -42,7 +54,9 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
     """Compare a gradient, and the adjoint of each macro step, with tangents of the replay.
 
     The replay program is differentiated in forward mode at the recorded steps, clips and
-    decisions, and an implicit stage as the exact solution of its equation. Both sides of the identity are scaled as spec/adjoint.md §7.1 says.
+    decisions, an implicit stage as the exact solution of its equation, and a linear system that is
+    solved by iteration or with factors in single precision as if it were solved exactly. Both sides
+    of the identity are scaled as spec/adjoint.md §7.1 says.
     """
     forward = gradient.run
     options = spec.options
@@ -50,6 +64,7 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
         options,
         capacities=replace(options.capacities, macro_steps=1),
         correct_stages=_with_exact_tangent,
+        correct_solves=_with_exact_tangent_of_solve,
     )
     spec, sweep, wants_state, parameters = prepare(replace(spec, options=single))
     problem, random = spec.problem, np.random.default_rng(7)
@@ -124,10 +139,64 @@ def _with_exact_tangent(
     return _correction(f, linear, stage, lax.stop_gradient(z), tangent=True)
 
 
+def _accurate(solver: LinearSolver) -> LinearSolver:
+    """Keep the storage, but solve corrections independently of the leaf's accuracy."""
+    if isinstance(solver, LeafGMRES):
+        # A loose solve may also have a short restart or a small iteration budget.
+        tight = replace(
+            solver,
+            solvers=tuple(
+                replace(
+                    own,
+                    rtol=1e-9,
+                    restart=max(LEAF_RESTART, own.restart or 0),
+                    maxiter=max(LEAF_ITERATIONS, own.maxiter or 0),
+                )
+                for own in solver.solvers
+            ),
+        )
+        # One residual correction squares the relative error without asking GMRES
+        # to meet a true residual below the rounding error of the product.
+        return Refined(tight, solver.layout, sweeps=1)
+    if isinstance(solver, (DecoupledSolver, Reordered)):
+        return replace(solver, solver=_accurate(solver.solver))
+    if isinstance(solver, (SinglePrecisionBlockLU, Refined)):
+        return BlockLU()
+    return solver
+
+
+def _with_exact_tangent_of_solve(
+    layout: BlockLayout | DecoupledLayout,
+    solver: LinearSolver,
+    matrix: jax.Array,
+    b: jax.Array,
+    x: jax.Array,
+) -> jax.Array:
+    """Keep x and solve A dx = db - dA x without differentiating the iteration."""
+
+    @jax.custom_jvp
+    def solution(matrix: jax.Array, b: jax.Array, x: jax.Array) -> jax.Array:
+        return x
+
+    @solution.defjvp
+    def tangent(
+        primals: tuple[jax.Array, ...], tangents: tuple[jax.Array, ...]
+    ) -> tuple[jax.Array, jax.Array]:
+        matrix, _, x = primals
+        change, db, _ = tangents
+        accurate = _accurate(solver)
+        factors, _ = accurate.factor(matrix)
+        return x, accurate.solve(factors, db - product(layout, change, x))
+
+    return solution(matrix, b, lax.stop_gradient(x))
+
+
 def _solved_to_rounding(
     f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array
 ) -> jax.Array:
     """Refine the stage solution with a fresh Jacobian at each Newton step."""
+
+    linear = replace(linear, solver=_accurate(linear.solver))
 
     def improved(_: int, z: jax.Array) -> jax.Array:
         return _correction(f, linear, stage, z, tangent=False)

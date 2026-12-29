@@ -37,7 +37,7 @@ from ..schedule import (
     StrangNode,
     SubcycleNode,
 )
-from .equations import AdjointEquations, Cotangents
+from .equations import AdjointEquations, Cotangents, Unsolved, first_unsolved
 from .steps import adjoint_method, adjoint_operators
 
 _NOT_IMPLEMENTED = {
@@ -55,6 +55,17 @@ class ReverseCarry(NamedTuple):
     """Those of the model state and of the parameters."""
     cursors: jax.Array
     """`Carry.cursors` at the end of the macro steps not reversed yet."""
+    unsolved_in: "LeafStep"
+    """The step in which `Cotangents.unsolved` was found. It means nothing without one."""
+
+
+class LeafStep(NamedTuple):
+    """One step of a leaf."""
+
+    node: jax.Array
+    """int32: `BuildContext.node_numbers`."""
+    t: jax.Array
+    h: jax.Array
 
 
 class ReverseInputs(NamedTuple):
@@ -211,7 +222,7 @@ def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction
             p=after.p + made.p if wants_p else after.p,
             fault=first_failed(after.fault, made.fault),
         )
-        return ReverseCarry(before, cursors)
+        return carry._replace(cotangents=before, cursors=cursors)
 
     return reverse
 
@@ -230,7 +241,7 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
     parts = tuple(as_index(np.searchsorted(positions, op.writes)) for op in operators)
     states = as_index(positions)
     size, dtype = context.problem.u0.size, context.problem.u0.dtype
-    table_number = context.table_numbers[node.id]
+    table_number, number = context.table_numbers[node.id], context.node_numbers[node.id]
     of_leaf = outside = None
     if context.integrand is not None:
         of_integral = context.integrand.gradient(size)
@@ -254,7 +265,8 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
             integrand=None if of_leaf is None else jnp.asarray(of_leaf),
         )
 
-        def step(done: jax.Array, after: Cotangents) -> Cotangents:
+        def step(done: jax.Array, state: tuple[Cotangents, LeafStep]) -> tuple:
+            after, unsolved_in = state
             row = first + (steps - 1 - done)
             t, h = table.t[row], table.h[row]
             w = after.u
@@ -266,22 +278,26 @@ def _leaf(node: LeafNode, context: BuildContext, wants_p: bool) -> ReverseFuncti
             made = lax.cond(
                 h != 0.0,  # a stop step too short to compute left the state as it was
                 lambda: method.step(equations, kept, t, h, w),
-                lambda: Cotangents(w, jnp.zeros_like(after.p), no_document_fault()),
+                lambda: Cotangents(
+                    w, jnp.zeros_like(after.p), no_document_fault(), jnp.int32(Unsolved.NONE)
+                ),
             )
-            return Cotangents(
-                made.u,
-                after.p + made.p,
-                first_failed(after.fault, made.fault),
-                after.singular | made.singular,
+            unsolved = first_unsolved(after.fault, after.unsolved, made.unsolved)
+            here = LeafStep(jnp.int32(number), t, h)
+            found = (after.unsolved == Unsolved.NONE) & (unsolved != Unsolved.NONE)
+            unsolved_in = jax.tree.map(
+                lambda new, old: jnp.where(found, new, old), here, unsolved_in
             )
+            fault = first_failed(after.fault, made.fault)
+            return Cotangents(made.u, after.p + made.p, fault, unsolved), unsolved_in
 
         after = carry.cotangents
         own = after._replace(u=after.u[states])
-        before = lax.fori_loop(0, steps, step, own)
+        before, unsolved_in = lax.fori_loop(0, steps, step, (own, carry.unsolved_in))
         u = after.u.at[states].set(before.u)
         if outside is not None and outside.any():
             u = u + interval.dt * outside
-        return ReverseCarry(before._replace(u=u), cursors)
+        return ReverseCarry(before._replace(u=u), cursors, unsolved_in)
 
     return reverse
 

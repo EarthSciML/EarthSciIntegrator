@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from earthsci_integrator import ConfigError, UnsupportedError, load_plan
-from earthsci_integrator.kernels.linear import DIRECT_SOLVERS
+from earthsci_integrator.kernels.linear import UNSUPPORTED_SOLVERS
 from earthsci_integrator.parse_schedule import require_supported, schema_problem
 from earthsci_integrator.plan import KNOWN_ENTRIES, load_plan_files
 from earthsci_integrator.program.linearization import SOLVE_LINSOLVES
@@ -126,11 +126,14 @@ def test_what_can_run_and_what_stops_the_rest(directory):
                 bounded = node.domain.nonnegative and stages
                 named = names_a_value(node.control.abstol)
                 scoped = node.is_adaptive and node.control.dt_scope != "global"
-                direct = node.linsolve is None or (
-                    node.linsolve.kind in DIRECT_SOLVERS and node.jacobian == "symbolic"
+                solvable = node.linsolve is None or (
+                    node.jacobian == "symbolic"
+                    and not any(applies(node.linsolve) for _, applies in UNSUPPORTED_SOLVERS)
                 )
-                double = config.precision[node.id] == PrecisionRoles()
-                return direct and double and not scoped and not bounded and not named
+                in_blocks = node.linsolve is not None and node.linsolve.kind == "block_lu"
+                precisions = [PrecisionRoles()] + [PrecisionRoles(factors="f32")] * in_blocks
+                precise = config.precision[node.id] in precisions
+                return solvable and precise and not scoped and not bounded and not named
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():

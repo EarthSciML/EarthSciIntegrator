@@ -1013,6 +1013,11 @@ _NOT_SUPPORTED: tuple[
     tuple[type | tuple[type, ...], str, Callable[[_Item, RunConfig], bool]], ...
 ] = (
     # What it is about, its name in an error (`{0}` is the node), and whether it is there.
+    (
+        CoupledNode,
+        "linsolve 'gmres' of a coupled node",
+        lambda node, _: node.linsolve is not None and node.linsolve.kind == "gmres",
+    ),
     (CoupledNode, "the coupled node", lambda node, _: True),
     (
         SubcycleNode,

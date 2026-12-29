@@ -22,6 +22,14 @@ A restart file is read by the runtime that wrote it, and needs `step.dt` or `ste
 gradient. If a macro step fails, its state is dropped, but the outputs that it reached stay, both those that the
 run reports in memory and the records of streams.
 
+The linear systems of an implicit or Rosenbrock leaf may be solved by `gmres`, with `precond` and `fallback` either
+`none` or `bjacobi_ilu0`, and `block_lu` may keep its factors in single precision (`precision.<leaf>.factors: f32`)
+and take `refine` sweeps of iterative refinement. Gradients go through both. Only this runtime has these options: the
+Julia and Rust runtimes refuse them, and have `gmres` in `solve` nodes alone. Refused by name are the preconditioners
+`column_bjacobi` and `asm_lu`, the solvers `bicgstab` and `matrix_free`, `gmres` in a `coupled` node, `refine` with
+factors in f64, factors in f32 with a solver other than `block_lu` or with a classical Rosenbrock method, such as
+Rodas4, and every other precision.
+
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
 ## Requirements
