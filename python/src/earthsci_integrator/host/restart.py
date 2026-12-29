@@ -239,12 +239,12 @@ def read_file(
         theirs, ours = (
             [t for t in each if t <= checkpoint.t] for each in (content["times"], times)
         )
+        # A file without them is of a run that could not locate anything.
+        locations = content.get("locations", _NO_LOCATIONS._asdict())
         counts = Counts(
             **{name: int(content[name]) for name in vars(Counts()) if name not in _OF_NODES},
             solves=SolveCounts(**{k: int(content["solves"][k]) for k in SolveCounts._fields}),
-            locations=LocationCounts(
-                **{k: int(content["locations"][k]) for k in LocationCounts._fields}
-            ),
+            locations=LocationCounts(**{k: int(locations[k]) for k in LocationCounts._fields}),
         )
         records = tuple((s["path"], s["group"], int(s["records"])) for s in content["sinks"])
     except (KeyError, TypeError, ValueError) as error:
