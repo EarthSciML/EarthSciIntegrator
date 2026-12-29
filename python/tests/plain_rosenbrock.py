@@ -7,8 +7,9 @@ import numpy as np
 from plain_linear import rounding
 
 
-def plain_step(tab, f, jac, ft, u, t, h):
-    """Take one step. `jac` returns a whole matrix, and `ft` is `None` for no such term.
+def plain_step(tab, f, jac, ft, u, t, h, mass=1.0):
+    """Take one step. `jac` returns a whole matrix, and `ft` is `None` for no such term. `mass` is
+    the diagonal of M (§14.2).
 
     Returns the new state, the error estimate, the stage states, the tolerance to compare
     them at, and the right-hand side at the new state for Rosenbrock23.
@@ -34,14 +35,14 @@ def plain_step(tab, f, jac, ft, u, t, h):
             last_f=f2,
             atol=step_tolerance(tab, w, u, h * k1, h * k2, h * tab.c32 * k2),
         )
-    w = identity / (h * tab.gamma) - jac(u, t)
+    w = mass * identity / (h * tab.gamma) - jac(u, t)
     stages, k = [], []
     for i in range(tab.stages):
         state = u + sum((tab.A[i][j] * k[j] for j in range(i)), zero)
         coupled = sum((tab.C[i][j] / h * k[j] for j in range(i)), zero)
         slope = f(state, t + tab.c[i] * h)
         stages.append(state)
-        k.append(np.linalg.solve(w, slope + h * tab.d[i] * slope_t + coupled))
+        k.append(np.linalg.solve(w, slope + h * tab.d[i] * slope_t + mass * coupled))
     return SimpleNamespace(
         u=u + sum(b * x for b, x in zip(tab.b, k, strict=True)),
         error=sum(b * x for b, x in zip(tab.btilde, k, strict=True)),

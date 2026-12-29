@@ -252,8 +252,10 @@ end
         lanes = [GL.GroupLane(nothing, i) for i in 1:4]
         lanes[1].set = lanes[2].set = lanes[4].set = Ref(0)
         lanes[3].set = Ref(0)
-        c = GL.SharedCall(GL.PassProgram[], nothing, GL.DocWorkspace(d.prog, 3, 1),
-            [2], [[0.0, 1.0], [-0.0, 1.0], [0.0, 1.0], [0.0, 2.0]], false)
+        c = GL.SharedCall(
+            GL.PassProgram[], nothing, GL.DocWorkspace(d.prog, 3, 1),
+            [2], [[0.0, 1.0], [-0.0, 1.0], [0.0, 1.0], [0.0, 2.0]], false
+        )
         @test GL._lane_parts(c, lanes) == [lanes[[1, 4]], lanes[[2]], lanes[[3]]]
         c.uniform = true
         @test GL._lane_parts(c, lanes) == [[l] for l in lanes]
@@ -292,7 +294,7 @@ end
                     if i == 3
                         before = time_ns()
                         sleep(0.05)
-                        delay[] = (time_ns() - before) / 1e9
+                        delay[] = (time_ns() - before) / 1.0e9
                     end
                     t = GL._profile_node_start(layout, "lane_test")
                     doc_start = GL._profile_document_start()
@@ -300,7 +302,7 @@ end
                     GL._profile_document_stop(doc_start, "lane_test", :cells, 1)
                     GL._profile_node_stop(layout, "lane_test", t)
                 end
-                budget = (time_ns() - start) / 1e9 - delay[]
+                budget = (time_ns() - start) / 1.0e9 - delay[]
                 @test values == [2.0, 4.0, 6.0]
                 doc = GL._PROFILE[].documents[("lane_test", :cells)]
                 @test doc.evaluations == 3

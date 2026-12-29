@@ -21,7 +21,7 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 Zygote = "e88e6eb3-aa80-5325-afca-941959d7151f"
 
 [compat]
-EarthSciAST = "=0.23.1"
+EarthSciAST = "=0.23.2"
 EarthSciASTDiff = "=0.9.6"
 EarthSciIO = "0.5"
 OrdinaryDiffEqSDIRK = "2"
@@ -31,4 +31,4 @@ Zygote = "=0.7.22"
 
 [sources]
 EarthSciIntegrator = {path = ".."}
-EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "06b01758f5909adbf13e6f4fa45f4fc97dcad259", subdir = "pkg/EarthSciAST.jl"}
+EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "25a439ab3976d33cfb9ac1c9ab8665bfeece9c2e", subdir = "pkg/EarthSciAST.jl"}

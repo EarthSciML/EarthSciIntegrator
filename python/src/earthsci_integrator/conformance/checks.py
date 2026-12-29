@@ -22,6 +22,7 @@ from ..operators.toy import toy_problem
 from ..problem import RunOptions, RunSpec
 from .adjoint_checks import dot_product_mismatch, finite_difference_error
 from .cases import Case, Plans, build_case
+from .output import ATOL, stream_errors
 
 NOT_MADE = {
     "oracle": "made by the Julia runtime only",
@@ -94,6 +95,10 @@ def check_case(
                 outcomes.append(_reference(case, result, reference, check["rtol"]))
             case "toy_equivalence":
                 outcomes.append(_toy_equivalence(case, check, Path(results)))
+            case "output_streams":
+                assert plans is not None
+                plan, expected = plans.of(case) / "plan.json", Path(references) / "expected.json"
+                outcomes.append(_output_streams(case, spec(), plan, expected))
             case "toy_gradient":
                 outcomes.append(_toy_gradient(case, check, Path(results)))
             case "dot_product":
@@ -285,6 +290,20 @@ def _reference(case: Case, result: ResultFile, reference: ResultFile, rtol: floa
     scale = np.where(largest > 0, largest, 1.0)
     difference = float(np.max(np.abs(result.u - reference.u) / scale))
     return _within(case, "reference", difference, rtol, "largest scaled difference")
+
+
+def _output_streams(case: Case, spec: RunSpec, plan: Path, expected: Path) -> CheckResult:
+    """The stores of the case's streams against the values and names that `expected` has."""
+    assert spec.config.output is not None
+    errors = stream_errors(spec.config.output.sinks, plan, expected)
+    return CheckResult(
+        case=case.id,
+        check="output_streams",
+        passed=not errors,
+        measured=None,
+        threshold=None,
+        message="; ".join(errors) or f"every record is within {ATOL} of its value",
+    )
 
 
 def _dot_product(case: Case, spec: RunSpec, made: Gradient, rtol: float) -> CheckResult:

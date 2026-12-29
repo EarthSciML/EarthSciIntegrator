@@ -17,7 +17,6 @@ from earthsci_integrator.program import composite
 from earthsci_integrator.program.carry import initial_carry, make_interval
 from earthsci_integrator.program.status import ReturnCode
 from earthsci_integrator.schedule import (
-    CoupledNode,
     IncrementBinding,
     MapNode,
     Newton,
@@ -298,24 +297,11 @@ def test_compile_size_decides_how_often_a_strang_node_traces_a_child(monkeypatch
     assert traces("auto") == 1 + 1
 
 
-@pytest.mark.parametrize(
-    ("node", "construct"),
-    [
-        (CoupledNode(id="node", operators=("quadratic",), alg="Rodas4"), "coupled"),
-        (
-            SolveNode(
-                id="node",
-                operator="quadratic",
-                unknowns=("x",),
-                method=NonlinearMethod(iteration=Newton(inexact=True)),
-            ),
-            "newton.inexact",
-        ),
-    ],
-)
-def test_a_node_that_is_not_implemented_is_named(node, construct):
+def test_a_node_that_is_not_implemented_is_named():
+    method = NonlinearMethod(iteration=Newton(), anderson=3)
+    node = SolveNode(id="node", operator="quadratic", unknowns=("x",), method=method)
     root = SequenceNode(id="root", children=(node,))
-    with pytest.raises(UnsupportedError, match=construct) as error:
+    with pytest.raises(UnsupportedError, match="anderson") as error:
         compiled(context_of(small_problem(), root))
     assert error.value.node == "node"
 

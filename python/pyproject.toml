@@ -35,11 +35,13 @@ Repository = "https://github.com/EarthSciML/EarthSciIntegrator.git"
 Issues = "https://github.com/EarthSciML/EarthSciIntegrator/issues"
 
 [project.optional-dependencies]
-# What running a plan needs: the compiler of its documents and the reader of its
-# data. Both are imported on first use, so hand-written problems run without them.
+# What running a plan needs: the compiler of its documents, the reader of its data, which
+# also writes output streams, and the encoding of restart files. They are imported on first
+# use, so hand-written problems run without them.
 plan = [
     "earthsci-ast[jax]",
     "earthsciio[zarr]",
+    "msgpack>=1.0",
 ]
 test = [
     "pytest>=8.0",
@@ -57,6 +59,7 @@ where = ["src"]
 earthsci_integrator = ["py.typed", "data/tableaus/*.json", "data/schemas/*.json"]
 
 [tool.pytest.ini_options]
+markers = ["solver_timing: measure solver scaling without concurrent pytest workers"]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 

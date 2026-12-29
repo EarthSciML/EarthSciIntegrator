@@ -468,6 +468,7 @@ fn load<T: Scalar>(
     let crossings = documents(&lift, false)?;
     let side: LoadedSide<T> = files.cell(data, &arrays, &crossings)?;
     let cell = &side.plan;
+    cell.timeline.check_array_inputs(names)?;
     if !cell.timeline.refresh_times().is_empty() || plan.get("forcing").is_some() {
         return Err(Error::Unimplemented(
             "a lifted component fed by data (spec/plan.md §7.8)".into(),

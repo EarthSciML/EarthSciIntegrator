@@ -8942,8 +8942,8 @@ fn solves_of_columns<T: Scalar>(
 /// several columns: each finds the forcing sets of its own column's
 /// parameters. Between such nodes only the running column's scope is live
 /// ([`each_lane`]).
-fn enter_all<'a, T: Scalar>(lanes: &[ColumnLane<'a, T>]) -> Vec<crate::planned::ParamScope<'a>> {
-    lanes.iter().map(|lane| lane.params.enter()).collect()
+fn enter_all<'a, T: Scalar>(lanes: &[ColumnLane<'a, T>]) -> crate::planned::ParamScope<'a> {
+    crate::planned::ParamScope::enter_columns(lanes.iter().map(|lane| &lane.params))
 }
 
 /// Runs the grouped subcycle `node` for every lane as [`Exec::exec_node`]
@@ -8972,17 +8972,16 @@ fn groups_of_columns<T: Scalar>(
     let _params = enter_all(lanes);
     // As for one column: the parameters a map has changed get a scope.
     let params: Vec<_> = lanes.iter().map(|lane| lane.ex.p.clone()).collect();
-    let _scopes: Vec<_> = (params.iter().zip(&*lanes))
+    let owned: Vec<_> = (params.iter().zip(&*lanes))
         .filter_map(|(p, lane)| match p {
             ExecParams::Owned(p) if !crate::planned::ParamScope::has_binding_buffers(p) => {
                 let arrays = has_array_parameters(&lane.ex.problem.param_names);
-                Some(crate::planned::ParamScope::enter_with_binding_buffers(
-                    p, arrays,
-                ))
+                Some(crate::planned::ParamCache::new(p, arrays, 1))
             }
             _ => None,
         })
         .collect();
+    let _scopes = crate::planned::ParamScope::enter_columns(owned.iter());
     let failed: Vec<_> = (lanes.iter())
         .map(|_| AtomicUsize::new(usize::MAX))
         .collect();

@@ -12,6 +12,7 @@ import pytest
 
 from earthsci_integrator import ConfigError
 from earthsci_integrator.kernels.linear import BlockLU, make_solver, shifted
+from earthsci_integrator.kernels.linear.rows import meets_transposed, product, product_transposed
 from earthsci_integrator.operators.interface import BlockDiagonalLayout, DecoupledLayout
 from earthsci_integrator.program.storage import with_decoupled
 from earthsci_integrator.schedule import LinsolveSpec
@@ -39,7 +40,8 @@ def test_a_system_and_its_transpose(algebraic, rng):
     stored[storage.places(rows, columns)] = values
     solver = make_solver(LinsolveSpec(kind="block_lu"), storage)
     assert isinstance(solver.solver, BlockLU)
-    factors, usable = solver.factor(shifted(storage, jnp.asarray(stored), 20.0, algebraic))
+    system = shifted(storage, jnp.asarray(stored), 20.0, algebraic)
+    factors, usable = solver.factor(system)
     assert np.all(usable)
     mass = np.eye(8) if algebraic is None else np.diag(~algebraic * 1.0)
     matrix, b = 20.0 * mass - whole, rng.normal(size=8)
@@ -47,6 +49,12 @@ def test_a_system_and_its_transpose(algebraic, rng):
         expected = np.linalg.solve(own, b)
         allowed = rounding(own) * np.max(np.abs(expected))
         np.testing.assert_allclose(solve(factors, jnp.asarray(b)), expected, rtol=0, atol=allowed)
+    np.testing.assert_allclose(product(storage, system, b), matrix @ b, rtol=1e-13)
+    np.testing.assert_allclose(product_transposed(storage, system, b), matrix.T @ b, rtol=1e-13)
+    # The decoupled states and their couplings do not count.
+    x = solver.solve_transposed(factors, jnp.asarray(b)).at[jnp.array([2, 5, 6])].add(1.0)
+    met = meets_transposed(storage, system, x, jnp.asarray(b), 1e-10)
+    assert met.tolist() == [cell != np.flatnonzero(COUPLED == 5)[0] % 3 for cell in range(3)]
 
 
 def test_no_entry_is_in_the_row_of_a_decoupled_state():

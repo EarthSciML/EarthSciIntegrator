@@ -161,6 +161,72 @@ fn xla_step_with_kept_and_static_forcing() {
     same("xla_step with static forcing", &r, &a, true);
 }
 
+/// `U.w` over `x` is `rhs`, which reads the supplied field `U.s`; the XLA
+/// run gives the native run's result, whichever branch is taken.
+#[cfg(feature = "esio")]
+fn reads_a_supplied_field(id: &str, rhs: Value) {
+    let scale = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/toys/data/data_decay/scale.nc")
+        .canonicalize()
+        .unwrap();
+    let mut model = model();
+    model["index_sets"] = json!({"x": {"kind": "interval", "size": 3}});
+    model["data_sources"] = json!({"Scale": {
+        "kind": "static",
+        "source": {"url_template": scale},
+        "metadata": {"esio_format": "netcdf"}
+    }});
+    let u = &mut model["models"]["U"];
+    u["variables"]["s"] = json!({
+        "type": "parameter", "shape": ["x"], "default": 2.0,
+        "update": {"kind": "data", "source": "Scale", "from": {"file_variable": "S"}}
+    });
+    u["variables"]["w"] = json!({"type": "unknown", "shape": ["x"]});
+    u["equations"][0]["rhs"] = json!({"op": "-", "args": [{"op": "index", "args": ["w", 3]}]});
+    let equations = u["equations"].as_array_mut().unwrap();
+    equations.push(json!({"lhs": "w", "rhs": rhs}));
+
+    let load = |name: &str, c| load_model(&format!("{id}.{name}"), &model, false, false, c, "").0;
+    let mut native = load("native", Compiler::Native);
+    let mut xla = load("xla", Compiler::Xla);
+    for p in param_sets(&native) {
+        let r = run(&mut native, StepBackend::Host, &p).unwrap();
+        let a = run(&mut xla, StepBackend::Host, &p).unwrap();
+        same(id, &r, &a, true);
+    }
+}
+
+/// A sweep along an axis starts from the field, as a column's surface value.
+#[cfg(feature = "esio")]
+#[test]
+fn a_sweep_starts_from_a_supplied_field() {
+    let op = |o: &str, a: Vec<Value>| json!({"op": o, "args": a});
+    let before = op(
+        "index",
+        vec![json!("w"), op("-", vec![json!("i"), json!(1)])],
+    );
+    let body = op(
+        "ifelse",
+        vec![
+            op("<=", vec![json!("i"), json!(1)]),
+            op("index", vec![json!("s"), json!("i")]),
+            op("+", vec![op("*", vec![json!(0.5), before]), json!("u")]),
+        ],
+    );
+    let sweep = json!({"op": "faq", "args": [], "output_idx": ["i"], "ranges": {"i": {"from": "x"}}, "expr": body});
+    reads_a_supplied_field("sweep", sweep);
+}
+
+/// One condition for the whole axis chooses between two forms of the field.
+#[cfg(feature = "esio")]
+#[test]
+fn a_choice_for_the_whole_axis_reads_a_supplied_field() {
+    let op = |o: &str, a: Vec<Value>| json!({"op": o, "args": a});
+    let scaled = op("*", vec![json!("s"), op("+", vec![json!(1), json!("u")])]);
+    let plain = op(">", vec![json!("P.a"), json!(0.5)]);
+    reads_a_supplied_field("choice", op("ifelse", vec![plain, json!("s"), scaled]));
+}
+
 fn run(
     spec: &mut RunSpec<f64>,
     backend: StepBackend,

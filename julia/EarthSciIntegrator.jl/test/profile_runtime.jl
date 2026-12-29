@@ -265,6 +265,22 @@ end
         end
     end
 
+    @testset "singular first attempt" begin
+        # With Rodas4 and h = 1 only the first cell has W = 4 - 4.
+        # Zero states give zero error on both the retry and the remainder.
+        run = _profile_case(joinpath(REPO, "tests", "profile"), "singular")
+        _, r = _run_profiled!(run)
+        PR.require_run_success(run)
+        _agrees_with_tape(run, r)
+        leaf = _row(r, "leaves", "chem_leaf")
+        @test (leaf["singular"], leaf["rejected"], leaf["steps"]) == (1, 1, 3)
+        @test (leaf["jacobians"], leaf["factorizations"]) == (3, 4)
+
+        # Earlier version-1 reports did not record singular rejections.
+        delete!(leaf, "singular")
+        @test occursin("N/A", sprint(io -> profile_table(io, r)))
+    end
+
     @testset "scoped Rosenbrock leaf" begin
         model = joinpath(CONF, "toys", "reseact_mini.esm")
         for threads in (1, 2)
@@ -276,10 +292,13 @@ end
             leaf = _row(r, "leaves", "root/chem")
             attempts = leaf["steps"] + leaf["rejected"]
             @test attempts > 0
-            @test leaf["jacobians"] == leaf["factorizations"] == attempts
+            @test leaf["factorizations"] == attempts
+            # One Jacobian a step: an attempt after a rejection keeps it.
+            @test leaf["rejected"] > 0
+            @test leaf["jacobians"] == leaf["steps"]
             docs = Dict(d["document"] => d["served"] for d in r["documents"] if d["at"] == "lanes")
             @test docs["chemistry.rhs"] > 0
-            @test docs["chemistry.jacobian"] == attempts
+            @test docs["chemistry.jacobian"] == leaf["steps"]
         end
     end
 
