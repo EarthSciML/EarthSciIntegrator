@@ -2106,7 +2106,8 @@ pub(crate) struct Following {
 /// What evaluates the values, and where the host's vector holds its states:
 /// each one's first element and their number.
 struct Source {
-    values: Arc<dyn AtState>,
+    // The host owns the cells. Their input evaluators retain this timeline.
+    values: std::sync::Weak<dyn AtState>,
     states: Vec<(String, usize, usize)>,
 }
 
@@ -2143,6 +2144,7 @@ impl Following {
         let states = states.iter();
         let states = states.map(|(x, (at, own))| (x.clone(), *at, own.iter().product()));
         let states = states.collect();
+        let values = Arc::downgrade(&values);
         let _ = self.source.set(Source { values, states });
     }
 
@@ -2199,7 +2201,8 @@ impl Following {
         // the array inputs of the leaf that asks nor its cells are theirs.
         let _inputs = ArrayInputGuard::suspend();
         let _cells = CellScope::suspend();
-        let values = source.values.values(label, &u, p, t)?;
+        let cells = source.values.upgrade().ok_or("the cells were dropped")?;
+        let values = cells.values(label, &u, p, t)?;
         for (slot, name) in slots.iter() {
             let Some(value) = values.get(name) else {
                 continue;

@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// One lift axis and its extent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -204,6 +204,8 @@ struct CellsAtState<T: Scalar> {
     shared: Vec<Shared>,
     /// Whether the cell's parameter vector holds arrays.
     arrays: bool,
+    /// Only one run may lend its cells to the host at a time.
+    lending: Mutex<()>,
     /// The cells, which the run puts here while the host runs.
     cells: RwLock<Vec<Checkpoint<T>>>,
 }
@@ -230,6 +232,8 @@ impl<T: Scalar> AtState for CellsAtState<T> {
         let n = cells.len();
         let mut fields = Fields::new();
         let mut given: Vec<(&Feed, Vec<Vec<f64>>)> = Vec::new();
+        let mut own_u = Vec::new();
+        let mut params = Vec::new();
         for step in steps.iter().map(|&k| &self.steps[k]) {
             if let Some(feed) = &step.inputs {
                 KNOWN.with(|k| k.replace(Some(fields.clone())));
@@ -239,20 +243,26 @@ impl<T: Scalar> AtState for CellsAtState<T> {
             }
             let mut out: Vec<Vec<f64>> = step.values.iter().map(|v| vec![0.0; v.2 * n]).collect();
             for (c, cell) in cells.iter().enumerate() {
-                let mut own_u = numbers(&cell.u);
+                own_u.clear();
+                own_u.extend(cell.u.iter().map(|x| x.to_f64()));
                 for state in &self.shared {
                     let from = u[state.host..].iter().skip(c).step_by(n);
                     for (x, y) in own_u[state.cell.clone()].iter_mut().zip(from) {
                         *x = *y;
                     }
                 }
-                let mut own_p = cell.p.clone();
-                for (feed, values) in &given {
-                    feed.scatter(values, c, n, &mut own_p);
-                }
+                let own_p = if given.is_empty() {
+                    &cell.p
+                } else {
+                    params.clone_from(&cell.p);
+                    for (feed, values) in &given {
+                        feed.scatter(values, c, n, &mut params);
+                    }
+                    &params
+                };
                 let _scope =
-                    crate::planned::ParamScope::enter_with_binding_buffers(&own_p, self.arrays);
-                let own = (step.outputs.values(&own_u, &own_p, t))
+                    crate::planned::ParamScope::enter_with_binding_buffers(own_p, self.arrays);
+                let own = (step.outputs.values(&own_u, own_p, t))
                     .map_err(|e| format!("{} at the cell {c}: {e}", step.document))?;
                 for ((_, k, _), field) in step.values.iter().zip(&mut out) {
                     for (to, x) in field[c..].iter_mut().step_by(n).zip(&own[*k]) {
@@ -831,6 +841,7 @@ fn join<T: Scalar>(
                 documents,
                 shared: shared.clone(),
                 arrays: crate::schedule::has_array_parameters(names),
+                lending: Mutex::new(()),
                 cells: RwLock::new(Vec::new()),
             }))
         }
@@ -2144,6 +2155,7 @@ impl<'a, T: Scalar> HostState<'a, T> {
         let Some(place) = self.host.cells.clone() else {
             return f(self);
         };
+        let _guard = place.lending.lock().expect("the host run");
         std::mem::swap(cells, &mut *place.cells.write().expect("the cells"));
         let result = f(self);
         std::mem::swap(cells, &mut *place.cells.write().expect("the cells"));
@@ -2187,6 +2199,98 @@ impl<'a, T: Scalar> HostState<'a, T> {
 mod tests {
     use super::*;
     use earthsci_integrator_planner::{astdiff::AstDiffBands, plan, Options};
+
+    struct Probe {
+        // As with a host input document, retain the timeline's following values.
+        _following: Arc<Following>,
+        buffers: Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl FrozenEval for Probe {
+        fn values(&self, u: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            self.buffers
+                .lock()
+                .unwrap()
+                .push((u.as_ptr() as usize, p.as_ptr() as usize));
+            Ok(vec![vec![u[0] + p[0]]])
+        }
+
+        fn has_jacobian(&self) -> bool {
+            false
+        }
+        fn jacobian(
+            &self,
+            _: &[f64],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn jacobian_at(
+            &self,
+            _: &[f64],
+            _: &[Vec<f64>],
+            _: &[f64],
+            _: f64,
+        ) -> Result<crate::algebraic::Entries, String> {
+            unreachable!()
+        }
+        fn names(&self) -> &[String] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn following_borrows_parameters_reuses_buffers_and_releases_cells() {
+        let following = Following::new(Default::default(), Default::default());
+        let probe = || {
+            Arc::new(Probe {
+                _following: following.clone(),
+                buffers: Mutex::default(),
+            })
+        };
+        let outputs = probe();
+        let step = |name: &str, inputs| Step {
+            inputs,
+            outputs: outputs.clone(),
+            document: name.into(),
+            values: vec![(name.into(), 0, 1)],
+        };
+        let feed = Feed {
+            document: "input".into(),
+            eval: probe(),
+            values: vec![(0, 0..1, false)],
+        };
+        let cell = |x| Checkpoint {
+            macro_index: 0,
+            t: 0.0,
+            u: vec![x],
+            p: vec![x],
+            leaves: vec![],
+            every: HashMap::new(),
+        };
+        let cells = vec![cell(1.0), cell(2.0)];
+        let params = cells[0].p.as_ptr() as usize;
+        let source = Arc::new(CellsAtState {
+            steps: vec![step("a", None), step("b", Some(feed))],
+            documents: HashMap::from([("host".into(), vec![0, 1])]),
+            shared: vec![],
+            arrays: false,
+            lending: Mutex::new(()),
+            cells: RwLock::new(cells),
+        });
+        following.set_source(source.clone(), &BTreeMap::new());
+        let fields = source.values("host", &[3.0], &[4.0], 0.0).unwrap();
+        assert_eq!(&*fields["a"], &[2.0, 4.0]);
+        assert_eq!(&*fields["b"], &[8.0, 9.0]);
+        let buffers = outputs.buffers.lock().unwrap();
+        assert_eq!(buffers[0].1, params);
+        assert!(buffers.iter().all(|b| b.0 == buffers[0].0));
+        assert_eq!(buffers[2].1, buffers[3].1);
+        let weak = Arc::downgrade(&source);
+        drop(source);
+        assert!(weak.upgrade().is_none());
+    }
 
     /// A macro step taken in pieces, every child of the root sequence a piece
     /// of its own, has the bits, the records and the counts of the whole one.

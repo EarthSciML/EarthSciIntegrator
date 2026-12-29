@@ -1290,6 +1290,46 @@ fn a_step_that_a_node_sets_reaches_the_values_for_the_host() {
     compare_of("physics-bound", &column, &doc, rc);
 }
 
+#[test]
+fn concurrent_runs_keep_their_own_following_inputs() {
+    let mut column = physics_column();
+    let phys = &mut column["models"]["Phys"];
+    phys["variables"]["gain"] = json!({"type": "parameter", "default": 1.0});
+    let g = &mut phys["equations"][1];
+    g["rhs"]["expr"] = op("*", json!(["gain", g["rhs"]["expr"]]));
+    let files = planned_of(
+        "concurrent",
+        &column,
+        &physics_host(4, 3),
+        &physics_run_config(true),
+    )
+    .unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    let inputs = spec.step_inputs(&["Phys.gain".into()]).unwrap();
+    let run = |gain, start: Option<&std::sync::Barrier>| {
+        let mut start = start;
+        spec.forward_with(&inputs, |_, rows| {
+            rows.fill(gain);
+            if let Some(start) = start.take() {
+                start.wait();
+            }
+            Ok(())
+        })
+        .unwrap()
+        .host_outputs
+    };
+    let a = run(1.0, None);
+    let b = run(0.5, None);
+    assert_ne!(a, b);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| run(0.5, Some(&start)));
+        assert_eq!(run(1.0, Some(&start)), a);
+        assert_eq!(other.join().unwrap(), b);
+    });
+}
+
 /// The plan says which steps each document takes and where it is evaluated.
 #[test]
 fn the_plan_gives_the_steps_of_the_values_that_follow_the_host() {
