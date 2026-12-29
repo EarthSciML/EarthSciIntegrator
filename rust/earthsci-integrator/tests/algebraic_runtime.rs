@@ -1187,6 +1187,32 @@ fn relax_evaluates_a_snapped_cell_again() {
     assert_eq!(*iterations, 4);
 }
 
+/// A cell that a pass does not snap takes that pass's own capacity, whatever
+/// an earlier snap left for it: here cell 2 snaps on the first pass, and cell
+/// 3, which dissolves, on a later one, when cell 1's liquid has changed. The
+/// cells are independent, so cell 1 ends as in [`box_relax`], where cell 2
+/// alone snaps.
+#[test]
+fn relax_steps_with_its_own_pass_beside_a_later_snap() {
+    let (run, lp) = run_variant("box_relax", "relax", "relax_later_snap", |model, _| {
+        let variables = &mut model["models"]["Salt"]["variables"];
+        variables["T"]["default"][2] = json!(1.0);
+        variables["K"]["default"][2] = json!(2.0);
+        variables["E0"]["default"][2] = json!(0.02);
+    })
+    .unwrap();
+    let e = at_end(&run, &lp, "Salt.E");
+    assert!(close(&e, &[6.0232220185800935, 0.0, 0.0], 1e-12), "{e:?}");
+    let TapeRecord::Solve {
+        iterations, active, ..
+    } = solve_record(&run.tape)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*iterations, 9);
+    assert_eq!(active["Salt.E"].lower, vec![1, 2]);
+}
+
 /// `last_pass` (D221): Salt.W is set to the liquid L = T - E at the iterate
 /// each cell's last pass started from. Cell 2 snaps on its first pass, so its
 /// liquid is the one before the snap, 1 - 0.005; cell 3 stops on pass 4 and
