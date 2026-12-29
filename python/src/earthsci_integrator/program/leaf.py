@@ -395,7 +395,7 @@ def _with_given_steps(node: LeafNode, context: BuildContext, system: LeafSystem)
         def clip(row: jax.Array, made: StepResult) -> tuple[jax.Array, jax.Array]:
             """Return the states that a step clips, as bool, and whether it clips any."""
             if table is None or table.clip is None:
-                states = (made.u < 0.0) & bounded
+                states = jnp.logical_and(bounded, made.u < 0.0)
                 return states, jnp.any(states)
             assert table.clipped is not None
             entry = table.clip[row]
@@ -848,7 +848,7 @@ def _with_chosen_steps(node: LeafNode, context: BuildContext, system: LeafSystem
                 advances = accepted | skipped
             u, clipped, states_clipped = made.u, jnp.bool_(False), None
             if clips:
-                states_clipped = (u < 0.0) & bounded
+                states_clipped = jnp.logical_and(bounded, u < 0.0)
                 clipped = jnp.any(states_clipped)
                 u = jnp.where(states_clipped, 0.0, u)
             u = jnp.where(accepted, u, lane.u)
