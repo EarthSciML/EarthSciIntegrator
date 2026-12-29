@@ -203,6 +203,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - name: Validate the Rust API examples manifest
+        run: cargo metadata --manifest-path docs/api/examples/rust/Cargo.toml --no-deps --format-version 1 > /dev/null
       # rustfmt and clippy run in lint.yml, on a pinned toolchain.
       - name: Validate the standalone Rust API examples manifest
         run: cargo metadata --manifest-path docs/api/examples/rust/Cargo.toml --no-deps --format-version 1 > /dev/null
