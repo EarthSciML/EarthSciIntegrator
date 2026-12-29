@@ -626,6 +626,33 @@ end
             @test _solve_record(run).iterations == 4
         end
     end
+    @testset "a later snap in one cell leaves the others their pass's values" begin
+        # Cell 2 snaps salt 1 on pass 1 and salt 2 on pass 3 or 4; cell 1 never
+        # snaps. On pass 3 cell 1 still steps by its liquid, which every pass
+        # changes, and on pass 4 its salt 2 has just reached 98% solid, which
+        # stops the cell. Values of an earlier pass would change the end state,
+        # and in the second case the number of passes.
+        for start in (0.03, 0.3)
+            mktempdir() do dir
+                fixture = joinpath(PFIX, "box_relax_group")
+                model = JSON.parsefile(joinpath(fixture, "model.esm"))
+                vars = model["models"]["Salt"]["variables"]
+                vars["T"]["default"][2] = [1.0, 1.0]
+                vars["E0"]["default"][2] = [0.005, start]
+                write(joinpath(dir, "model.esm"), JSON.json(model))
+                path = joinpath(dir, "run.json")
+                cp(joinpath(fixture, "grouped.run.json"), path)
+                out = joinpath(dir, "plan")
+                mkpath(out)
+                AR.write_plan(AR.plan(path), out)
+                run, pp = AR.build_plan_run(out)
+                AR.forward!(run; history = true)
+                @test run.root.cells !== nothing
+                @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933, 0.0]; atol = 1.0e-12)
+                @test _solve_record(run).iterations == 4
+            end
+        end
+    end
     @testset "box_relax_last: last_pass (D221)" begin
         # Salt.W is the liquid L = T - E at the iterate each cell's last pass
         # started from: cell 2 snaps on its first pass, so its liquid is the
