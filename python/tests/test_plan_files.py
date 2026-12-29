@@ -228,6 +228,15 @@ def test_a_plan_that_writes_gradients_by_data_is_refused(plan):
         load_plan(plan)
 
 
+@pytest.mark.parametrize("case", ["data", "system", "system_no_data", "system_only"])
+def test_a_plan_with_an_initial_state_document_is_refused(case):
+    """Its operators' documents alone would start the run elsewhere (spec/plan.md §6.16)."""
+    directory = PLANS / "fixtures" / "initial_state" / f"{case}.golden"
+    load_plan_files(directory)
+    with pytest.raises(UnsupportedError, match=r"initial-state\.esm"):
+        load_plan(directory)
+
+
 def test_an_empty_interval_is_refused(plan):
     edit(plan, lambda raw: raw["time"].update(end=raw["time"]["start"]))
     with pytest.raises(ConfigError, match="interval"):

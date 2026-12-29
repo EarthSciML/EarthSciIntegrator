@@ -179,6 +179,10 @@ def load_plan(
     if adjoint is not None:
         files = _with_adjoint(files, adjoint)
     require_supported(files.config)
+    for path, document in files.documents.items():
+        if document.kind == "initial_state":
+            # The operators' documents, from which a run starts here, have other values.
+            raise UnsupportedError(f"the initial state of a document of its own ({path})")
     data = data or DataOptions()
     return LoadedPlan(files=files, data=data, spec=_build_spec(files, data, options))
 

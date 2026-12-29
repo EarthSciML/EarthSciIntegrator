@@ -16,6 +16,7 @@ adjoint, for schedules of every one-step method and for `sequence`, `strang`, `s
 maps over the hand-written operators. The derivatives of a plan's operators come from the documents that the planner
 derived, never from JAX. A plan without output streams does not keep the `adjoint` it was made with, so
 `load_plan(directory, adjoint=...)` takes it. Plans hold no derivatives of maps, by gridded fields or by data yet.
+A plan whose start values are in a document of their own, `initial-state.esm`, is refused by name.
 
 A `coupled` node without algebraic operators is a leaf. One with them integrates an index-1 system, and solves for
 its unknowns at the start of each of its invocations. No `coupled` node takes `frozen` operators yet, and one with
