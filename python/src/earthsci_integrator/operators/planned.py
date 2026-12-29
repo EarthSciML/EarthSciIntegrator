@@ -45,7 +45,7 @@ class Sampler:
     @property
     def buffers(self) -> frozenset[int]:
         """The numbers of the forcing buffers it reads."""
-        return frozenset(self.document.forcing)
+        return self.document.buffers
 
     def __call__(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Samples:
         """Return the values of all of them. The document must read no observeds itself."""
@@ -147,7 +147,7 @@ class PlannedOperator:
         documents = [*own, *(sampler.document for sampler in self.samplers)]
         if self.switches is not None:
             documents += [self.switches.functions, *self.switches.shifted.values()]
-        return frozenset(i for document in documents if document for i in document.forcing)
+        return frozenset(i for document in documents if document for i in document.buffers)
 
     @property
     def held(self) -> tuple[str, ...]:
@@ -444,7 +444,7 @@ class PlannedMap:
     @property
     def buffers(self) -> frozenset[int]:
         """The numbers of the forcing buffers it reads."""
-        return frozenset(self.document.forcing)
+        return self.document.buffers
 
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedMap":
         return replace(self, handed={**self.handed, **values})

@@ -6,6 +6,7 @@ How it found its solution does not matter: the derivative is that of the solutio
 """
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import cast
 
 import jax
@@ -26,13 +27,13 @@ from ..program.solve_node import active_sets, recovery_scaling
 from ..schedule import CoupledNode, LinsolveSpec, Relax, ScaleParameter, SolveNode
 from .bindings import ReverseBinding
 from .carry import LeafStep, ReverseCarry, ReverseFunction, ReverseInputs, first_unsolved_in
-from .equations import AdjointEquations, Cotangents, first_unsolved
+from .equations import AdjointEquations, Cotangents, Wanted, first_unsolved
 from .rosenbrock import transposed_solver
 
 type _TransposedSolve = Callable[..., tuple[Cotangents, Cotangents]]
 
 
-def _transposed_solve(solve: SolveNode, context: BuildContext, wants_p: bool) -> _TransposedSolve:
+def _transposed_solve(solve: SolveNode, context: BuildContext, wanted: Wanted) -> _TransposedSolve:
     """Return the reverse of a solve at its solution.
 
     With 0 = g(y) the equations, y the model state after the solve and z the unknowns, it solves
@@ -67,7 +68,7 @@ def _transposed_solve(solve: SolveNode, context: BuildContext, wants_p: bool) ->
             model=u,
             p=p,
             forcing=forcing,
-            wants_p=wants_p,
+            wanted=replace(wanted, windows=()),
         )
         solve_transposed, matrix = transposed_solver(
             linearization, equations, u, t, jnp.float64(0.0), held=held
@@ -93,14 +94,14 @@ def _after_solve(
     unsolved = first_unsolved(after.fault, after.unsolved, solved.unsolved)
     fault = first_failed(first_failed(after.fault, solved.fault), before.fault)
     return ReverseCarry(
-        Cotangents(before.u, after.p + before.p, fault, unsolved),
+        Cotangents(before.u, after.p.at[: before.p.size].add(before.p), fault, unsolved),
         cursors,
         first_unsolved_in(after.unsolved, unsolved, here, carry.unsolved_in),
     )
 
 
 def reverse_initialization(
-    node: CoupledNode, context: BuildContext, wants_p: bool
+    node: CoupledNode, context: BuildContext, wanted: Wanted
 ) -> ReverseFunction | None:
     """Return the reverse of the solve at the start of a node's invocations, or `None` for a node
     without unknowns."""
@@ -112,7 +113,7 @@ def reverse_initialization(
             "not say was used",
             node.id,
         )
-    take = _transposed_solve(solve, context, wants_p)
+    take = _transposed_solve(solve, context, wanted)
     binding = ReverseBinding.of(node, context)
     place = context.map_cursors + context.map_numbers[node.id], 0
     number, node_number = context.map_numbers[node.id], context.node_numbers[node.id]
@@ -134,7 +135,7 @@ def reverse_initialization(
     return reverse
 
 
-def reverse_solve(node: SolveNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
+def reverse_solve(node: SolveNode, context: BuildContext, wanted: Wanted) -> ReverseFunction:
     """Return the reverse of a `solve` node, with the unknowns that the tape has at a bound.
 
     The equations and the bounds are those at the parameters that the recorded recovery actions
@@ -147,7 +148,7 @@ def reverse_solve(node: SolveNode, context: BuildContext, wants_p: bool) -> Reve
     equations = invocation.equations
     if equations.invariant is not None:
         raise UnsupportedError("the adjoint of observeds that a solve evaluates once", node.id)
-    _require_products(node, context, wants_p)
+    _require_products(node, context, wanted)
     of_bounds = {name for each in (invocation.lower, invocation.upper) for name in each.names()}
     observeds = equations.observeds
     if of_bounds and not hasattr(observeds, "vjp_p"):
@@ -157,7 +158,7 @@ def reverse_solve(node: SolveNode, context: BuildContext, wants_p: bool) -> Reve
             node.id,
         )
     sizes = {} if observeds is None else observeds.sizes
-    take = _transposed_solve(node, context, wants_p)
+    take = _transposed_solve(node, context, wanted)
     binding, scaling = ReverseBinding.of(node, context), recovery_scaling(node, context)
     unknowns = as_index(context.positions(node))
     size = context.positions(node).size
@@ -176,7 +177,7 @@ def reverse_solve(node: SolveNode, context: BuildContext, wants_p: bool) -> Reve
         t, forcing = interval.t0, inputs.segment.stage_forcing
         before, solved = take(carry.cotangents.u, u, p, t, forcing, lower | upper)
         of_parameters, fault = before.p, before.fault
-        if wants_p:
+        if wanted.parameters:
             by_observed: dict[str, jax.Array] = {}
             for bound, held in ((invocation.lower, lower), (invocation.upper, upper)):
                 w = jnp.where(held, solved.u, 0.0)
@@ -219,10 +220,15 @@ def _of_bounds(
     return result
 
 
-def _require_products(node: SolveNode, context: BuildContext, wants_p: bool) -> None:
+def _require_products(node: SolveNode, context: BuildContext, wanted: Wanted) -> None:
     for name in node.operators:
         operator = context.problem.operators[name]
-        for product in ("vjp_u", "vjp_p") if wants_p else ("vjp_u",):
+        if wanted.read_by(operator):
+            raise UnsupportedError(
+                f"the adjoint with respect to data that the solve of operator {name!r} reads",
+                node.id,
+            )
+        for product in ("vjp_u", "vjp_p") if wanted.parameters else ("vjp_u",):
             if not hasattr(operator, product):
                 raise UnsupportedError(
                     f"the adjoint of operator {name!r}, which has no {product}", node.id

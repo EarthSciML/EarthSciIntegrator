@@ -82,6 +82,26 @@ class _Records:
         with self.lock:
             return np.asarray(self.provider.refresh(self.instants[number]))
 
+    def times(self, zero: datetime, number: int) -> tuple[float, ...]:
+        """Return the times of the records that a value holds, in seconds from `zero`.
+
+        Of two, the second is the first again where the source has no record after it.
+        """
+        if self.provider.is_const:
+            return (-np.inf,)
+        # The provider of EarthSciAST does not tell the times of its records, and the one of
+        # EarthSciIO inside it does.
+        inner = self.provider._inner
+        temporal = inner.loader.temporal
+        record = temporal.record_anchor(self.instants[number])
+        records = [record]
+        if self.provider.records_per_sample == 2:
+            with self.lock:
+                sample = inner.refresh(self.instants[number])
+            first, second = sample.coords[temporal.time_dim].data.tolist()
+            records.append(record if first == second else temporal.next_record_anchor(record))
+        return tuple((each - zero).total_seconds() for each in records)
+
 
 def _buffer(
     name: str,
@@ -121,6 +141,7 @@ def _buffer(
         shape=first.shape,
         records_per_sample=provider.records_per_sample,
         source=f"source {source!r}",
+        read_record_times=lambda number: read.times(zero, number),
     )
 
 

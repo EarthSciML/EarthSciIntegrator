@@ -38,7 +38,7 @@ from ..schedule import (
 from .algebraic import reverse_initialization, reverse_solve
 from .bindings import ReverseBinding
 from .carry import LeafStep, ReverseCarry, ReverseFunction, ReverseInputs, first_unsolved_in
-from .equations import AdjointEquations, Cotangents, Unsolved, first_unsolved
+from .equations import AdjointEquations, Cotangents, Unsolved, Wanted, first_unsolved
 from .steps import adjoint_method, adjoint_operators
 
 _NOT_IMPLEMENTED = {
@@ -47,7 +47,7 @@ _NOT_IMPLEMENTED = {
 }
 
 
-def build_reverse(node: ScheduleNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
+def build_reverse(node: ScheduleNode, context: BuildContext, wanted: Wanted) -> ReverseFunction:
     """Return the reverse of a node and everything below it.
 
     Raises `UnsupportedError`, naming the construct and the node, for what has no adjoint here.
@@ -56,17 +56,17 @@ def build_reverse(node: ScheduleNode, context: BuildContext, wants_p: bool) -> R
         _refuse_options(node, context)
     match node:
         case LeafNode() | CoupledNode():
-            return _leaf(node, context, wants_p)
+            return _leaf(node, context, wanted)
         case SequenceNode():
-            return _sequence(node, context, wants_p)
+            return _sequence(node, context, wanted)
         case StrangNode():
-            return _strang(node, context, wants_p)
+            return _strang(node, context, wanted)
         case SubcycleNode():
-            return _subcycle(node, context, wants_p)
+            return _subcycle(node, context, wanted)
         case MapNode():
-            return _map(node, context, wants_p)
+            return _map(node, context, wanted)
         case SolveNode():
-            return reverse_solve(node, context, wants_p)
+            return reverse_solve(node, context, wanted)
         case _:
             raise UnsupportedError(
                 f"the adjoint of the {_NOT_IMPLEMENTED[type(node)]} node", node.id
@@ -93,21 +93,21 @@ def _refuse_options(node: StepOptions | MapNode | SolveNode, context: BuildConte
         raise UnsupportedError("the adjoint of observeds held during a step", node.id)
 
 
-def build_reverse_root(context: BuildContext, wants_p: bool) -> ReverseFunction:
+def build_reverse_root(context: BuildContext, wanted: Wanted) -> ReverseFunction:
     """Return the reverse of the whole schedule over a macro step."""
     step = context.config.step
-    return _staged(context.config.schedule, step.after, context, wants_p)
+    return _staged(context.config.schedule, step.after, context, wanted)
 
 
 def _staged(
-    node: ScheduleNode, after: str | None, context: BuildContext, wants_p: bool
+    node: ScheduleNode, after: str | None, context: BuildContext, wanted: Wanted
 ) -> ReverseFunction:
     """Return the reverse of a node whose children up to `after` ran before the size of its
     interval was known (`composite.Staged`)."""
     if after is None:
-        return build_reverse(node, context, wants_p)
+        return build_reverse(node, context, wanted)
     assert isinstance(node, SequenceNode)  # checked where the configuration is read
-    functions = [build_reverse(child, context, wants_p) for child in node.children]
+    functions = [build_reverse(child, context, wanted) for child in node.children]
     first = [child.id for child in node.children].index(after) + 1
 
     def reverse(carry: ReverseCarry, interval: Interval, inputs: ReverseInputs) -> ReverseCarry:
@@ -122,8 +122,8 @@ def _staged(
     return reverse
 
 
-def _sequence(node: SequenceNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
-    functions = [build_reverse(child, context, wants_p) for child in node.children]
+def _sequence(node: SequenceNode, context: BuildContext, wanted: Wanted) -> ReverseFunction:
+    functions = [build_reverse(child, context, wanted) for child in node.children]
 
     def reverse(carry: ReverseCarry, interval: Interval, inputs: ReverseInputs) -> ReverseCarry:
         for function in reversed(functions):
@@ -133,8 +133,8 @@ def _sequence(node: SequenceNode, context: BuildContext, wants_p: bool) -> Rever
     return reverse
 
 
-def _strang(node: StrangNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
-    functions = [build_reverse(child, context, wants_p) for child in node.children]
+def _strang(node: StrangNode, context: BuildContext, wanted: Wanted) -> ReverseFunction:
+    functions = [build_reverse(child, context, wanted) for child in node.children]
 
     def reverse(carry: ReverseCarry, interval: Interval, inputs: ReverseInputs) -> ReverseCarry:
         return run_visits(
@@ -158,12 +158,12 @@ def _strang(node: StrangNode, context: BuildContext, wants_p: bool) -> ReverseFu
     return reverse
 
 
-def _subcycle(node: SubcycleNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
+def _subcycle(node: SubcycleNode, context: BuildContext, wanted: Wanted) -> ReverseFunction:
     """Return the reverse of a subcycle, of a given number of substeps or of those of the tape."""
     for option in ("group", "tolerance"):
         if getattr(node, option):
             raise UnsupportedError(f"the adjoint of a subcycle with {option}", node.id)
-    function = _staged(node.child, node.after, context, wants_p)
+    function = _staged(node.child, node.after, context, wanted)
     table_number = len(context.table_numbers) + context.subcycle_numbers[node.id]
 
     def reverse(carry: ReverseCarry, interval: Interval, inputs: ReverseInputs) -> ReverseCarry:
@@ -185,7 +185,12 @@ def _subcycle(node: SubcycleNode, context: BuildContext, wants_p: bool) -> Rever
     return reverse
 
 
-def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
+def _map(node: MapNode, context: BuildContext, wanted: Wanted) -> ReverseFunction:
+    if wanted.windows:
+        raise UnsupportedError(
+            f"the adjoint of map operator {node.operator!r} in a gradient with respect to data",
+            node.id,
+        )
     operator = context.problem.maps[node.operator]
     products = cast("AdjointMapOperator", operator).map_vjp
     binding = ReverseBinding.of(node, context)
@@ -210,7 +215,7 @@ def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction
         )
         before = after._replace(
             u=after.u.at[writes].set(0.0) + made.u,
-            p=after.p + binding.of_run(made.p) if wants_p else after.p,
+            p=after.p + binding.of_run(made.p) if wanted.parameters else after.p,
             fault=first_failed(after.fault, made.fault),
         )
         return carry._replace(cotangents=before, cursors=cursors)
@@ -218,7 +223,7 @@ def _map(node: MapNode, context: BuildContext, wants_p: bool) -> ReverseFunction
     return reverse
 
 
-def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) -> ReverseFunction:
+def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wanted: Wanted) -> ReverseFunction:
     """Return the reverse of a leaf: its steps, the last first, with the tape's sizes.
 
     A state that a step clipped passes no cotangent through. Those of the states that the leaf
@@ -227,7 +232,7 @@ def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) ->
     """
     positions = context.positions(node)
     _refuse_outside_reads(node, context, positions)
-    method = adjoint_method(node, context, positions, wants_p)
+    method = adjoint_method(node, context, positions, wanted)
     operators = adjoint_operators(node, context)
     parts = tuple(as_index(np.searchsorted(positions, op.writes)) for op in operators)
     states = as_index(positions)
@@ -236,7 +241,7 @@ def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) ->
     binding = ReverseBinding.of(node, context)
     before_steps = None
     if isinstance(node, CoupledNode):
-        before_steps = reverse_initialization(node, context, wants_p)
+        before_steps = reverse_initialization(node, context, wanted)
     of_leaf = outside = None
     if context.integrand is not None:
         of_integral = context.integrand.gradient(size)
@@ -256,7 +261,7 @@ def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) ->
             model=jnp.zeros(size, dtype),
             p=inputs.p,
             forcing=inputs.segment.stage_forcing,
-            wants_p=wants_p,
+            wanted=wanted,
             integrand=None if of_leaf is None else jnp.asarray(of_leaf),
         )
 
@@ -274,9 +279,7 @@ def _leaf(node: LeafNode | CoupledNode, context: BuildContext, wants_p: bool) ->
             made = lax.cond(
                 h != 0.0,  # a stop step too short to compute left the state as it was
                 lambda: method.step(own, kept, t, h, w),
-                lambda: Cotangents(
-                    w, jnp.zeros_like(after.p), no_document_fault(), jnp.int32(Unsolved.NONE)
-                ),
+                lambda: Cotangents(w, wanted.none, no_document_fault(), jnp.int32(Unsolved.NONE)),
             )
             unsolved = first_unsolved(after.fault, after.unsolved, made.unsolved)
             here = LeafStep(jnp.int32(number), t, h)

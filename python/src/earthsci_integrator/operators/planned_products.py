@@ -8,6 +8,7 @@ document of its own computes from cotangents and directions that it has as state
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from functools import cached_property
+from math import prod
 from typing import Any
 
 import jax
@@ -19,11 +20,14 @@ from ..errors import ConfigError
 from ..problem import StateLayout, StateVariable
 from .bands import Band, field_size, read_band
 from .documents import BoundDocument
-from .interface import Evaluation, Forcing
+from .interface import DataWindow, Evaluation, Forcing
 from .planned import PlannedObserveds, PlannedOperator, derivative_field, offsets_of
 
 OF_PARAMETERS = frozenset({"vjp_p", "hess_p", "ft_vjp_p", "bounds_vjp_p"})
 """The products that are derivatives with respect to the parameters."""
+
+OF_DATA = frozenset({"vjp_forcing", "hess_forcing", "ft_vjp_forcing"})
+"""The products that are derivatives with respect to data-fed parameters."""
 
 DOCUMENT_KINDS = {
     "vjp_p": "vjp",
@@ -32,6 +36,9 @@ DOCUMENT_KINDS = {
     "ft_vjp_u": "ft_vjp_u",
     "ft_vjp_p": "ft_vjp_p",
     "bounds_vjp_p": "frozen_vjp",
+    "vjp_forcing": "vjp_forcing",
+    "hess_forcing": "hess_forcing",
+    "ft_vjp_forcing": "ft_vjp_forcing",
 }
 """For each product, the kind of its document, which is also its key in the operator's entry."""
 
@@ -43,8 +50,31 @@ _MOST_LENGTHS = 4
 with more is read one element at a time, or its program would have a part for each length."""
 
 
-_WITH_ONE_COTANGENT = ("vjp", "frozen_vjp")
+_WITH_ONE_COTANGENT = ("vjp", "frozen_vjp", "vjp_forcing")
 """The kinds of the documents of first derivatives, whose entries have `lam` and `vjp`."""
+
+
+@dataclass(frozen=True)
+class _Box:
+    """The derivatives by a part of a `DataWindow`, which are consecutive in a document."""
+
+    source: int
+    """Where they start among what the document computes."""
+    start: int
+    """Where the window starts in the result."""
+    window: tuple[int, ...]
+    """The shape of the window."""
+    offset: tuple[int, ...]
+    """The place of the first of them in the window."""
+    shape: tuple[int, ...]
+
+    def put(self, result: jax.Array, made: jax.Array) -> jax.Array:
+        """Return `result` with the derivatives in it. Both are column-major."""
+        own = made[self.source : self.source + prod(self.shape)].reshape(self.shape[::-1])
+        end = self.start + prod(self.window)
+        whole = result[self.start : end].reshape(self.window[::-1])
+        whole = lax.dynamic_update_slice(whole, own, self.offset[::-1])
+        return result.at[self.start : end].set(whole.ravel())
 
 
 @dataclass(frozen=True, eq=False)
@@ -65,7 +95,9 @@ class ProductDocument:
     """For each part of the result: where it starts among what the document computes, where in
     the result, and its size."""
     size: int
-    """The size of the result: of the model state or of the parameters."""
+    """The size of the result: of the model state, of the parameters or of the windows of data."""
+    boxes: tuple[_Box, ...] = ()
+    """The parts of the result with respect to data."""
 
     def __call__(
         self,
@@ -80,6 +112,8 @@ class ProductDocument:
         result = jnp.zeros(self.size, made.dtype)
         for source, target, size in self.targets:
             result = result.at[target : target + size].set(made[source : source + size])
+        for box in self.boxes:
+            result = box.put(result, made)
         return Evaluation(result, fault)
 
 
@@ -117,21 +151,28 @@ def bind_product(
     product: str,
     document: BoundDocument,
     model: StateLayout,
-    parameters: Sequence[str],
+    parameters: Mapping[str, tuple[int, int]],
+    windows: Sequence[DataWindow] = (),
 ) -> ProductDocument:
     """Return a product of the operator with the plan entry `entry`.
 
     `document` must have been bound to compute the derivatives of the states of `component_of`,
     with `product_inputs` among its observeds. The derivatives of these are zeros, and unused.
 
-    The derivatives by an array parameter are left out, since the parameters of a run are
-    scalars.
+    `parameters` has the start and the size of each parameter and each field in the parameters
+    of a run. The derivatives by an array parameter that is no field are left out, and so are
+    those by data that has none of `windows`.
     """
     kind = DOCUMENT_KINDS[product]
     outputs: Mapping[str, str] = entry[kind]["vjp" if kind in _WITH_ONE_COTANGENT else "hvp"]
+    if product in OF_DATA:
+        boxes = _boxes(entry[kind], document, windows)
+        cotangents, directions = _pairs(entry, kind)
+        size = sum(window.size for window in windows)
+        return ProductDocument(document, cotangents, directions, (), size, boxes)
     if product in OF_PARAMETERS:
-        size = len(parameters)
-        places = {name: (number, 1) for number, name in enumerate(parameters)}
+        size = max((start + count for start, count in parameters.values()), default=0)
+        places = dict(parameters)
     else:
         size = model.size
         places = {state.name: (state.offset, state.size) for state in model.variables}
@@ -150,6 +191,35 @@ def bind_product(
         parts.append((start, target, found))
     cotangents, directions = _pairs(entry, kind)
     return ProductDocument(document, cotangents, directions, _joined(sorted(parts)), size)
+
+
+def _boxes(
+    listed: Mapping[str, Any], document: BoundDocument, windows: Sequence[DataWindow]
+) -> tuple[_Box, ...]:
+    """Return where the derivatives by each window's parameter are in a document."""
+    boxes, start = [], 0
+    outputs = listed["vjp" if "vjp" in listed else "hvp"]
+    for window in windows:
+        if window.name in outputs:
+            own = outputs[window.name]
+            offset, shape = box_of(listed, window.name)
+            blocks = {name.partition(".")[2]: block for name, block in document.blocks.items()}
+            source, size = blocks.get(own, (0, None))
+            if size != prod(shape):
+                raise ConfigError(
+                    f"{document.path} has {size} elements of {own!r}, and its box {prod(shape)}"
+                )
+            inside = tuple(a - b for a, b in zip(offset, window.offset, strict=True))
+            boxes.append(_Box(source, start, window.shape, inside, shape))
+        start += window.size
+    return tuple(boxes)
+
+
+def box_of(listed: Mapping[str, Any], name: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return the offset and the shape of the elements of a data-fed parameter by which a
+    product has derivatives. `listed` is the product's entry in the plan."""
+    box = listed["boxes"][name]
+    return tuple(box["offset"]), tuple(box["shape"])
 
 
 def _joined(parts: Sequence[tuple[int, int, int]]) -> tuple[tuple[int, int, int], ...]:
@@ -175,7 +245,7 @@ class DifferentiatedOperator(PlannedOperator):
     """
 
     parameter_names: tuple[str, ...]
-    """The names of the run's parameters, in their order."""
+    """The names of the run's parameters, in their order, and then those of its fields."""
     whole_jacobian: BoundDocument | None
     """The Jacobian with every column, and not only those of the states that a leaf advances
     with the operator."""
@@ -205,6 +275,18 @@ class DifferentiatedOperator(PlannedOperator):
         kind = DOCUMENT_KINDS["vjp_p"]
         has = self.entry[kind]["vjp"] if "vjp_p" in self.products else ()
         return tuple(name for name in self.parameter_names if name not in has)
+
+    @property
+    def vjp_forcing(self) -> Callable[..., Evaluation]:
+        return self._with_one_cotangent("vjp_forcing")
+
+    @property
+    def hess_forcing(self) -> Callable[..., Evaluation]:
+        return self._with_pairs("hess_forcing")
+
+    @property
+    def ft_vjp_forcing(self) -> Callable[..., Evaluation]:
+        return self._with_one_cotangent("ft_vjp_forcing")
 
     @property
     def vjp_u(self) -> Callable[..., Evaluation]:
@@ -327,6 +409,42 @@ class DifferentiatedOperator(PlannedOperator):
         for lattice in self._entries_of_columns:
             result = lattice.add_product(result, entries, w)
         return Evaluation(result, fault)
+
+
+@dataclass(frozen=True, eq=False)
+class PlannedInitialState:
+    """The initial state that a plan's `ic` equations give, with the plan's products of it."""
+
+    model: StateLayout
+    document: BoundDocument
+    """Its derivatives are the initial values."""
+    by_parameters: ProductDocument | None
+    by_data: ProductDocument | None
+    differentiated: frozenset[str]
+
+    def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the model state, with zeros for the states that have no such equation."""
+        made = self.document(u, p, t, forcing)
+        names = [state.name for state in self.model.variables]
+        return Evaluation(self.document.take(made.value, names), made.fault)
+
+    def vjp(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
+    ) -> tuple[Evaluation | None, Evaluation | None]:
+        """Return the cotangents of the parameters and of the windows of data."""
+        places = offsets_of(self.model.variables)
+
+        def product(document: ProductDocument | None) -> Evaluation | None:
+            if document is None:
+                return None
+            (names,) = document.cotangents
+            values = {}
+            for state, own in names.items():
+                start, size = places[state]
+                values[own] = w[start : start + size]
+            return document(u, p, t, forcing, values)
+
+        return product(self.by_parameters), product(self.by_data)
 
 
 @dataclass(frozen=True, eq=False)

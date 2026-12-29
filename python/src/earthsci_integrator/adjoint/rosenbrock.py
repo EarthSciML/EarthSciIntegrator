@@ -67,7 +67,7 @@ def transposed_solver(
     singular = jnp.where(jnp.all(usable), Unsolved.NONE, Unsolved.SINGULAR)
     nothing = Cotangents(
         jnp.zeros_like(u),
-        jnp.zeros_like(equations.p),
+        equations.wanted.none,
         jacobian.fault,
         first_unsolved(jacobian.fault, Unsolved.NONE, singular),
     )
@@ -165,7 +165,7 @@ class RosenbrockAdjoint:
             )
 
         none = stages.none(w)
-        start = none, none, stages.none(equations.p), matrix.fault, matrix.unsolved
+        start = none, none, stages.none(equations.wanted.none), matrix.fault, matrix.unsolved
         of_state, of_rhs, of_parameters, fault, unsolved = stages.backwards(stage, start)
         mu = stages.stacked(of_rhs)
         parts = [

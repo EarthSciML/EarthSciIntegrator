@@ -22,7 +22,8 @@ from ..host.checkpoints import Checkpoints, boundary_now, carry_from, kept_bound
 from ..host.driver import describe_failure
 from ..host.forcing import DeviceForcing
 from ..host.results import Checkpoint
-from ..operators.interface import no_document_fault
+from ..kernels.explicit import first_failed
+from ..operators.interface import InitialState, no_document_fault
 from ..parts import Parts, decisive_times
 from ..problem import RunSpec
 from ..program.carry import (
@@ -42,7 +43,8 @@ from ..program.status import ReturnCode
 from ..program.switching import Switching, Watch
 from ..schedule import StepOptions, walk
 from .carry import LeafStep, ReverseCarry, ReverseFunction, ReverseInputs
-from .equations import Cotangents, Unsolved
+from .data import DataGradient
+from .equations import Cotangents, Unsolved, Wanted
 from .nodes import build_reverse_root
 from .objective import adjoint_of
 from .steps import adjoint_method
@@ -206,7 +208,7 @@ def plan_spans(
 class Sweep:
     """The replay and the reverse program of a run, compiled when they are first needed."""
 
-    def __init__(self, spec: RunSpec, wants_p: bool) -> None:
+    def __init__(self, spec: RunSpec, wanted: Wanted) -> None:
         """Build both programs. This raises `UnsupportedError` for what has no adjoint here."""
         # An operator reads both as data, so its derivatives would leave out what they depend on.
         if spec.problem.kept is not None:
@@ -214,7 +216,7 @@ class Sweep:
         if spec.problem.handed:
             node = spec.problem.handed[0].node
             raise UnsupportedError("the adjoint of a plan with handed-on observeds", node)
-        self._spec = spec
+        self._spec, self.wanted = spec, wanted
         self.context = context = build_context(spec, for_adjoint=True)
         functional = adjoint_of(spec).functional
         gradient = None
@@ -225,11 +227,11 @@ class Sweep:
         self.output_gradient = gradient
         """That of the functional with respect to the state at an output time, or `None` for one
         over time."""
-        self.reverse = build_reverse_segment(build_reverse_root(context, wants_p), gradient)
+        self.reverse = build_reverse_segment(build_reverse_root(context, wanted), gradient)
         self.replay = build_segment(build_root(context))
         self._first_watch = first_watch(context)
         self._steps = tuple(
-            adjoint_method(node, context, context.positions(node), wants_p).kept(
+            adjoint_method(node, context, context.positions(node), wanted).kept(
                 jax.ShapeDtypeStruct((context.positions(node).size,), spec.problem.u0.dtype)
             )
             for node in walk(spec.config.schedule)
@@ -243,20 +245,58 @@ class Sweep:
         self.spans: list[Span] = []
         """Those of the last call of `run`."""
 
-    def run(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> Cotangents:
+    def run(
+        self,
+        clock: RunClock,
+        checkpoints: Sequence[Checkpoint],
+        initial_state: InitialState | None = None,
+    ) -> tuple[Cotangents, DataGradient]:
         """Return the gradient of the functional of a run, as arrays of the host.
 
         `clock` has the run's times with the steps of every leaf, and `checkpoints` are all of
-        the run's.
+        the run's. With `initial_state` the run started from what its equations gave, so the
+        derivatives by what they read include those through the initial state.
         """
         self.begin(clock, checkpoints)
         carry = self.cotangents(np.zeros(self.context.problem.u0.size))
+        of_data = DataGradient(self._spec, self.wanted.windows)
         try:
             for replayed in self.backwards():
                 carry = self.take_back(carry, replayed)
+                if replayed.span.first == 0 and initial_state is not None:
+                    carry = self._through(initial_state, carry, replayed)
+                if self.wanted.windows and replayed.span.first in self._forcing.rows:
+                    carry = self._data_taken(carry, self.epoch_of(replayed.span), of_data)
         finally:
             self._forcing.close()
-        return self.on_host(carry)
+        return self.on_host(carry), of_data
+
+    def _through(
+        self, initial_state: InitialState, carry: ReverseCarry, first: Replayed
+    ) -> ReverseCarry:
+        """Return the cotangents with those that the initial state takes to the inputs."""
+        own, count = carry.cotangents, self.wanted.count
+        t, forcing = jnp.float64(first.start.t), first.inputs.buffers
+        by_parameters, by_data = jax.jit(initial_state.vjp)(
+            jnp.asarray(first.start.u), jnp.asarray(first.start.p), t, forcing, own.u
+        )
+        p, fault = own.p, own.fault
+        if by_parameters is not None and self.wanted.parameters:
+            p = p.at[:count].add(by_parameters.value)
+            fault = first_failed(fault, by_parameters.fault)
+        if by_data is not None and self.wanted.windows:
+            p = p.at[count : count + self.wanted.size_of_data].add(by_data.value)
+            fault = first_failed(fault, by_data.fault)
+        return carry._replace(cotangents=own._replace(p=p, fault=fault))
+
+    def _data_taken(self, carry: ReverseCarry, epoch: int, of_data: DataGradient) -> ReverseCarry:
+        """Add the derivatives by the data to those by its records, after the steps of an epoch
+        are reversed, and return the cotangents with zeros in their place."""
+        own, count = carry.cotangents, self.wanted.count
+        now, following = np.split(np.asarray(own.p[count:]), 2)
+        of_data.add(epoch, now)
+        of_data.add(epoch + 1, following)
+        return carry._replace(cotangents=own._replace(p=own.p.at[count:].set(0.0)))
 
     def begin(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> None:
         """Divide a run into spans. A sweep serves one run."""
@@ -276,8 +316,8 @@ class Sweep:
 
     def cotangents(self, u: np.ndarray) -> ReverseCarry:
         """Return what `take_back` is given, for the cotangent `u` of the model state."""
-        zeros = jnp.zeros(self.context.problem.p.size)
-        own = Cotangents(jnp.asarray(u), zeros, no_document_fault(), jnp.int32(Unsolved.NONE))
+        nothing = no_document_fault(), jnp.int32(Unsolved.NONE)
+        own = Cotangents(jnp.asarray(u), self.wanted.none, *nothing)
         nowhere = LeafStep(jnp.int32(-1), jnp.float64(0.0), jnp.float64(0.0))
         carry = ReverseCarry(own, initial_cursors(self.context), nowhere)
         return _on_device(carry, self.context.options.device)
@@ -303,6 +343,10 @@ class Sweep:
             document = self.context.problem.documents[int(made.fault.document)]
             raise RunError(f"check {check} of document {document!r} failed in the adjoint")
         return made
+
+    def epoch_of(self, span: Span) -> int:
+        """Return the number of the epoch of the run's data that a span lies in."""
+        return int(np.searchsorted(self._forcing.rows, span.first, side="right")) - 1
 
     def _longest_span(self) -> int:
         """Return the macro steps of the longest span."""

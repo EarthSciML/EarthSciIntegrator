@@ -14,6 +14,7 @@ A mapping is keyed by the qualified name of a variable or parameter unless its
 description says otherwise, and must not be modified.
 """
 
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -590,6 +591,12 @@ def children(node: ScheduleNode) -> tuple[ScheduleNode, ...]:
             return (node.child,)
         case _:
             return ()
+
+
+def matches(pattern: str, name: str) -> bool:
+    """Return whether a name fits a pattern of `adjoint.wrt`, in which a `*` stands for any
+    characters."""
+    return re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), name, re.S) is not None
 
 
 def walk(node: ScheduleNode) -> Iterator[ScheduleNode]:

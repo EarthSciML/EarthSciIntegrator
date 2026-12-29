@@ -79,7 +79,7 @@ class SdirkAdjoint:
             )
 
         nothing = no_document_fault(), jnp.int32(Unsolved.NONE)
-        start = stages.none(w), stages.none(equations.p), *nothing
+        start = stages.none(w), stages.none(equations.wanted.none), *nothing
         if self.table.explicit_first_stage:
             after_first = [i for i in stages.used if i > 0]
             end = stage(0, stages.backwards(stage, start, after_first), implicit=False)

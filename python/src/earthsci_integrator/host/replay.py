@@ -84,6 +84,10 @@ class Spans:
         """Return the start of the run, from the problem's state and parameters by default."""
         return first_checkpoint(self._spec, self._context, u0, p)
 
+    def read_data_again(self) -> None:
+        """Have the next run read its data anew, for data that is not what it was."""
+        self._stepper.forget_data()
+
     def run(self, checkpoint: Checkpoint, macro_steps: int | None = None) -> ForwardRun:
         """Run from `checkpoint` over some macro steps, by default to the end of the run.
 

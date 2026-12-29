@@ -82,7 +82,7 @@ def _matched(made: Gradient, spec: RunSpec, case: Case) -> np.ndarray | None:
     """
     if made.p is None:
         return None
-    _, matched = differentiated(spec)
+    matched = differentiated(spec).parameters
     order = list(range(made.p.size))
     if case.parameters is not None:
         names = [name.rpartition(".")[2] for name in spec.problem.param_names]
