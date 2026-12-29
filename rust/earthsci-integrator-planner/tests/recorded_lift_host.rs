@@ -251,6 +251,13 @@ fn a_value_of_the_cells_with_a_parameter_that_a_node_sets_is_refused() {
     }
 }
 
+/// `system` with the equations `equations`, composed onto the column.
+fn compose(doc: &mut Value, system: &str, variables: Value, equations: Value) {
+    doc["models"][system] = json!({"variables": variables, "equations": equations});
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    coupling.push(json!({"type": "operator_compose", "systems": ["Column", system]}));
+}
+
 /// One change to the document and the run config, with the pointer and part
 /// of the message of its refusal.
 type Refusal = (
@@ -262,7 +269,38 @@ type Refusal = (
 
 #[test]
 fn what_crosses_the_lift_otherwise_is_refused() {
-    let cases: [Refusal; 9] = [
+    let cases: [Refusal; 12] = [
+        (
+            "operator-on-every-state",
+            |doc, _| {
+                let sink = times(json!(-0.1), json!("_var"));
+                compose(doc, "Sink", json!({}), json!([eq(d("_var"), sink)]));
+            },
+            "/model",
+            "Sink, composed onto the states of Column",
+        ),
+        (
+            "operator-on-one-state",
+            |doc, _| {
+                let state = json!({"a": {"type": "unknown", "shape": GRID, "default": 1.0}});
+                let sink = times(json!(-0.1), json!("a"));
+                compose(doc, "Sink", state, json!([eq(d("a"), sink)]));
+                let coupling = doc["coupling"].as_array_mut().unwrap();
+                coupling.last_mut().unwrap()["translate"] = json!({"Column.a": "Sink.a"});
+            },
+            "/model",
+            "the equation of Column.a",
+        ),
+        (
+            "start-of-a-cell",
+            |doc, _| {
+                let ic = json!({"op": "ic", "args": ["Column.b"]});
+                let equations = doc["models"]["Wind"]["equations"].as_array_mut();
+                equations.unwrap().push(eq(ic, json!(0.5)));
+            },
+            "/model",
+            "gives Column.b, a state of a lifted component, its start value",
+        ),
         (
             "root",
             |_, rc| {
