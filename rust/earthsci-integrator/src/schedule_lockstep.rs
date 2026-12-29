@@ -21,6 +21,11 @@ use super::*;
 use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "schedule_direct.rs"]
+mod direct;
+pub use direct::direct_served;
+pub(super) use direct::{direct_batch, BatchColumn};
+
 impl<T: Scalar> Exec<'_, '_, T> {
     /// The leaf (id and index) of each group of a grouped subcycle when
     /// its groups can run as lanes of lock-step batches (D232): under
@@ -166,6 +171,7 @@ pub(super) fn batch<'m, T: Scalar>(
     let mut runs: Vec<Option<LaneLeaf<'_, T>>> = (0..nl).map(|_| None).collect();
     let scope =
         |l: usize| crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone());
+    let mut factors = earthsci_integrator_solvers::ros_lanes::StaticLanes::default();
     let fail = |lane: &mut Lane, e: Error| {
         first_failed.fetch_min(lane.g, Ordering::Relaxed);
         lane.res = Some(Err(e));
@@ -265,6 +271,7 @@ pub(super) fn batch<'m, T: Scalar>(
             m,
             &mut HostLanes {
                 lanes: &mut runs,
+                factors: &mut factors,
                 scope: &scope,
             },
             &attempting,
@@ -311,10 +318,12 @@ fn with_own<T: Scalar, R>(
 
 /// Which lock-step batches serve a grouped subcycle: D232's, of groups
 /// whose children are one adaptive Rosenbrock leaf each, or D252's, of
-/// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes.
+/// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes,
+/// or the direct driver's, of the same groups.
 pub(super) enum Lockstep {
     Leaves(Vec<(String, usize)>),
     Nodes,
+    Direct { compact: bool },
 }
 
 /// Whether a lane of a lock-step batch of nodes (D252) can run `node`: a
@@ -587,9 +596,12 @@ pub(super) fn node_batch<'m, T: Scalar>(
                     };
                     let round = &mut rounds[k];
                     let alone = round.run_alone();
+                    let broken = round.kernel_broken();
                     let r = {
                         let _handed = crate::handed::StoreScope::enter(&mut lane.handed);
-                        if alone {
+                        if let Some(e) = broken {
+                            Err(Error::Run(e))
+                        } else if alone {
                             body()
                         } else {
                             round.run(body)

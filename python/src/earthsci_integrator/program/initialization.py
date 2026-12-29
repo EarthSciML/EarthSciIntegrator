@@ -6,9 +6,11 @@ rows are `BuildContext.algebraic_rows`, and the steps are those of a leaf.
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import jax.numpy as jnp
+import numpy as np
 
 from ..errors import ConfigError
 from ..kernels.newton import Stage
@@ -17,7 +19,7 @@ from ..schedule import CoupledNode, MacroStep, Picard, Relax
 from .bindings import as_index, bind_parameters
 from .carry import Carry, Interval, Local, SegmentInputs, with_kept_state
 from .context import BuildContext
-from .linearization import BLOCK_SOLVERS
+from .linearization import BLOCK_SOLVERS, initialization_derivative
 from .solve_attempts import Invocation, keeps_jacobian_through_subcycle
 from .status import ReturnCode, first_document_fault, first_fault
 
@@ -72,6 +74,16 @@ def check_coupled(node: CoupledNode, problem: Problem) -> None:
         for unknown, limits in problem.algebraic[name].bounds.items():
             if limits != (None, None):
                 raise refuse("unsupported_dae_bounds", f"the unknown {unknown!r} has a bound")
+    if solve.method.scale:
+        writes = [problem.operators[name].writes for name in solve.operators]
+        unknowns = {
+            state.name
+            for state in problem.layout.variables
+            if any(state.offset in positions for positions in writes)
+        }
+        for name in solve.method.scale:
+            if name not in unknowns:
+                raise refuse("name_wrong_kind", f"initialize.scale key {name!r} is not an unknown")
     if not solve.solved_with:
         return
     method = solve.method
@@ -117,7 +129,14 @@ def build_initialization(node: CoupledNode, context: BuildContext) -> Initializa
             one, nothing = jnp.float64(1.0), jnp.zeros(context.positions(solve).size)
             stage = Stage(nothing, 1.0, interval.t0, one, one, jnp.zeros_like)
             f = invocation.residual(carry.u, p, interval.t0, inputs.buffers)
-            solved = solved._replace(z=correct(f, stage, solved.z))
+            formed = initialization_derivative(solve, context, invocation.operators)
+            linear = formed.at_step(
+                lambda z: carry.u.at[unknowns].set(z.astype(carry.u.dtype)),
+                p,
+                inputs.stage_forcing,
+            )
+            linear = replace(linear, algebraic=np.ones(nothing.size, dtype=bool))
+            solved = solved._replace(z=correct(f, linear, stage, solved.z))
         where: dict[str, Any] = {
             "node": node_number,
             "macro_index": carry.clock.macro_index,

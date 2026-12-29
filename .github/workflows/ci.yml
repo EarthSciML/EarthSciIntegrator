@@ -146,6 +146,11 @@ jobs:
         run: |
           julia --project=julia/EarthSciIntegrator.jl -e '
             using Pkg
+            # Defer Pkg.add precompilation to Pkg.test, which builds
+            # EarthSciAST again with the test environment and flags.
+            withenv("JULIA_PKG_PRECOMPILE_AUTO" => "0") do
+                include("tools/julia-ast.jl")
+            end
             @info "Julia runner CPU" Sys.CPU_NAME
             if ENV["JULIA_CI_REGISTRY"] == "cached"
                 @info "Resolving against the registry from the matching main CI depot"
@@ -198,6 +203,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - name: Validate the Rust API examples manifest
+        run: cargo metadata --manifest-path docs/api/examples/rust/Cargo.toml --no-deps --format-version 1 > /dev/null
       # rustfmt and clippy run in lint.yml, on a pinned toolchain.
       - name: Check that the planner and earthsci-ast share jsonschema
         run: |
@@ -211,7 +218,7 @@ jobs:
           EARTHSCI_RESULTS_DIR: ${{ github.workspace }}/rust-results
           EARTHSCI_M2_RESULTS_DIR: ${{ github.workspace }}/rust-m2-results
       - name: Planned Zarr streams
-        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features zarr-output --test zarr_output --test lifted_host_runtime
       - name: Planned Zarr streams require the native feature
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --no-default-features --test zarr_output
       # D248: plans with grouped subcycles (one in lock-step batches) run
@@ -350,6 +357,24 @@ jobs:
       # from its latest release.
       - &python-install
         run: pip install -r python/requirements-plan.txt -e "./python[plan,test,dev]"
+      # Keep separate archives for each test shard and the conformance suites.
+      # Only trusted main pushes publish executable cache entries.
+      - &jax-configure
+        name: Configure JAX compilation cache
+        id: jax
+        run: |
+          echo "JAX_COMPILATION_CACHE_DIR=$RUNNER_TEMP/jax-cache" >> "$GITHUB_ENV"
+          echo "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0.1" >> "$GITHUB_ENV"
+          # Start a new archive each month to retire obsolete programs.
+          version=$(python -c 'import jaxlib; print(jaxlib.__version__)')
+          echo "prefix=jax-cpu-${{ github.job }}-${{ strategy.job-index }}-$RUNNER_ARCH-$version-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
+      - &jax-restore
+        uses: actions/cache/restore@v6
+        id: jax-cache
+        with:
+          path: ${{ runner.temp }}/jax-cache
+          key: ${{ steps.jax.outputs.prefix }}${{ hashFiles('python/**/*.py') }}
+          restore-keys: ${{ steps.jax.outputs.prefix }}
       - &planner-download
         uses: actions/download-artifact@v8
         with:
@@ -364,12 +389,24 @@ jobs:
       - name: Tests
         run: |
           files=$(python tests/shards.py files "$PART_INDEX" "$PART_COUNT")
-          python -m pytest -q -n auto --durations=20 $files
+          # Measure scaling without competing workers. Exit 5 means this
+          # shard has no timing tests. Still run the rest after a failure.
+          timing_status=0
+          python -m pytest -q -m solver_timing $files || timing_status=$?
+          if [ "$timing_status" -eq 5 ]; then timing_status=0; fi
+          python -m pytest -q -n auto -m "not solver_timing" --durations=20 $files
+          exit "$timing_status"
         working-directory: python
         env:
           EARTHSCI_SKIPS_FAIL: "1"
           PART_INDEX: ${{ strategy.job-index }}
           PART_COUNT: ${{ strategy.job-total }}
+      - &jax-save
+        uses: actions/cache/save@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.jax-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/jax-cache
+          key: ${{ steps.jax-cache.outputs.cache-primary-key }}
 
   python:
     needs: planner
@@ -381,6 +418,8 @@ jobs:
       - uses: actions/checkout@v7
       - *python-setup
       - *python-install
+      - *jax-configure
+      - *jax-restore
       - run: ruff check . && ruff format --check .
       - run: mypy src
         working-directory: python
@@ -410,6 +449,7 @@ jobs:
           python -m earthsci_integrator.conformance run --suite output --plans python-output-plans --out python-output-results
           python -m earthsci_integrator.conformance check --suite output --plans python-output-plans --out python-output-results
           python tests/conformance/validate_schemas.py --results python-output-results
+      - *jax-save
       - name: Upload conformance result files
         if: always()
         uses: actions/upload-artifact@v7

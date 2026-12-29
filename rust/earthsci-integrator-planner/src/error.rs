@@ -14,6 +14,7 @@ pub mod codes {
     pub const UNSUPPORTED_FORCING_ADJOINT: &str = "unsupported_forcing_adjoint";
     pub const UNSUPPORTED_IC_ADJOINT: &str = "unsupported_ic_adjoint";
     pub const UNSUPPORTED_INDEX_SET: &str = "unsupported_index_set";
+    pub const UNSUPPORTED_INITIALIZATION: &str = "unsupported_initialization";
     pub const UNSUPPORTED_MAP_PARAMETER_TARGET: &str = "unsupported_map_parameter_target";
     pub const MAP_PARAMETER_TARGET_INVALID: &str = "map_parameter_target_invalid";
     pub const UNSUPPORTED_MAP_ADJOINT: &str = "unsupported_map_adjoint";
@@ -82,6 +83,7 @@ pub mod codes {
     pub const SOLVE_BOUNDS_SIGN: &str = "solve_bounds_sign";
     pub const SOLVE_SCALE_INVALID: &str = "solve_scale_invalid";
     pub const SOLVE_CHORD_INVALID: &str = "solve_chord_invalid";
+    pub const ABSTOL_INVALID: &str = "abstol_invalid";
     pub const SOLVE_RELAX_INVALID: &str = "solve_relax_invalid";
     pub const OPERATOR_MIXES_KINDS: &str = "operator_mixes_kinds";
     pub const OPERATOR_KIND_MISMATCH: &str = "operator_kind_mismatch";
@@ -120,6 +122,7 @@ pub mod codes {
         UNSUPPORTED_FORCING,
         UNSUPPORTED_FORCING_ADJOINT,
         UNSUPPORTED_INDEX_SET,
+        UNSUPPORTED_INITIALIZATION,
         UNSUPPORTED_MAP_PARAMETER_TARGET,
         MAP_PARAMETER_TARGET_INVALID,
         UNSUPPORTED_MAP_ADJOINT,
@@ -183,6 +186,7 @@ pub mod codes {
         SOLVE_BOUNDS_SIGN,
         SOLVE_SCALE_INVALID,
         SOLVE_CHORD_INVALID,
+        ABSTOL_INVALID,
         SOLVE_RELAX_INVALID,
         OPERATOR_MIXES_KINDS,
         OPERATOR_KIND_MISMATCH,

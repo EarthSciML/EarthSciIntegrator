@@ -2203,7 +2203,8 @@ mod lowered {
         let t0 = spec.tspan.0;
         // A fresh start at t0: restart files, the one case that overwrites
         // its own streams (D198), are refused before this.
-        let mut streams = crate::output::Streams::open(output, &spec.problem.variables, t0, false)?;
+        let places = crate::output::places(&spec.problem.variables);
+        let mut streams = crate::output::Streams::open(output, &places, t0, false)?;
         streams.sample(t0, u0)?;
         let mut outputs = vec![(t0, u0.to_vec())];
         let pb = prog.params(p).map_err(Error::Run)?;

@@ -199,6 +199,7 @@ def test_the_program_does_not_grow_with_the_cells(spec, rng):
 
 
 @specs
+@pytest.mark.solver_timing
 def test_the_time_grows_as_the_cells_do(spec, rng):
     def time_of(cells):
         layout = layout_of(spec, cells, rng)

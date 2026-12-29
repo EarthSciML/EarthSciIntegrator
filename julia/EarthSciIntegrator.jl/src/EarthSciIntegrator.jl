@@ -31,6 +31,7 @@ module EarthSciIntegrator
 
 using JSON
 using LinearAlgebra: dot
+using DataStructures: SortedDict
 using OrderedCollections: OrderedDict
 using Serialization: serialize, deserialize
 using SHA: sha256
@@ -98,6 +99,7 @@ include("operators.jl")
 include("toys.jl")
 include("tableaus.jl")
 include("control.jl")
+include("kept_steps.jl")
 include("erk.jl")
 include("static_block.jl")
 include("linsolve.jl")
@@ -105,6 +107,7 @@ include("sparse_block.jl")
 include("rosenbrock.jl")
 include("sdirk.jl")
 include("schedule.jl")
+include("named_abstol.jl")
 include("profile.jl")
 include("parameter_scope.jl")
 include("switching.jl")
@@ -139,6 +142,7 @@ include("planner/time.jl")
 include("planner/output.jl")
 include("planner/schedule_plan.jl")
 include("planner/groups.jl")
+include("planner/abstol.jl")
 include("planner/held.jl")
 include("planner/locate.jl")
 include("planner/outputs.jl")
@@ -161,7 +165,10 @@ include("sensitivities.jl")
 include("split_explicit.jl")
 include("scope.jl")
 include("algebraic_runtime.jl")
+include("trials.jl")
 include("group_runtime.jl")
+include("group_lanes.jl")
+include("group_trials.jl")
 include("handed_runtime.jl")
 include("serve.jl")
 

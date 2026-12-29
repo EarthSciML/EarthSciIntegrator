@@ -311,6 +311,28 @@ fn serve_evaluates_kept_values_once_per_change() {
 }
 
 #[test]
+fn kept_values_refresh_recency_on_a_hit() {
+    let lp = array_parameter_plan("recency");
+    let timeline = lp.timeline.clone();
+    let mut server = Server::new(lp).unwrap();
+    let mut run = |a: f64| {
+        let values = json!({"Box.a": a});
+        let values = values.as_object().unwrap();
+        let (mut u, mut p) = server.initial(values).unwrap();
+        server.apply(values, &mut u, &mut p).unwrap();
+        server.run(&u, &p).unwrap();
+        timeline.kept_evaluations().unwrap()
+    };
+    for a in [0.1, 0.2, 0.3, 0.4] {
+        run(a);
+    }
+    let before = run(0.1);
+    assert_eq!(run(0.6), before + 1);
+    assert_eq!(run(0.1), before + 1);
+    assert_eq!(run(0.2), before + 2);
+}
+
+#[test]
 fn kept_array_setters_publish_buffers_with_their_versions() {
     let lp = array_parameter_plan("array_setters");
     let timeline = lp.timeline.clone();

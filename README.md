@@ -76,13 +76,20 @@ programs run in CI.
 
 ## Building and testing
 
+**Development dependency.** The Rust and Julia lane optimizations need an
+unreleased EarthSciAST revision. Run the commands below from this checkout.
+Julia 1.10 needs the helper because it ignores `[sources]`. Cargo workspace
+patches and Julia project sources do not propagate to downstream packages.
+Before publishing, replace both Git pins with a matching release that includes
+EarthSciAST #1266 and #1277, then rerun planner conformance.
+
 ```sh
 # Conformance tier 0: schemas and fixtures
-pip install "jsonschema>=4.18" "earthsci-ast"
+pip install "jsonschema>=4.18" "earthsci-ast==0.23.0"
 python tests/conformance/validate_schemas.py --require-esm
 
 # Julia (1.10+)
-julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; Pkg.test()'
+julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; include("tools/julia-ast.jl"); Pkg.test()'
 
 # Rust
 cargo test --manifest-path rust/Cargo.toml --workspace

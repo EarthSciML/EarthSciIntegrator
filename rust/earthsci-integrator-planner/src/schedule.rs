@@ -121,7 +121,7 @@ fn names(v: Option<&Value>) -> Vec<String> {
 }
 
 /// Builds the node tree of a written schedule.
-fn parse(v: &Value, path: String, pointer: String, generated: bool) -> Node {
+pub(crate) fn parse(v: &Value, path: String, pointer: String, generated: bool) -> Node {
     let value = v.as_object().cloned().unwrap_or_default();
     let given_id = value.get("id").and_then(Value::as_str).map(str::to_string);
     let child = |key: &str, sub: String| {
@@ -291,6 +291,8 @@ fn is_path_form(id: &str) -> bool {
 
 /// What the schedule checks need besides the tree.
 pub struct CheckContext<'a> {
+    /// Sources of maps between recorded lift sides (§7.8), absent from either side's operators.
+    pub crossing_sources: &'a BTreeSet<String>,
     pub rc: &'a RunConfig,
     pub info: &'a ModelInfo,
     pub ops: &'a BTreeMap<String, Operator>,
@@ -334,7 +336,9 @@ pub fn check(root: &Node, cx: &CheckContext) -> Result<()> {
     rule_24(root, cx)?;
     check_increments(root, &[], cx)?;
     // Rule 23's structural checks (D196), right after rule 21's.
-    crate::groups::check(root, cx.info, cx.ops, cx.maps)
+    crate::groups::check(root, cx.info, cx.ops, cx.maps)?;
+    // Rule 25: the shapes of named absolute tolerances.
+    crate::abstol::check(root, cx.ops, cx.info)
 }
 
 /// Bindings are scoped to one invocation of the enclosing sequence.
@@ -659,7 +663,8 @@ fn node_durations(n: &Node, info: &ModelInfo) -> Result<()> {
 /// Rule 2 for the names §5.1.3 has not checked, in §7.1's order: the
 /// operators' `bind_dt` keys; the parameter-name durations outside the
 /// schedule; per node in tree order its durations, `bind_dt` keys,
-/// per-variable `control.abstol` keys and `domain.nonnegative` entries; then
+/// per-variable `control.abstol` keys, the names `control.abstol` gives and
+/// `domain.nonnegative` entries; then
 /// the `precision` keys.
 ///
 /// SPEC FINDING (§7.1 rule 2 item 3): the order of one node's several
@@ -719,6 +724,9 @@ fn rule_2(root: &Node, cx: &CheckContext) -> Result<()> {
             for k in keys {
                 must_be_state(k, ptr(&ptr(&control, "abstol"), k), info)?;
             }
+        }
+        if matches!(n.kind, Kind::Leaf { .. }) {
+            crate::abstol::check_names(n, info)?;
         }
         if let Some(Value::Array(nn)) = n.value.get("domain").and_then(|d| d.get("nonnegative")) {
             let at = ptr(&n.key_ptr("domain"), "nonnegative");
@@ -1365,27 +1373,32 @@ fn imex_ops(n: &Node) -> Vec<(String, String)> {
     out
 }
 
+/// Non-map operators referenced directly by this node.
+pub(crate) fn named_ops(n: &Node) -> Vec<(String, String)> {
+    let mut named: Vec<(String, String)> = Vec::new();
+    if let Kind::Leaf { ops, .. } = &n.kind {
+        named.extend(
+            ops.iter()
+                .enumerate()
+                .map(|(i, o)| (o.clone(), n.op_ptr(i))),
+        );
+    }
+    if matches!(n.kind, Kind::Solve) {
+        named.push((crate::algebraic::solve_op(n), n.key_ptr("solve")));
+    }
+    named.extend(split_ops(n));
+    named.extend(frozen_ops(n));
+    named.extend(imex_ops(n));
+    named
+}
+
 /// Rule 3 (spec/plan.md §7.1): every operator the schedule names is defined
 /// or an existing default operator; per node in tree order, its `leaf` or
 /// `coupled` list, then its `frozen` entries, then its `imex` entries. Rule 6
 /// then checks only partitions whose operators are defined.
 fn rule_3(root: &Node, cx: &CheckContext) -> Result<()> {
     for n in root.preorder() {
-        let mut named: Vec<(String, String)> = Vec::new();
-        if let Kind::Leaf { ops, .. } = &n.kind {
-            named.extend(
-                ops.iter()
-                    .enumerate()
-                    .map(|(i, o)| (o.clone(), n.op_ptr(i))),
-            );
-        }
-        if matches!(n.kind, Kind::Solve) {
-            named.push((crate::algebraic::solve_op(n), n.key_ptr("solve")));
-        }
-        named.extend(split_ops(n));
-        named.extend(frozen_ops(n));
-        named.extend(imex_ops(n));
-        for (op, at) in named {
+        for (op, at) in named_ops(n) {
             if cx.maps.contains_key(&op) {
                 return Err(refuse(
                     codes::OPERATOR_KIND_MISMATCH,
@@ -1974,11 +1987,22 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
                 .into_iter()
                 .find(is_discrete)
         })
-        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
-    let Some(p) = discrete else {
-        return Ok(());
-    };
-    let hit = cx.rc.at("/step/hit");
+        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete))
+        .or_else(|| {
+            crate::derived::forcing_of(cx.info, cx.crossing_sources)
+                .into_iter()
+                .find(is_discrete)
+        });
+    match discrete {
+        Some(p) => require_refresh_hit(cx.rc, &p),
+        None => Ok(()),
+    }
+}
+
+/// `step.hit` names `forcing_refresh`, as the time-varying data-fed parameter
+/// `p` requires.
+fn require_refresh_hit(rc: &RunConfig, p: &str) -> Result<()> {
+    let hit = rc.at("/step/hit");
     if hit
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|h| h == "forcing_refresh"))
@@ -2355,6 +2379,9 @@ pub fn write(
                 "abstol".into(),
                 control_in.get("abstol").cloned().unwrap_or(json!(0.000001)),
             );
+            if let Some(d) = crate::abstol::dims(n, ops, info) {
+                control.insert("abstol_dims".into(), d);
+            }
             control.insert("dt_scope".into(), json!(s.dt_scope));
             if n.dt_given() {
                 if let Some(m) = control_in.get("maxiters") {
@@ -2538,6 +2565,9 @@ pub fn write(
                     "reltol": tol.get("reltol").cloned().unwrap_or(json!(0.001)),
                     "abstol": tol.get("abstol").cloned().unwrap_or(json!(0.000001)),
                 });
+                if let Some(d) = crate::abstol::dims(n, ops, info) {
+                    t["abstol_dims"] = d;
+                }
                 // D209: its trial-held observeds, as given.
                 if let Some(h) = tol.get("hold") {
                     t["hold"] = h.clone();
@@ -2553,6 +2583,11 @@ pub fn write(
                 }
                 if let Some(reuse) = tol.get("reuse_jacobian") {
                     t["reuse_jacobian"] = reuse.clone();
+                }
+                // The first pair's size, in seconds (spec/run-config.md §4.8).
+                if let Some(f) = tol.get("first_step") {
+                    let at = ptr(&n.key_ptr("tolerance"), "first_step");
+                    t["first_step"] = json!(dur(f, at)?);
                 }
                 out.insert("tolerance".into(), t);
             }

@@ -1,0 +1,66 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "../../../toys/scaled_decay.esm",
+  "description": "Each level's leaf inside a subcycle grouped by level: the leaf reads Box.tol at its level.",
+  "operators": {
+    "plain": {
+      "select": {
+        "variables": "Box.y"
+      }
+    },
+    "scaled": {
+      "select": {
+        "variables": "Box.x"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.5
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "id": "plain_groups",
+        "subcycle": {
+          "id": "plain_leaf",
+          "leaf": "plain",
+          "alg": "Rosenbrock23",
+          "control": {
+            "reltol": 0.001,
+            "abstol": 0.001,
+            "dt_scope": "global"
+          }
+        },
+        "group": [
+          "lev"
+        ],
+        "limits": [
+          {
+            "max": 0.25
+          }
+        ]
+      },
+      {
+        "id": "scaled_groups",
+        "subcycle": {
+          "id": "scaled_leaf",
+          "leaf": "scaled",
+          "alg": "Rosenbrock23",
+          "control": {
+            "reltol": 0.001,
+            "abstol": "Box.tol",
+            "dt_scope": "global"
+          }
+        },
+        "group": [
+          "lev"
+        ],
+        "limits": [
+          {
+            "max": 0.25
+          }
+        ]
+      }
+    ]
+  }
+}
