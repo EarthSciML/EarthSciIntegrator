@@ -2008,14 +2008,28 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
                 .into_iter()
                 .find(is_discrete)
         })
-        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete))
-        .or_else(|| {
-            crate::derived::forcing_of(cx.info, cx.crossing_sources)
-                .into_iter()
-                .find(is_discrete)
-        });
+        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
     match discrete {
         Some(p) => require_refresh_hit(cx.rc, &p),
+        None => crossing_refresh_hit(cx.rc, cx.info, cx.crossing_sources),
+    }
+}
+
+/// [`forcing_refresh_hit`] of what one side hands to the other, whose
+/// sources are `sources`.
+pub(crate) fn crossing_refresh_hit(
+    rc: &RunConfig,
+    info: &ModelInfo,
+    sources: &BTreeSet<String>,
+) -> Result<()> {
+    let of = crate::derived::forcing_of(info, sources);
+    let is_discrete = |p: &&String| {
+        info.data_fed
+            .get(*p)
+            .is_some_and(|d| d.cadence == "discrete")
+    };
+    match of.iter().find(is_discrete) {
+        Some(p) => require_refresh_hit(rc, p),
         None => Ok(()),
     }
 }
