@@ -7,7 +7,9 @@
 use earthsci_integrator::leaf::stop_rule;
 use earthsci_integrator::planned::{load_plan, CellScope};
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::{ForwardRun, GroupRun, RunSpec, SNode};
+use earthsci_integrator::schedule::{
+    direct_served, ForwardRun, GroupRun, NodeRounds, RunSpec, SNode, DEFAULT_MIN_LOCKSTEP_LANES,
+};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options, PlanError};
@@ -858,9 +860,44 @@ fn groups_as_lanes_match_groups_alone() {
     );
 }
 
+/// Held by a test that turns the process-wide profile on.
+static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The counts of the solves inside the subcycle `group` that a run of `spec`
+/// on one thread adds to the profile, by path and field.
+fn solve_counts(spec: &RunSpec<f64>, group: &str) -> std::collections::BTreeMap<String, u64> {
+    let _profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = || {
+        let mut all = std::collections::BTreeMap::new();
+        for row in profile::report()["solves"].as_array().unwrap() {
+            let path = row["path"].as_str().unwrap();
+            if path.split('/').any(|id| id == group) {
+                for (field, v) in row.as_object().unwrap() {
+                    // How many the kernel served is what differs between runs.
+                    if let Some(v) = v.as_u64().filter(|_| field != "kernel_solves") {
+                        *all.entry(format!("{path} {field}")).or_insert(0) += v;
+                    }
+                }
+            }
+        }
+        all
+    };
+    spec.set_threads(1);
+    let enabled = profile::enabled();
+    profile::set_enabled(true);
+    let before = counts();
+    let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+    let after = counts();
+    profile::set_enabled(enabled);
+    run.unwrap_or_else(|e| panic!("{group}: {e}"));
+    after
+        .into_iter()
+        .map(|(k, v)| (k.clone(), v - before.get(&k).unwrap_or(&0)))
+        .collect()
+}
+
 /// Reuse the loaded plan while varying its run-time executor settings.
 fn check_lockstep_variants(spec: &RunSpec<f64>, alone: &ForwardRun<f64>, case: &str, group: &str) {
-    static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let u0 = spec.u0();
     let path = format!("{}/{group}", spec.schedule.root.id());
     // Each fixture has a distinct group id, so concurrent runs of other
@@ -887,9 +924,7 @@ fn check_lockstep_variants(spec: &RunSpec<f64>, alone: &ForwardRun<f64>, case: &
         (1, 8, Some(2)),
         (16, 64, Some(2)),
     ] {
-        if let Some(n) = min {
-            spec.set_min_lockstep_lanes(n);
-        }
+        spec.set_min_lockstep_lanes(min.unwrap_or(DEFAULT_MIN_LOCKSTEP_LANES));
         spec.set_threads(threads);
         spec.set_lanes(lanes);
         let what = format!("{case}, {lanes} lanes, {threads} threads, minimum {min:?}");
@@ -1189,7 +1224,8 @@ fn lockstep_lanes_match_groups_alone() {
     let mut rodas3 = pi.clone();
     rodas3["dt0"] = json!(0.6);
     let max = json!({"max": 1.5});
-    let own = json!({"name": "lim", "expr": {"op": "/", "args": [40, "Box.r"]}});
+    // Keep different start times but limit the fastest group to 60 substeps.
+    let own = json!({"name": "lim", "expr": {"op": "/", "args": [4000, "Box.r"]}});
     let cases = [
         ("kpp_max", "KPP_Rodas3", kpp.clone(), max.clone()),
         ("kpp_own", "KPP_Rodas3", kpp, own.clone()),
@@ -1519,7 +1555,7 @@ fn node_inputs(test: &str, n: usize, solve: Value, wrap: impl Fn(Value) -> Value
             ],
             "guesses": {"E": "E0"}
         }},
-        "solver": {"time_span": {"start": 0, "end": 2}}
+        "solver": {"time_span": {"start": 0, "end": 0.2}}
     });
     let child = json!({"sequence": [
         {"id": "take", "map": "take"},
@@ -1535,7 +1571,8 @@ fn node_inputs(test: &str, n: usize, solve: Value, wrap: impl Fn(Value) -> Value
             "salt": {"select": {"variables": "Salt.E"}},
             "take": {"map": {"Salt.T": "Salt.T_taken"}}
         },
-        "step": {"dt": 1},
+        // Two steps with 1 to 10 substeps per group (limit 0.3 / r).
+        "step": {"dt": 0.1},
         "schedule": {"sequence": [{
             "id": test,
             "subcycle": wrap(child),
@@ -1597,6 +1634,64 @@ fn relax_solve(maxiter: usize) -> Value {
         "warm_start": "previous"})
 }
 
+#[test]
+fn lifted_direct_uses_each_columns_initial_guesses() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::lifted::{load_lifted_plan_files, LiftedSpec};
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut solve = relax_solve(80);
+    solve["warm_start"] = json!("initial");
+    let path = node_inputs("lifted_salts", 8, solve, |v| v);
+    let host = json!({
+        "esm": "2.6.0", "metadata": {"name": "Host"},
+        "index_sets": {"x": {"kind":"interval", "size": 4},
+            "cell": {"kind":"interval", "size": 8}, "salt": {"kind":"interval", "size": 2}},
+        "models": {"Salt": {"ref":"./model.esm", "model":"Salt", "lift_over":["x"]}}
+    });
+    std::fs::write(path.with_file_name("host.esm"), host.to_string()).unwrap();
+    let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    rc["model"] = json!("host.esm");
+    rc["esm_integrator"] = json!("0.2.0");
+    rc["lifts"] = json!("recorded");
+    rc["time"] = json!({"start":0,"duration":1});
+    rc["step"]["dt"] = json!(1);
+    std::fs::write(&path, rc.to_string()).unwrap();
+    let files = plan(&path, &Options::default(), &AstDiffBands)
+        .unwrap()
+        .files()
+        .unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&[1.0])).unwrap();
+    assert_eq!(spec.spec.bounds.len(), 2, "one outer step");
+    for c in 0..spec.cells() {
+        let values = json!({"Salt.E": vec![[0.1 * c as f64; 2]; 8]});
+        spec.set(c, values.as_object().unwrap()).unwrap();
+    }
+    spec.spec.set_lanes(8);
+    spec.spec.set_min_lockstep_lanes(2);
+    let bits = |s: &LiftedSpec<f64>| {
+        s.forward()
+            .unwrap()
+            .outputs
+            .last()
+            .unwrap()
+            .1
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    };
+    spec.spec.set_node_rounds(NodeRounds::Off);
+    let want = bits(&spec);
+    assert!(want.as_chunks::<4>().0.iter().any(|v| v[0] != v[1]));
+    spec.spec.set_node_rounds(NodeRounds::Direct);
+    for chunk in [1, 2, 4] {
+        spec.set_chunk(chunk);
+        let before = direct_served();
+        assert_eq!(bits(&spec), want);
+        assert!(direct_served() > before);
+    }
+}
+
 /// The salt boxes' solve by Newton's method.
 fn newton_solve() -> Value {
     json!({"id": "salt_solve", "solve": "salt", "unknowns": ["Salt.E"],
@@ -1612,6 +1707,8 @@ fn newton_solve() -> Value {
 /// and the groups do share calls.
 #[test]
 fn lockstep_nodes_match_groups_alone() {
+    // The direct driver reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     use std::sync::atomic::Ordering::Relaxed;
     let same = |c: Value| c;
     let subcycled = |mut c: Value| {
@@ -1630,6 +1727,7 @@ fn lockstep_nodes_match_groups_alone() {
         ("relax_invariant", relax_solve(80), &same, false),
         ("newton_invariant", newton_solve(), &same, false),
     ];
+    let mut relax_taken = 0;
     for (case, solve, wrap, after) in cases {
         let group = format!("nodes_{case}");
         let path = node_inputs(&group, 20, solve, wrap);
@@ -1693,10 +1791,52 @@ fn lockstep_nodes_match_groups_alone() {
         assert_eq!(grouped_subcycles(&spec.schedule.root).len(), 1, "{case}");
         let case_served = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed);
         spec.set_lockstep_nodes(true);
+        let kernel = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
         check_lockstep_variants(&spec, &alone, case, &group);
+        let made = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) - kernel;
+        eprintln!("{case}: {made} solves' passes made by the kernel");
+        if case.starts_with("relax") {
+            assert!(made > 0, "{case}: the lanes' kernel made no solve's passes");
+        }
         let n = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) - case_served;
         eprintln!("{case}: {n} evaluations served by node rounds");
         assert!(n > 0, "{case}: no node round served an evaluation");
+        spec.set_node_rounds(NodeRounds::Off);
+        let own = solve_counts(&spec, &group);
+        assert!(own.values().any(|&n| n > 0), "{case}: no solve counted");
+        for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+            spec.set_node_rounds(rounds);
+            spec.set_lanes(64);
+            spec.set_min_lockstep_lanes(2);
+            let before = direct_served();
+            let counts = solve_counts(&spec, &group);
+            assert_eq!(own, counts, "{case}, {rounds:?}: the solves' counts");
+            let taken = direct_served() - before;
+            if case == "relax" {
+                relax_taken = taken;
+            } else if case == "relax_invariant" {
+                // A solve takes its invariant observeds, and its first
+                // evaluation as well, which reads them.
+                let solves: u64 = (own.iter())
+                    .filter(|(field, _)| field.ends_with(" invocations"))
+                    .map(|(_, n)| n)
+                    .sum();
+                assert_eq!(taken, relax_taken + solves as usize, "{rounds:?}");
+            }
+            let before = direct_served();
+            let kernel = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
+            check_lockstep_variants(&spec, &alone, &format!("{case}, {rounds:?}"), &group);
+            let made = earthsci_integrator::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) - kernel;
+            assert_eq!(
+                made > 0,
+                case.starts_with("relax"),
+                "{case}, {rounds:?}: solves whose passes the lanes share"
+            );
+            assert!(
+                direct_served() > before,
+                "{case}, {rounds:?}: no node took a value from a shared call"
+            );
+        }
     }
     assert!(
         earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) > served,
@@ -1708,6 +1848,302 @@ fn lockstep_nodes_match_groups_alone() {
     );
 }
 
+/// The columns of a lifted run whose groups the direct driver takes in one
+/// batch have the bits of each column run alone with every group alone, the
+/// columns' parameters and run-time arrays unlike. Lanes of several columns
+/// share calls: a call holds more lanes than a column has groups. So has a
+/// relaxation over the whole column, without a grouped subcycle, whose passes
+/// the columns make together. With the finished lanes masked, every call is as
+/// wide as the batch, though the columns take unlike numbers of passes. A
+/// shared call that fails is an error of the run.
+#[test]
+fn groups_of_several_columns_share_calls() {
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    use earthsci_integrator::lanes::{COLUMN_BUFFER_OBSERVER, GROUP_CALL_OBSERVER};
+    use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
+    thread_local! {
+        static BUFFERS: std::cell::RefCell<std::collections::BTreeSet<(String, bool)>> =
+            const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+        static WIDTHS: std::cell::RefCell<std::collections::BTreeSet<usize>> =
+            const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    const X: usize = 4;
+    const N: usize = 12;
+    for (case, solve) in [
+        ("relax", relax_solve(80)),
+        ("owned", relax_solve(80)),
+        ("newton", newton_solve()),
+        ("whole", relax_solve(80)),
+    ] {
+        let path = node_inputs(&format!("columns_{case}"), N, solve, |c| c);
+        let dir = path.parent().unwrap();
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+        };
+        let mut column = read("model.esm");
+        let vars = &mut column["models"]["Salt"]["variables"];
+        // A scalar beside the arrays: the total's inflow, scaled.
+        vars["gain"] = json!({"type": "parameter", "default": 1.0});
+        // An array with the same values in every column, summed over with a
+        // state, so that the lanes of a call read one buffer of it.
+        vars["w"] = json!({"type": "parameter", "shape": ["salt"], "default": [0.25, 0.75]});
+        let by_x = |v: &Value, f: &dyn Fn(usize, f64) -> f64| -> Value {
+            fn each(v: &Value, f: &dyn Fn(f64) -> f64) -> Value {
+                match v {
+                    Value::Array(a) => a.iter().map(|v| each(v, f)).collect(),
+                    v => json!(f(v.as_f64().unwrap())),
+                }
+            }
+            (0..X).map(|x| each(v, &|v| f(x, v))).collect()
+        };
+        let mut surface = json!({"gain": {"type": "parameter", "shape": ["x"],
+            "default": (0..X).map(|x| 1.0 + 0.1 * x as f64).collect::<Vec<_>>()},
+            "w": {"type": "parameter", "shape": ["x", "salt"], "default": vec![[0.25, 0.75]; X]}});
+        for (name, shape) in [
+            ("Tin", json!(["x", "cell", "salt"])),
+            ("r", json!(["x", "cell"])),
+        ] {
+            let f: &dyn Fn(usize, f64) -> f64 = if name == "r" {
+                &|x, v| v * (1.0 + 0.2 * x as f64)
+            } else {
+                &|x, v| v + 0.3 * x as f64
+            };
+            surface[name] = json!({"type": "parameter", "shape": shape,
+                "default": by_x(&vars[name]["default"], f)});
+        }
+        if case == "owned" {
+            vars["next_gain"] = json!({"type": "unknown"});
+            column["models"]["Salt"]["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"lhs": "next_gain", "rhs": {"op": "*", "args": ["gain", 0.99]}}));
+        }
+        let flow = &mut column["models"]["Salt"]["equations"][0]["rhs"]["expr"];
+        *flow = json!({"op": "*", "args": ["gain", flow.take()]});
+        let taken = &mut column["models"]["Salt"]["equations"][1]["rhs"]["expr"];
+        let index = |args: Value| json!({"op": "index", "args": args});
+        *taken = json!({"op": "-", "args": [taken.take(), {"op": "*", "args": [0.01, {"op": "faq",
+            "args": [], "output_idx": [], "ranges": {"k": {"from": "salt"}},
+            "expr": {"op": "*", "args": [index(json!(["w", "k"])), index(json!(["T", "i", "k"]))]}}]}]});
+        column.as_object_mut().unwrap().remove("solver");
+        let mut sets = column["index_sets"].clone();
+        sets["x"] = json!({"kind": "interval", "size": X});
+        let couple = |name: &str| {
+            json!({"type": "variable_map", "transform": "param_to_var",
+                "from": format!("Surface.{name}"), "to": format!("Salt.{name}")})
+        };
+        let mut host = json!({
+            "esm": "2.6.0", "metadata": {"name": "Host"}, "index_sets": sets,
+            "models": {
+                "Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]},
+                "Surface": {"variables": surface, "equations": []}
+            },
+            "coupling": [couple("gain"), couple("Tin"), couple("r"), couple("w")]
+        });
+        let mut rc = read("run.json");
+        rc["esm_integrator"] = json!("0.2.0");
+        rc["model"] = json!("host.esm");
+        rc["lifts"] = json!("recorded");
+        rc["time"] = json!({"start": 0, "duration": 2});
+        // The map of the groups, first over each whole column alone: what it
+        // builds for a column's arrays then is what the shared calls find.
+        let children = rc["schedule"]["sequence"].as_array_mut().unwrap();
+        children.insert(0, json!({"id": "take_alone", "map": "take"}));
+        if case == "owned" {
+            // Each lane now enters the shared groups with its own changed parameters.
+            host["coupling"].as_array_mut().unwrap().remove(0);
+            rc["operators"]["update"] = json!({"map": {"Salt.gain": "Salt.next_gain"}});
+            rc["schedule"]["sequence"][0]["map"] = json!("update");
+        }
+        rc["step"]["dt"] = json!(1);
+        if case == "whole" {
+            rc["schedule"] = rc["schedule"]["sequence"][1]["subcycle"].take();
+            rc["time"]["duration"] = json!(0.25);
+            rc["step"]["dt"] = json!(0.0125);
+        }
+        for (name, v) in [
+            ("column.esm", &column),
+            ("host.esm", &host),
+            ("lifted.json", &rc),
+        ] {
+            std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
+        }
+        let files = plan(&dir.join("lifted.json"), &Options::default(), &AstDiffBands)
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .files()
+            .unwrap();
+        let arrays = ["Salt.Tin", "Salt.r", "Salt.w"].map(String::from);
+        let loaded =
+            load_lifted_plan_files_with_array_inputs::<f64>(&files, &Default::default(), &arrays)
+                .unwrap();
+        let mut spec = LiftedSpec::new(loaded, None).unwrap();
+        if case != "whole" {
+            assert_eq!(spec.spec.bounds.len(), 3, "two outer steps");
+        }
+        spec.spec.set_min_lockstep_lanes(2);
+        spec.spec.set_node_rounds(NodeRounds::Off);
+        let bits = |spec: &LiftedSpec<f64>| -> Vec<Vec<u64>> {
+            let run = spec.forward().unwrap_or_else(|e| panic!("{case}: {e}"));
+            (run.outputs.iter())
+                .map(|(_, u)| u.iter().map(|x| x.to_bits()).collect())
+                .collect()
+        };
+        let alone = bits(&spec);
+        // No increment bindings. The last column runs alone even with rounds off.
+        spec.set_chunk(X - 1);
+        assert_eq!(bits(&spec), alone);
+        if case == "relax" {
+            spec.set_chunk(X);
+            spec.spec.set_node_rounds(NodeRounds::DirectMasked);
+            spec.spec.set_lanes(4);
+            GROUP_CALL_OBSERVER.set(Some(|width, _, _| {
+                WIDTHS.with_borrow_mut(|w| _ = w.insert(width))
+            }));
+            let limited = bits(&spec);
+            GROUP_CALL_OBSERVER.set(None);
+            assert_eq!(limited, alone);
+            // Four groups per column, each with at most two salt lanes.
+            let widths = WIDTHS.take();
+            assert!(matches!(widths.last(), Some(1..=8)), "{widths:?}");
+            spec.spec.set_lanes(N);
+        }
+        for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+            spec.spec.set_node_rounds(rounds);
+            for chunk in [1, 3, X] {
+                spec.set_chunk(chunk);
+                GROUP_CALL_OBSERVER.set(Some(|width, _, _| {
+                    WIDTHS.with_borrow_mut(|w| _ = w.insert(width))
+                }));
+                let check_buffers = case == "relax" && chunk == X;
+                if check_buffers {
+                    COLUMN_BUFFER_OBSERVER.set(Some(|name, shared| {
+                        BUFFERS.with_borrow_mut(|b| _ = b.insert((name.to_owned(), shared)));
+                    }));
+                }
+                let run = bits(&spec);
+                if check_buffers {
+                    COLUMN_BUFFER_OBSERVER.set(None);
+                    let buffers = BUFFERS.take();
+                    assert!(buffers.contains(&("Salt.w".into(), true)), "{buffers:?}");
+                    assert!(!buffers.contains(&("Salt.w".into(), false)), "{buffers:?}");
+                    assert!(buffers.contains(&("Salt.r".into(), false)), "{buffers:?}");
+                }
+                GROUP_CALL_OBSERVER.set(None);
+                assert_eq!(run, alone, "{case}, {rounds:?}, {chunk} columns");
+                let widths = WIDTHS.take();
+                let what =
+                    format!("{case}, {rounds:?}, {chunk} columns: calls of {widths:?} lanes");
+                // Each cell of a column has two salts.
+                let one = if case == "whole" { 2 * N } else { N };
+                assert!(chunk == 1 || widths.last() > Some(&one), "{what}");
+                // The last chunk may hold fewer columns.
+                let batches = [chunk, X - X / chunk * chunk];
+                let full = |w: &usize| batches.iter().any(|n| *w == n * N || *w == 2 * n * N);
+                match rounds {
+                    NodeRounds::DirectMasked => assert!(widths.iter().all(full), "{what}"),
+                    // A solve over one whole column shares with none.
+                    _ if case == "whole" && chunk == 1 => assert!(widths.is_empty(), "{what}"),
+                    _ => assert!(case == "newton" || !widths.iter().all(full), "{what}"),
+                }
+            }
+            // A shared call that fails where every lane's own succeeds is an
+            // error of the run, not a reason for the lanes' own results.
+            earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+            let refused = spec.forward().map(|_| ());
+            earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+            let e = refused.expect_err("the shared call failed").to_string();
+            assert!(
+                e.contains("cell 3 refused") && e.contains("succeeded alone"),
+                "{case}, {rounds:?}: {e}"
+            );
+        }
+    }
+}
+
+/// A forward Euler leaf that binds its step's length, and holds an input:
+/// its documents are evaluated for the lanes together, each lane at its own
+/// length, which the groups' limits make all unlike, with the bits of every
+/// group alone. Every step takes its right-hand side from a shared call, and
+/// its held input's value where it has one.
+#[test]
+fn lanes_of_a_leaf_have_their_own_step_length() {
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut plain = 0;
+    for (case, held) in [("plain", false), ("held", true)] {
+        let group = format!("nodes_step_{case}");
+        let path = node_inputs(&group, 20, relax_solve(80), |mut c: Value| {
+            c["sequence"][1]["bind_dt"] = json!({"Salt.h": "leaf"});
+            if held {
+                c["sequence"][1]["freeze"] = json!(["Salt.Q"]);
+            }
+            c
+        });
+        let model_path = path.with_file_name("model.esm");
+        let mut model: Value =
+            serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+        let salt = &mut model["models"]["Salt"];
+        // Keep every 0.3 / r distinct and below the outer step.
+        let rates: Vec<_> = (4..24).map(f64::from).collect();
+        salt["variables"]["r"]["default"] = json!(rates);
+        salt["variables"]["h"] = json!({"type": "parameter", "default": 1.0});
+        let equations = salt["equations"].as_array_mut().unwrap();
+        // The inflow over a step of its length: implicit in the total.
+        let mut inflow = equations[0]["rhs"].clone();
+        let rate = inflow["expr"].take();
+        inflow["expr"] = json!({"op": "/", "args": [rate, {"op": "+", "args": [1.0,
+            {"op": "*", "args": ["h", {"op": "index", "args": ["r", "i"]}]}]}]});
+        if held {
+            let mut read = inflow.clone();
+            read["expr"] = json!({"op": "*", "args": [
+                {"op": "index", "args": ["Q", "i", "j"]},
+                {"op": "+", "args": [1.0, {"op": "*", "args": [0.01, "h"]}]}]});
+            equations[0]["rhs"] = read;
+            salt["variables"]["Q"] = json!({"type": "unknown", "shape": ["cell", "salt"],
+                "description": "the inflow"});
+            salt["equations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"lhs": "Q", "rhs": inflow}));
+        } else {
+            equations[0]["rhs"] = inflow;
+        }
+        std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+        let dir = scratch(&["nodes", "step", case]);
+        let (alone, spec) = try_run_batches(&path, &dir, 1, Some(1), false);
+        let alone = alone.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(0.3 / rates[0] < spec.macro_dt);
+        let steps: usize = (alone.tape.records.iter())
+            .filter_map(|r| match r {
+                TapeRecord::Subcycle { groups, .. } => groups.as_ref(),
+                _ => None,
+            })
+            .flatten()
+            .sum();
+        for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+            spec.set_node_rounds(rounds);
+            spec.set_lanes(64);
+            spec.set_min_lockstep_lanes(2);
+            spec.set_threads(1);
+            let before = direct_served();
+            let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+            let run = run.unwrap_or_else(|e| panic!("{case}, {rounds:?}: {e}"));
+            let taken = direct_served() - before;
+            assert_bitwise(&alone, &run, &format!("{case}, {rounds:?}"));
+            if held {
+                assert_eq!(taken, plain + steps, "{rounds:?}: the held inputs' values");
+            } else {
+                plain = taken;
+                assert!(
+                    taken > steps,
+                    "{rounds:?}: {taken} values for {steps} steps"
+                );
+            }
+            check_lockstep_variants(&spec, &alone, &format!("{case}, {rounds:?}"), &group);
+        }
+    }
+}
+
 /// Inside a group, a held sample is defined where its leaf reads it
 /// (spec/methods.md §18.5, D283): with the leaf's inflow held, whatever the
 /// sample holds at the other groups' elements, the run is the same bit for
@@ -1715,6 +2151,8 @@ fn lockstep_nodes_match_groups_alone() {
 /// are compared by value, on one thread and on several.
 #[test]
 fn lockstep_nodes_ignore_what_a_held_sample_holds_outside_the_group() {
+    // The direct driver reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     use earthsci_integrator::planned::set_unspecified;
     let group = "nodes_held";
     let path = node_inputs(group, 20, relax_solve(80), |mut c: Value| {
@@ -1753,6 +2191,11 @@ fn lockstep_nodes_ignore_what_a_held_sample_holds_outside_the_group() {
         }
         spec.set_lockstep_nodes(true);
         check_lockstep_variants(&spec, &alone, &format!("held, leftovers {left}"), group);
+        for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+            spec.set_node_rounds(rounds);
+            let case = format!("held, leftovers {left}, {rounds:?}");
+            check_lockstep_variants(&spec, &alone, &case, group);
+        }
     }
 }
 
@@ -1762,6 +2205,8 @@ fn lockstep_nodes_ignore_what_a_held_sample_holds_outside_the_group() {
 /// alone: the first failed group's, in group order.
 #[test]
 fn a_failing_lane_of_a_node_batch_fails_as_alone() {
+    // The kernel reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     let path = node_inputs("nodes_fail", 12, relax_solve(3), |c| c);
     let (alone, _) = try_run_batches(&path, &scratch(&["nodes_fail", "alone"]), 1, Some(1), false);
     let err = alone.expect_err("a slow group's relaxation fails");
@@ -1784,8 +2229,150 @@ fn a_failing_lane_of_a_node_batch_fails_as_alone() {
     }
 }
 
+/// The run of the plan at `rc` by the direct driver, lanes and threads
+/// given, batches from two groups on.
+fn try_run_direct(
+    rc: &Path,
+    dir: &Path,
+    rounds: NodeRounds,
+    threads: usize,
+    lanes: usize,
+) -> Result<ForwardRun<f64>, earthsci_integrator::Error> {
+    let _ = std::fs::remove_dir_all(dir);
+    plan(rc, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(dir))
+        .unwrap_or_else(|e| panic!("{}: plan: {e}", rc.display()));
+    let lp = load_plan::<f64>(dir).unwrap_or_else(|e| panic!("{}: load: {e}", dir.display()));
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
+        .unwrap_or_else(|e| panic!("{}: run spec: {e}", dir.display()));
+    spec.set_threads(threads);
+    spec.set_lanes(lanes);
+    spec.set_min_lockstep_lanes(2);
+    spec.set_node_rounds(rounds);
+    spec.forward_with_history(&spec.u0(), &spec.problem.p)
+}
+
+#[test]
+fn masked_relaxation_keeps_finished_groups_in_calls() {
+    use earthsci_integrator::lanes::GROUP_CALL_OBSERVER;
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    thread_local! {
+        static WIDTHS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn record(total: usize, _: usize, _: usize) {
+        WIDTHS.with_borrow_mut(|w| w.push(total));
+    }
+    // Rates span two orders of magnitude, so groups finish at different substeps.
+    let path = node_inputs("masked_width", 9, relax_solve(80), |c| c);
+    let run = |mode| {
+        let dir = scratch(&["masked_width", &format!("{mode:?}")]);
+        try_run_direct(&path, &dir, mode, 1, 9).unwrap()
+    };
+    let alone = run(NodeRounds::Off);
+    GROUP_CALL_OBSERVER.set(Some(record));
+    let masked = run(NodeRounds::DirectMasked);
+    GROUP_CALL_OBSERVER.set(None);
+    assert_bitwise(&alone, &masked, "masked relaxation");
+    let widths = WIDTHS.take();
+    // Ordinary nodes have nine lanes. Only relaxation has two salts
+    // per group, so its width must always be eighteen.
+    assert!(widths.contains(&18));
+    assert!(
+        widths.iter().all(|&n| matches!(n, 9 | 18)),
+        "{:?}",
+        widths.iter().find(|&&n| !matches!(n, 9 | 18))
+    );
+}
+
+const DIRECT: [NodeRounds; 2] = [NodeRounds::Direct, NodeRounds::DirectMasked];
+
+/// The direct driver returns the error of the groups run one after another:
+/// where a solve fails, and where a map's document fails at one group in a
+/// call shared with others (a table read outside its range).
+#[test]
+fn a_failing_lane_of_the_direct_driver_fails_as_alone() {
+    // The direct driver reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let solve = node_inputs("direct_fail", 12, relax_solve(3), |c| c);
+    let map = node_inputs("direct_map_fail", 12, relax_solve(80), |c| c);
+    let model_path = map.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+    let salt = &mut model["models"]["Salt"];
+    salt["variables"]["table"] =
+        json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
+    // The map takes from the table, outside it at the cells whose T has
+    // fallen below 3.4: the last ones.
+    let taken = &mut salt["equations"][1]["rhs"]["expr"];
+    let value = taken.take();
+    *taken = json!({"op": "+", "args": [value, {"op": "index", "args": ["table",
+        {"op": "floor", "args": [{"op": "ifelse", "args": [
+            {"op": "<", "args": [{"op": "index", "args": ["T", "i", "j"]}, 3.4]}, 3, 1
+        ]}]}
+    ]}]});
+    std::fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+    for (case, path) in [("direct_fail", solve), ("direct_map_fail", map)] {
+        let (alone, _) = try_run_batches(&path, &scratch(&[case, "alone"]), 1, Some(1), false);
+        let err = alone.expect_err("a group fails");
+        for (rounds, threads, lanes) in DIRECT
+            .into_iter()
+            .flat_map(|r| [(r, 1, 5), (r, 1, 12), (r, 3, 12)])
+        {
+            let dir = scratch(&[case, &format!("{rounds:?}{lanes}x{threads}")]);
+            let run = try_run_direct(&path, &dir, rounds, threads, lanes);
+            assert_eq!(
+                run.err(),
+                Some(err.clone()),
+                "{case}, {rounds:?}, {lanes} lanes, {threads} threads"
+            );
+        }
+    }
+}
+
+/// A shared call of the direct driver that fails where every group's own
+/// evaluation succeeds (the test hook refuses every call over more than one
+/// lane that holds the third cell) ends the run in an error that names both
+/// outcomes. The groups' own evaluations are never the result.
+#[test]
+fn a_shared_call_that_fails_alone_nowhere_is_an_error() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = node_inputs("direct_refused", 10, relax_solve(80), |c| c);
+    let (alone, _) = try_run_batches(
+        &path,
+        &scratch(&["direct_refused", "alone"]),
+        1,
+        Some(1),
+        false,
+    );
+    alone.unwrap_or_else(|e| panic!("{e}"));
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+    // In a node batch the relaxation's passes are such calls.
+    let all = [
+        NodeRounds::Direct,
+        NodeRounds::DirectMasked,
+        NodeRounds::Rerun,
+    ];
+    let runs = all.map(|rounds| {
+        let dir = scratch(&["direct_refused", &format!("{rounds:?}")]);
+        try_run_direct(&path, &dir, rounds, 1, 10)
+    });
+    earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+    for run in runs {
+        let e = run.expect_err("the shared call failed").to_string();
+        assert!(
+            e.contains("failed in a call shared with other groups")
+                && e.contains("cell 3 refused")
+                && e.contains("succeeded alone"),
+            "{e}"
+        );
+    }
+}
+
 #[test]
 fn node_round_leaf_reports_the_rhs_fault() {
+    // The kernel reports a shared call that another test's hook refuses.
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     let path = node_inputs("nodes_rhs_fault", 4, relax_solve(80), |c| c);
     let model_path = path.with_file_name("model.esm");
     let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
@@ -1840,7 +2427,7 @@ fn node_round_leaf_reports_the_rhs_fault() {
 fn a_refused_node_round_call_is_served_again_lane_by_lane() {
     use std::sync::atomic::Ordering::Relaxed;
     let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = node_inputs("nodes_refused", 10, relax_solve(80), |c| c);
+    let path = node_inputs("nodes_refused", 10, newton_solve(), |c| c);
     let (alone, _) = try_run_batches(
         &path,
         &scratch(&["nodes_refused", "alone"]),
@@ -1984,6 +2571,20 @@ fn static_block_lu_agrees_with_dense_and_batches() {
         "the recorded order is not the leaf order"
     );
     assert!(pattern.len() < 36, "the block is sparse: {}", pattern.len());
+    // The order is the one the plan's own fill belongs to: eliminating in it
+    // fills the plan's `lu_pattern` and nothing else.
+    let plan = scratch(&["static_whole", "static"]).join("plan.json");
+    let plan: Value = serde_json::from_slice(&std::fs::read(plan).unwrap()).unwrap();
+    let block = &plan["operators"]["chem"]["structure"]["block"];
+    let mut place = [0; 6];
+    for (p, &v) in pattern.order().iter().enumerate() {
+        place[v] = p + 1;
+    }
+    let mut fill: Vec<_> = (pattern.entries())
+        .map(|(i, j)| json!([place[i], place[j]]))
+        .collect();
+    fill.sort_by_key(|p| (p[0].as_u64(), p[1].as_u64()));
+    assert_eq!(json!(fill), block["lu_pattern"]);
     let (dense, _) = whole(json!({"dense_lu": {}}), "dense");
     let (block, _) = whole(json!({"block_lu": {"pivot": false}}), "block");
     for (what, reference) in [("dense_lu", &dense), ("block_lu", &block)] {

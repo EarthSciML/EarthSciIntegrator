@@ -384,7 +384,7 @@ function build_run(
             append!(epochs, forcing_epochs(n.op))
         end
     end
-    for l in values(prob.limits)
+    for l in Iterators.flatten((values(prob.limits), values(prob.abstols)))
         append!(epochs, forcing_epochs(l))
     end
     sort!(unique!(epochs))
@@ -737,7 +737,9 @@ end
 struct RunFailure <: Exception
     retcode::String
     msg::String
+    fixed_step::Bool
 end
+RunFailure(retcode, msg) = RunFailure(retcode, msg, false)
 
 """
     tape_record(tape, key, R, ta, tb) -> R
@@ -814,13 +816,14 @@ function advance!(run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Fl
 end
 
 function _advance!(
-        run::Run, ctx::ExecCtx, node::LeafNode, u, ta::Float64, tb::Float64, isroot::Bool = node === run.root;
+        run::Run, ctx::ExecCtx, given::LeafNode, u, ta::Float64, tb::Float64, isroot::Bool = given === run.root;
         qheld = nothing, model = u
     )
-    path = next_path!(ctx, node.id)
-    nb = filter(b -> b.second !== :leaf, node.bindings)
+    path = next_path!(ctx, given.id)
+    nb = filter(b -> b.second !== :leaf, given.bindings)
     params = _params(run, ctx)
-    pinv = group_bound_params(ctx, node.id, params, nb, 0.0, tb - ta, ctx.Δmacro)
+    pinv = group_bound_params(ctx, given.id, params, nb, 0.0, tb - ta, ctx.Δmacro)
+    node = with_tolerances(given, model, pinv, ta)
     stops = _stops(run, node, ta, tb, isroot)
     mode = ctx.mode
     end_value = needs_end_value(node, isroot)
@@ -842,7 +845,7 @@ function _advance!(
             out.record.retcode == "Success" && append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" || throw(
-            RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode) at $(something(out.record.failed_unit, "a unit"))")
+            RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode) at $(something(out.record.failed_unit, "a unit"))", !is_adaptive(node))
         )
         return out.u
     end
@@ -872,7 +875,7 @@ function _advance!(
             append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" ||
-            throw(RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode)"))
+            throw(RunFailure(out.record.retcode, "leaf $(node.id) ($path) ended with $(out.record.retcode)", !is_adaptive(node)))
         return out.u
     else
         rec = tape_record(mode.tape, path, LeafRecord, ta, tb)
@@ -935,8 +938,10 @@ function advance!(run::Run, ctx::ExecCtx, node::MapNode, u, ta::Float64, tb::Flo
     end
 end
 
-function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, tb)
+function advance_sequence!(run, ctx, node::SequenceNode, range, history, u, ta, tb, place = nothing)
     for i in range
+        # A group's position in its child, those from `place` on (spec/partitioning.md §3.5).
+        place === nothing || at_position!(place + i)
         child = node.children[i]
         # §6.14 (D262): the child inside its spans of handed-on values.
         if run.handed !== nothing

@@ -23,7 +23,7 @@ from ..kernels.linear import (
     reduce_blocks,
     require_supported_solver,
 )
-from ..kernels.linear.krylov import GMRES
+from ..kernels.linear.krylov import GMRES, LEAF_ITERATIONS, LEAF_RESTART, LeafGMRES
 from ..kernels.linearized import Linearized, SolveCorrection
 from ..numerics import call_operator
 from ..operators.interface import (
@@ -53,7 +53,9 @@ from .storage import (
     in_cells,
     in_columns,
     sparse_blocks,
+    state_places,
     stored_entries,
+    unique_indices,
     with_decoupled,
 )
 
@@ -218,7 +220,7 @@ def automatic_linsolve(operators: Sequence[Operator]) -> LinsolveSpec:
     dense = LinsolveSpec(kind="dense_lu", automatic=True)
     if not operators:
         return dense
-    positions = np.unique(np.concatenate([operator.writes for operator in operators]))
+    positions = unique_indices(np.concatenate([operator.writes for operator in operators]))
     try:
         layout = _block_layout(positions, operators, "")
         for operator in operators:
@@ -263,7 +265,7 @@ def build_linearization(
             raise UnsupportedError(f"a Jacobian in {operator.layout.structure!r} storage", node.id)
     # The states that only a frozen operator advances have no entries in their rows.
     advanced = [context.problem.operators[name].writes for name in node.operators]
-    coupled = np.unique(np.concatenate(advanced)) if advanced else positions
+    coupled = unique_indices(np.concatenate(advanced)) if advanced else positions
     if coupled.size == positions.size:
         coupled = positions
     factors: Any = _factors(node, context.config.precision)
@@ -319,6 +321,30 @@ def _cells_alone(node: StepOptions, context: BuildContext, positions: np.ndarray
 
     alone = all(pointwise(context.problem.operators[name]) for name in node.operators)
     return cells if alone else 1
+
+
+def initialization_derivative(
+    node: SolveNode, context: BuildContext, operators: Sequence[Operator]
+) -> Linearization:
+    """Use the initialization's storage for gradient checks and the transposed solve."""
+    spec = node.method.linsolve
+    assert spec is not None
+    formed = build_solve_linearization(node, spec, context, operators)
+    if isinstance(formed.solver, GMRES):
+        # The sparse system is one block. LeafGMRES supplies the stage solver interface.
+        assert isinstance(formed.layout, SparseBlockLayout)
+        # Bound the Krylov workspace even when the grid spans many unknowns.
+        solver = replace(
+            formed.solver,
+            restart=LEAF_RESTART if spec.restart is None else spec.restart,
+            maxiter=LEAF_ITERATIONS if spec.maxiter is None else spec.maxiter,
+        )
+        return replace(
+            formed,
+            solver=LeafGMRES(formed.layout, (solver,)),
+            correct=context.options.correct_solves,
+        )
+    return formed
 
 
 def build_solve_linearization(
@@ -412,6 +438,10 @@ def _entry(operator: Operator, layout: MatrixLayout, node: str) -> _Entry:
         return _Entry(operator, _adding_at(_index(operator, layout, node)))
     assert isinstance(layout, ColumnLayout | CellBlockLayout | SparseBlockLayout | DecoupledLayout)
     rows, columns, advanced = entries_among(operator, layout.positions)
+    if isinstance(layout, DecoupledLayout):
+        # A square operator block includes zero rows for states it only reads.
+        active = layout.inner_index[rows] >= 0
+        rows, columns, advanced = rows[active], columns[active], advanced[active]
     read, places = stored_entries(operator.layout)[2][advanced], layout.places(rows, columns)
 
     def add(matrix: jax.Array, value: jax.Array) -> jax.Array:
@@ -515,7 +545,7 @@ def _index(operator: Operator, layout: DenseLayout | BlockDiagonalLayout, node: 
     own = operator.layout
     if own.structure == layout.structure and np.array_equal(own.positions, layout.positions):
         return None
-    rows = places_among(own.positions, layout.positions)
+    rows = state_places(own.positions, layout.positions)
     if isinstance(own, BlockDiagonalLayout | SparseBlockLayout):
         rows = rows.reshape(own.block_size, own.cells)
         if isinstance(layout, BlockDiagonalLayout):

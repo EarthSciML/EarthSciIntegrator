@@ -48,6 +48,8 @@ struct StaticBlockPattern
     lrow_slot::Vector{Int}
 end
 
+_owned_bytes(::StaticBlockPattern) = 0
+
 Base.length(s::StaticBlockPattern) = length(s.entries)
 
 """

@@ -1267,6 +1267,14 @@ impl<T> Clone for SolveBuffer<T> {
 }
 
 impl<T: Scalar> SolveBuffer<T> {
+    pub(crate) fn bytes(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity()
+            * std::mem::size_of::<T>()
+    }
+
     pub(crate) fn solve(
         &self,
         b: &mut [T],
@@ -2835,6 +2843,34 @@ impl<T: Scalar> LinearSolver<T> {
             Self::CellBlock(lu) => Self::CellBlock(CellBlockLu::new(lu.layout.clone(), lu.pivot)),
             Self::SparseBlock(_) => Self::SparseBlock(SparseBlockLu::new()),
             Self::StaticBlock(lu) => Self::StaticBlock(lu.empty_like()),
+        }
+    }
+
+    /// The bytes of the factors, their pivots and scales, and the matrix kept
+    /// for refinement.
+    pub fn bytes(&self) -> usize {
+        fn of<A>(v: &[A]) -> usize {
+            std::mem::size_of_val(v)
+        }
+        fn dense<T>(lu: &DenseLu<T>) -> usize {
+            of(&lu.lu) + of(&lu.rs) + of(&lu.original) + of(&lu.piv)
+        }
+        match self {
+            Self::Dense(lu) => dense(lu),
+            Self::Block(lu) => {
+                of(&lu.weak_matrix) + of(&lu.lu) + of(&lu.piv) + of(&lu.rs) + of(&lu.original)
+            }
+            Self::Banded(lu) => {
+                of(&lu.lu)
+                    + of(&lu.piv)
+                    + of(&lu.rs)
+                    + of(&lu.original)
+                    + lu.schur.iter().map(dense).sum::<usize>()
+                    + lu.dense_columns.values().map(dense).sum::<usize>()
+            }
+            Self::CellBlock(lu) => of(&lu.lu) + of(&lu.piv) + of(&lu.rs) + of(&lu.original),
+            Self::SparseBlock(lu) => lu.bytes(),
+            Self::StaticBlock(lu) => lu.bytes(),
         }
     }
 

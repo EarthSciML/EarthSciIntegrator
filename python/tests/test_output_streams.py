@@ -121,7 +121,7 @@ def test_a_stream_holds_the_samples_and_describes_them(tmp_path, group):
     assert manifest["total_records"] == 4
     assert [entry["name"] for entry in manifest["vars"]] == ["Air.T", "level"]
     assert (base / streams.CLAIM).is_file()
-    assert not (base / streams._STAGING).exists()
+    assert not list(base.glob(f"{streams._STAGING}*"))
 
 
 def test_streams_have_times_and_variables_of_their_own(tmp_path):
@@ -903,3 +903,47 @@ def test_a_field_is_a_copy_of_the_state():
     u = jnp.arange(8.0)
     (field,) = streams.read_fields(u, ((0, 8),))
     assert field.unsafe_buffer_pointer() != u.unsafe_buffer_pointer()
+
+
+def test_retry_with_other_variables_preserves_unrelated_group(tmp_path):
+    spec = grid_run()
+    path = tmp_path / "out"
+    run(streamed(spec, sink(spec.problem, path, (1.0,), "Air.T")))
+    group = path / "level"
+    group.mkdir()
+    (group / "keep").write_text("unrelated")
+    retry = restarting(spec, tmp_path / "r", (1.0,), "latest")
+    with pytest.raises(RunError, match="existing output stream or node 'level'"):
+        run(streamed(retry, sink(spec.problem, path, (1.0,), "level")))
+    assert (group / "keep").read_text() == "unrelated"
+    assert not (path / "Air.T").exists()
+
+
+def test_root_stream_preserves_existing_staging_directory(tmp_path):
+    spec = grid_run()
+    staging = tmp_path / "out" / ".earthsci-integrator-staging"
+    staging.mkdir(parents=True)
+    (staging / "keep").write_text("unrelated")
+    run(streamed(spec, sink(spec.problem, staging.parent, (1.0,))))
+    assert (staging / "keep").read_text() == "unrelated"
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_refused_resume_preserves_first_stream(tmp_path, missing):
+    spec = grid_run()
+    first, second = [sink(spec.problem, tmp_path / name, (0.5, 1.0)) for name in ("a", "b")]
+    spec = streamed(spec, first, second)
+    directory = tmp_path / "r"
+    times = (0.5, 1.0)
+    run(restarting(spec, directory, times))
+    before = files_below(tmp_path / "a")
+    if missing:
+        (tmp_path / "b" / streams.CLAIM).unlink()
+    else:
+        from earthsciio.backends.zarr_write import ZarrWriter
+
+        writer = ZarrWriter()
+        writer.write_close(writer.write_resume(second.path, at=0.0))
+    with pytest.raises(RunError, match="no output stream" if missing else "holds 1 records"):
+        run(restarting(spec, directory, times, str(files_in(directory)[0])))
+    assert files_below(tmp_path / "a") == before

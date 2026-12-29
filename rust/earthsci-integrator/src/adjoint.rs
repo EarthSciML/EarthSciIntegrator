@@ -108,6 +108,8 @@ impl<T: Scalar> RunSpec<T> {
             let mut persist = cp.leaves;
             let mut every = cp.every;
             let mut recs = Vec::new();
+            // The steps keep what their adjoints would form again.
+            let room = crate::kept_steps::Room::open();
             self.macro_step_compact(
                 k,
                 &mut u,
@@ -120,6 +122,7 @@ impl<T: Scalar> RunSpec<T> {
                 Some(&mut recs),
                 &mut every,
             )?;
+            drop(room);
             for rec in recs.iter().rev() {
                 match rec {
                     CompactAdjRecord::Leaf {
@@ -665,12 +668,26 @@ fn ros_adjoint_step_with_param_count<T: Scalar>(
     let (t, h) = (st.t, st.h);
     let un = &st.y[0];
     let mut jac = |o: &mut MatrixStorage<T>, uu: &[T], tt: f64| leaf.jac(o, uu, p, tt);
-    let sigma = m.factor_w(w, &mut jac, un, t, h).ok_or_else(|| {
-        Error::Run(format!(
-            "adjoint: leaf {}: W is singular at the step from t = {t}",
-            leaf.id
-        ))
-    })?;
+    // The factors of W and the Jacobian values at u_n: the replay's, or
+    // formed here. The products at (u_n, t_n) take the values.
+    let (sigma, mut bands) = match &st.kept {
+        Some(k) => {
+            crate::kept_steps::count_used();
+            (k.sigma, k.bands.clone())
+        }
+        None => {
+            let sigma = crate::kept_steps::collect(|| m.factor_w(w, &mut jac, un, t, h));
+            let bands = crate::kept_steps::collected();
+            let sigma = sigma.ok_or_else(|| {
+                Error::Run(format!(
+                    "adjoint: leaf {}: W is singular at the step from t = {t}",
+                    leaf.id
+                ))
+            })?;
+            (sigma, bands)
+        }
+    };
+    let lu = st.kept.as_ref().map_or(&w.lu, |k| &k.lu);
     let forms_ft = leaf.forms_ft();
     let p_formed = ros_has_p_adjoint(leaf, forms_ft);
     let with_p = p_formed || leaf.forcing_active();
@@ -700,10 +717,16 @@ fn ros_adjoint_step_with_param_count<T: Scalar>(
                 let mut mui = std::mem::take(&mut kbar[i]);
                 let muq = if integ { kq[i] / sigma } else { 0.0 };
                 add_psi_grad(&mut mui, leaf, muq);
-                w.lu.solve_t(&mut mui);
+                lu.solve_t(&mut mui);
                 let ti = t + c[i] * h;
                 let mut si = vec![T::zero(); n];
-                leaf.vjp_u(&mut si, &st.y[i], p, ti, &mui);
+                if ti == t && a[i][..i].iter().all(|&x| x == 0.0) {
+                    crate::kept_steps::with_bands(&mut bands, || {
+                        leaf.vjp_u(&mut si, &st.y[i], p, ti, &mui)
+                    });
+                } else {
+                    leaf.vjp_u(&mut si, &st.y[i], p, ti, &mui);
+                }
                 add_psi_grad(&mut si, leaf, muq);
                 for j in 0..i {
                     if a[i][j] != 0.0 {
@@ -774,7 +797,7 @@ fn ros_adjoint_step_with_param_count<T: Scalar>(
             let muq2 = if leaf.integrand.is_some() { h } else { 0.0 };
             let mut mu2 = kbar2.clone();
             add_psi_grad(&mut mu2, leaf, gam * muq2);
-            w.lu.solve_t(&mut mu2);
+            lu.solve_t(&mut mu2);
             scale(&mut mu2, sigma);
             let mut s2 = vec![T::zero(); n];
             leaf.vjp_u(&mut s2, &st.y[1], p, t2, &mu2);
@@ -782,10 +805,16 @@ fn ros_adjoint_step_with_param_count<T: Scalar>(
             // k̄_1 = (k̄_2 − μ_2) + (h/2) σ_2; μ_1 = Ŵ⁻ᵀ k̄_1.
             let half = T::from_f64(h / 2.0);
             let mut mu1: Vec<T> = (0..n).map(|j| (kbar2[j] - mu2[j]) + half * s2[j]).collect();
-            w.lu.solve_t(&mut mu1);
+            lu.solve_t(&mut mu1);
             scale(&mut mu1, sigma);
             let mut s1 = vec![T::zero(); n];
-            leaf.vjp_u(&mut s1, un, p, st.tk1, &mu1);
+            if st.tk1 == t {
+                crate::kept_steps::with_bands(&mut bands, || {
+                    leaf.vjp_u(&mut s1, un, p, st.tk1, &mu1)
+                });
+            } else {
+                leaf.vjp_u(&mut s1, un, p, st.tk1, &mu1);
+            }
             for (l, (&x1, &x2)) in lam.iter_mut().zip(s1.iter().zip(&s2)) {
                 *l += x1;
                 *l += x2;

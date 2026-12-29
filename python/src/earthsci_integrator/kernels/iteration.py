@@ -28,11 +28,12 @@ from .algebraic import (
 )
 from .explicit import first_failed
 from .line_search import Search, SecondStep, search
-from .linear.krylov import GMRES
+from .linear.krylov import GMRES, two_norm
 from .linear.rows import (
     by_position,
     by_row,
     finite_blocks,
+    ordered_product,
     product,
     system_matrix,
     without_columns,
@@ -312,7 +313,8 @@ class _Solve:
         if isinstance(method, PseudoTimeStep):
             limit, count = method.step_limit, self.groups.count
             return _PseudoTime(
-                jnp.full(count, method.dt0), () if limit is None else jnp.full(count, limit)
+                jnp.full(count, method.dt0, dtype=jnp.float64),
+                () if limit is None else jnp.full(count, limit, dtype=jnp.float64),
             )
         if method.chord:
             assert system.layout is not None
@@ -423,7 +425,7 @@ class _Solve:
 
         forcing = state.forcing
         if isinstance(forcing, _Forcing):
-            forcing = forcing.next(jnp.sqrt(jnp.sum(r * r)), state.iterations)
+            forcing = forcing.next(two_norm(r), state.iterations)
 
         def solve(shift: jax.Array) -> _Linear:
             solved = self._solve(
@@ -574,7 +576,8 @@ class _Solve:
 
         # The residual with the relaxed observeds, if it is affine in the unknowns.
         change, exact_fault, formed = lax.cond(
-            jnp.any(jnp.stack(list(self.start.frozen_factors.values())) != 1.0),
+            (state.iterations > 0)
+            & jnp.any(jnp.stack(list(self.start.frozen_factors.values())) != 1.0),
             moved,
             lambda z: (jnp.zeros_like(z), no_document_fault(), jnp.int64(0)),
             z,
@@ -612,10 +615,10 @@ class _Solve:
         if isinstance(solver, GMRES):
             # The steps that are known go to the right-hand side.
             known = jnp.where(free, 0.0, b)
-            rest = jnp.where(free, b - product(layout, matrix, known), 0.0)
+            rest = jnp.where(free, b - ordered_product(layout, matrix, known), 0.0)
             factors, usable = solver.factor(without_columns(layout, matrix, ~free))
             tolerance = solver.rtol if relative is None else relative
-            s = solver.solve(factors, rest, tolerance * jnp.sqrt(jnp.sum(b * b))).x
+            s = solver.solve(factors, rest, tolerance * two_norm(b)).x
             s = jnp.where(free, s, b)
             factored &= solver.factors_blocks
         else:

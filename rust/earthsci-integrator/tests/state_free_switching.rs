@@ -46,6 +46,7 @@ struct CountedOperator {
     inner: Arc<dyn Operator<f64>>,
     probes: AtomicUsize,
     fields: AtomicUsize,
+    holds: AtomicUsize,
 }
 
 impl Operator<f64> for CountedOperator {
@@ -63,6 +64,12 @@ impl Operator<f64> for CountedOperator {
     }
     fn writes(&self) -> Vec<usize> {
         self.inner.writes()
+    }
+    fn holds(&self) -> bool {
+        true
+    }
+    fn hold(&self, _u: &[f64], _p: &[f64], _t: f64) {
+        self.holds.fetch_add(1, Relaxed);
     }
     fn rhs(&self, out: &mut [f64], u: &[f64], p: &[f64], t: f64) {
         self.fields.fetch_add(1, Relaxed);
@@ -95,6 +102,7 @@ fn check_decision_probes(spec: &mut RunSpec<f64>, u: &[f64], p: &[f64]) {
         inner: leaf.ops[0].clone(),
         probes: AtomicUsize::new(0),
         fields: AtomicUsize::new(0),
+        holds: AtomicUsize::new(0),
     });
     leaf.ops[0] = op.clone();
     let counts = || (op.probes.swap(0, Relaxed), op.fields.swap(0, Relaxed));
@@ -102,9 +110,14 @@ fn check_decision_probes(spec: &mut RunSpec<f64>, u: &[f64], p: &[f64]) {
     bound.set_step(0.0, 0.0);
     let sw = Switched::new(&bound, p.len(), true).unwrap();
     sw.start(u, p, 0.0).unwrap();
+    assert_eq!(op.holds.swap(0, Relaxed), 1);
     // One initial g, four probes for the state-reading surface in each
     // of two passes, and two probes shared by all state-free decisions.
     assert_eq!(counts(), (11, 4));
+
+    // With s above zero, only state-free surfaces start at zero.
+    sw.start(&vec![1.0; u.len()], p, 0.0).unwrap();
+    assert_eq!(op.holds.load(Relaxed), 0);
 
     bound.set_step(0.37, 0.01);
     sw.start(u, p, 0.37).unwrap();

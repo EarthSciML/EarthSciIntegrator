@@ -162,7 +162,7 @@ end
 
     # So a request whose group's held element is the kept Jacobian's reuses
     # it after the other group ran, and one whose element differs does not.
-    SG.with_trial_jacobians(:start, 0.0) do
+    task_local_storage(:esi_jac_reuse, SG.TrialJacobians(0.0)) do
         task_local_storage(:esi_jac_leaf, ("ros", u, p)) do
             function reuse(x)
                 in_group(2) do
@@ -186,7 +186,7 @@ end
     # A located regime's values are given over the whole domain, those the
     # group reads (or all, `nothing`) in place of the sample's.
     in_group(2) do
-        SG.with_trial_holds(["Z.h"], Dict("Z.h" => SG.LocatedPreset([8.0, 9.0], nothing))) do
+        SG.with_trial_holds(SG.trial_holds(["Z.h"], Dict("Z.h" => SG.LocatedPreset([8.0, 9.0], nothing)))) do
             @test SG.trial_held(() -> SG.held_values(h, u, p, 0.0), h) == [[9.0]]
             @test SG.trial_held(() -> error("sampled twice"), h) == [[9.0]]
         end
@@ -280,7 +280,7 @@ end
         regime = SG.locate_eval(loc, [2.0, 9.0], p, 0.0)
         # Only the group's own element, not what the other group left at its.
         @test regime == [[9.0]]
-        SG.with_trial_holds(whole_h.names, SG.locate_presets(loc, regime)) do
+        SG.with_trial_holds(SG.trial_holds(whole_h.names, SG.locate_presets(loc, regime))) do
             @test SG.trial_held(() -> SG.held_values(whole_h, u, p, 0.0), whole_h) == [[2.0, 9.0], [6.0]]
         end
     end
@@ -734,7 +734,7 @@ end
     # fills just the slots used by this cell reader.
     reader = SG.with_handed(F.observeds, [(1, 1, "FrozenEval.frozen_1")], "cell reader")
     U = fill(NaN, reader.nslots)
-    blocks = SG.cell_read_blocks(reader, ["cell"])
+    blocks = SG.cell_state_blocks(reader, ["cell"]).all
     store = SG.handed_store()
     store.spans[1] = full
     try
@@ -762,11 +762,31 @@ end
     raw = SG.build_plan_document("handed.esm", "handed", (0.0, 1.0); builds = SG.PassBuilds(), json = JSON.json(doc))
     layout = SG.canonical_layout(raw; skip = ["FrozenEval.frozen_1"])
     producer = SG.observed_eval("handed", "handed", raw, layout, String[])
-    full = SG.frozen_values(producer, collect(1.0:n), Float64[], 0.0)
+    x = collect(1.0:n)
+    full = SG.frozen_values(producer, x, Float64[], 0.0)
     reader = SG.with_handed(producer.observeds, [(1, 1, "FrozenEval.frozen_1")], "cell reader")
-    blocks = SG.cell_read_blocks(reader, ["cell"])
+    # The document writes the frozen observed and reads the state: an
+    # evaluation at a cell fills only the state.
+    blocks = SG.cell_state_blocks(reader, ["cell"]).all
+    @test [b.base for b in SG.cell_read_blocks(reader, ["cell"])] == [first(SG.block_slots(reader.slots, "Z.x"))]
+    @test length(blocks) == 2
     cells = reshape(collect(Int32(2):Int32(2):Int32(n)), 1, :)
     active = axes(cells, 2)
+    group = SG.GroupCells(SG.CellPrograms(["cell"]), cells)
+    gc = SG._group_cell_program(group, reader.prog, reader.pool)
+    grouped = fill(NaN, reader.nslots)
+    relaxed = fill(NaN, reader.nslots)
+    SG._fill_cell_slots!(grouped, x, SG.group_cell_slots(gc, reader, producer.tolf))
+    reads = SG.cell_reads(reader, producer.tolf, ["cell"])
+    SG.fill_cell_reads!(relaxed, x, reads, cells, active)
+    for U in (grouped, relaxed)
+        slots = SG.block_slots(reader.slots, "Z.x")
+        @test U[slots[2:2:n]] == x[2:2:n]
+        @test all(isnan, U[slots[1:2:n]])
+        @test all(isnan, U[SG.block_slots(reader.slots, "FrozenEval.frozen_1")])
+    end
+
+    # Handed values use the complete block list, including write-only states.
     U = fill(NaN, reader.nslots)
     store = SG.HandedStore()
     store.spans[1] = full

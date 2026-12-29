@@ -171,6 +171,58 @@ pub fn check_destinations(sinks: &[Sink]) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// The prognostic states a sink may select.
+struct States<'a> {
+    names: Vec<&'a str>,
+    shapes: BTreeMap<&'a str, Vec<&'a str>>,
+    lengths: BTreeMap<&'a str, usize>,
+    /// The models whose files describe the axes' coordinates.
+    models: Vec<&'a ModelInfo>,
+    units: BTreeMap<&'a str, Option<&'a String>>,
+}
+
+impl<'a> States<'a> {
+    /// Those of `model`; of a model with a recorded lift, those of the lifted
+    /// components in the lifted shape, and those of the rest (spec/plan.md
+    /// §7.8).
+    fn of(model: &'a ModelInfo) -> Self {
+        let mut states = States {
+            names: Vec::new(),
+            shapes: BTreeMap::new(),
+            lengths: BTreeMap::new(),
+            models: Vec::new(),
+            units: BTreeMap::new(),
+        };
+        if let Some(lift) = &model.lift {
+            for (axis, n) in &lift.axes {
+                states.lengths.insert(axis, *n as usize);
+            }
+            states.add(&lift.host, &[]);
+            let axes: Vec<&str> = lift.axes.iter().map(|(a, _)| a.as_str()).collect();
+            states.add(model, &axes);
+            states.names.sort_unstable();
+        } else {
+            states.add(model, &[]);
+        }
+        states
+    }
+
+    fn add(&mut self, model: &'a ModelInfo, lead: &[&'a str]) {
+        for name in model.states.iter().filter(|n| !model.solved.contains(*n)) {
+            let own = model.shapes[name].iter().map(String::as_str);
+            self.names.push(name);
+            self.shapes
+                .insert(name, lead.iter().copied().chain(own).collect());
+            self.units
+                .insert(name, model.flat.state_variables[name].units.as_ref());
+        }
+        let lengths = model.index_sets.iter();
+        self.lengths
+            .extend(lengths.map(|(axis, n)| (axis.as_str(), *n as usize)));
+        self.models.push(model);
+    }
+}
+
 pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result<Option<Output>> {
     let sinks = rc.at("/output/sinks").and_then(Value::as_array);
     let Some(sinks) = sinks.filter(|s| !s.is_empty()) else {
@@ -198,8 +250,9 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
     };
     let origin = time_origin_text(model)?;
 
+    let states = States::of(model);
     let grid = |name: &str| {
-        model.shapes[name]
+        states.shapes[name]
             .iter()
             .map(|axis| {
                 rc.at(&format!("/axes/faces/{axis}"))
@@ -209,10 +262,9 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
             })
             .collect::<BTreeSet<_>>()
     };
-    let mut grids: BTreeSet<_> = model
-        .states
+    let mut grids: BTreeSet<_> = states
+        .names
         .iter()
-        .filter(|n| !model.solved.contains(*n))
         .map(|n| grid(n))
         .filter(|g| !g.is_empty())
         .collect();
@@ -244,12 +296,7 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
                 .iter()
                 .map(|n| n.as_str().expect("validated name"))
                 .collect(),
-            None if grids.len() == 1 => model
-                .states
-                .iter()
-                .filter(|n| !model.solved.contains(*n))
-                .map(String::as_str)
-                .collect(),
+            None if grids.len() == 1 => states.names.clone(),
             None => {
                 return Err(invalid(
                     &var_at,
@@ -262,7 +309,7 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
         let mut selected_grid = None;
         let mut nodes = BTreeSet::from(["time".to_string()]);
         for n in names {
-            if !model.states.iter().any(|v| v == n) || model.solved.contains(n) {
+            if !states.shapes.contains_key(n) {
                 return Err(invalid(&var_at, format!("{n:?} is not a prognostic state")));
             }
             let g = grid(n);
@@ -278,8 +325,8 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
                 ));
             }
             selected_grid = Some(g);
-            let shape = &model.shapes[n];
-            for axis in shape {
+            let shape = &states.shapes[n];
+            for &axis in shape {
                 if axes.contains_key(axis) {
                     continue;
                 }
@@ -287,8 +334,11 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
                 if !nodes.insert(node.clone()) {
                     return Err(invalid(&var_at, format!("Zarr node collision at {node:?}")));
                 }
-                let coord = model.file.coordinates.as_ref().and_then(|cs| cs.get(axis));
-                let length = model.index_sets[axis] as usize;
+                let coord = states
+                    .models
+                    .iter()
+                    .find_map(|m| m.file.coordinates.as_ref()?.get(axis));
+                let length = states.lengths[axis];
                 let values = coord.and_then(|c| c.values.clone());
                 if values.as_ref().is_some_and(|v| v.len() != length) {
                     return Err(invalid(
@@ -311,7 +361,7 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
                     })
                     .unwrap_or_default();
                 axes.insert(
-                    axis.clone(),
+                    axis.to_string(),
                     Axis {
                         node,
                         length,
@@ -324,12 +374,12 @@ pub(crate) fn resolve(rc: &RunConfig, model: &ModelInfo, iv: Interval) -> Result
             if !nodes.insert(node.clone()) {
                 return Err(invalid(&var_at, format!("Zarr node collision at {node:?}")));
             }
-            let units = model.flat.state_variables[n].units.clone();
+            let units = states.units[n].cloned();
             variables.insert(
                 n.into(),
                 Variable {
                     node,
-                    axes: shape.clone(),
+                    axes: shape.iter().map(|a| a.to_string()).collect(),
                     units,
                 },
             );

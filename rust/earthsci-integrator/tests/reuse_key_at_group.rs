@@ -22,6 +22,7 @@ fn group_run_can_be_constructed_outside_the_crate() {
         cells: vec![1].into(),
         err: vec![0],
         abstol: vec![],
+        named_abstol: None,
         skipped: vec![],
         leaves: vec![0],
         writes: Some(vec![0]),
