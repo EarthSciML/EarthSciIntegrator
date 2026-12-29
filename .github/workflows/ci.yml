@@ -530,5 +530,5 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           python tests/conformance/m1/compare_results.py
-          --cases tests/conformance/m2/cases.json
+          --cases tests/conformance/m2/cases.json --require-both
           julia=julia-results rust=rust-m2-results python=python-m2-results
