@@ -27,7 +27,11 @@ fn start_with(name: &str, variables: Value, equations: Value, data: &DataOptions
         "metadata": {"name": name},
         "index_sets": {"lev": {"kind": "interval", "size": 3},
                        "rows": {"kind": "interval", "size": 4}},
-        "models": {"M": {"variables": variables, "equations": equations}},
+        "models": {"M": {
+            "expression_templates": {"some_cells": {"params": ["v"], "body": {
+                "op": "faq", "args": [], "output_idx": ["k"], "ranges": {"k": [2, 3]},
+                "expr": {"op": "*", "args": ["v", "k"]}}}},
+            "variables": variables, "equations": equations}},
     });
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("initial_states_{name}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -318,23 +322,28 @@ fn other_starts_are_builds() {
     assert!(why.contains("initialization system"), "{why}");
     s.check(&json!({"M.q": 5.0}), &[("M.q", &[5.0]), ("M.z", &[6.0])]);
 
+    // A build leaves the cell an equation does not give at its default.
     let mut some = faq(json!({"op": "*", "args": ["a", "k"]}));
     some["ranges"]["k"] = json!([2, 3]);
-    let s = start(
-        "some_cells",
-        json!({
-            "x": {"type": "unknown", "shape": ["lev"], "default": 7.0},
-            "a": {"type": "parameter", "default": 1.0},
-        }),
-        json!([
-            {"lhs": {"op": "D", "args": ["x"], "wrt": "t"},
-             "rhs": faq(json!({"op": "*", "args": [-0.1, {"op": "index", "args": ["x", "k"]}]}))},
-            ic("x", some),
-        ]),
-    );
-    let why = s.initial.no_program().unwrap();
-    assert!(why.contains("some of its cells"), "{why}");
-    s.check(&json!({"M.a": 2.0}), &[]);
+    let template = json!({"op": "apply_expression_template", "args": [],
+        "name": "some_cells", "bindings": {"v": "a"}});
+    for (name, rhs) in [("some_cells", some), ("template", template)] {
+        let s = start(
+            name,
+            json!({
+                "x": {"type": "unknown", "shape": ["lev"], "default": 7.0},
+                "a": {"type": "parameter", "default": 1.0},
+            }),
+            json!([
+                {"lhs": {"op": "D", "args": ["x"], "wrt": "t"},
+                 "rhs": faq(json!({"op": "*", "args": [-0.1, {"op": "index", "args": ["x", "k"]}]}))},
+                ic("x", rhs),
+            ]),
+        );
+        let why = s.initial.no_program().unwrap();
+        assert!(why.contains("no form known"), "{name}: {why}");
+        s.check(&json!({"M.a": 2.0}), &[("M.x", &[7.0, 4.0, 6.0])]);
+    }
 }
 
 /// An `ic` equation that reads a state's trajectory has no start: the same

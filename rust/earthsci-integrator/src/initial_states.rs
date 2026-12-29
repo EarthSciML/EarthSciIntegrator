@@ -282,7 +282,7 @@ impl InitialEquations {
                 (Some("ic"), Some(x)) if !has_ic(rhs) => {
                     if !whole(rhs, &dofs.states[x].1, &sizes) {
                         return Err(format!(
-                            "the ic equation of {x} may give some of its cells only"
+                            "the ic equation of {x} is of no form known to give all its cells"
                         ));
                     }
                     if of.insert(x.to_string(), rhs.clone()).is_some() {
@@ -352,11 +352,23 @@ fn has_single(v: &Value) -> bool {
     }
 }
 
-/// Whether `rhs` gives every cell of a state of the extents `ext`. An `ic`
-/// equation leaves the cells it does not give at the state's `default`,
-/// where an equation `D(x)` writes zero.
+/// The operators whose value has every cell their arguments have.
+const ELEMENTWISE: &[&str] = &[
+    "+", "-", "*", "/", "^", "min", "max", "abs", "sign", "floor", "ceil", "sqrt", "exp", "log",
+    "log10", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "==",
+    "!=", "<", "<=", ">", ">=", "and", "or", "not", "ifelse",
+];
+
+/// Whether `rhs` is of a form known to give every cell of a state of the
+/// extents `ext`: a name, a number, an element of an array, a `faq` or a
+/// `makearray` over the whole range, and an elementwise operator of these. An
+/// `ic` equation leaves the cells it does not give at the state's `default`,
+/// where an equation `D(x)` writes zero, so any other form is a build's.
 fn whole(rhs: &Value, ext: &[usize], sizes: &BTreeMap<String, usize>) -> bool {
+    let args = || rhs["args"].as_array().map_or(&[][..], Vec::as_slice);
     match rhs["op"].as_str() {
+        None => rhs.is_string() || rhs.is_number(),
+        Some("index") => (args().first()).is_some_and(Value::is_string),
         Some("faq") => {
             let out = rhs["output_idx"].as_array().map_or(&[][..], Vec::as_slice);
             let full = |(i, &n): (&Value, &usize)| {
@@ -372,7 +384,7 @@ fn whole(rhs: &Value, ext: &[usize], sizes: &BTreeMap<String, usize>) -> bool {
                 .as_array()
                 .is_some_and(|r| r.contains(&Value::Array(all)))
         }
-        _ => true,
+        Some(op) => ELEMENTWISE.contains(&op) && args().iter().all(|a| whole(a, ext, sizes)),
     }
 }
 
