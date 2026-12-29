@@ -386,8 +386,22 @@ fn strings(node: &Value, out: &mut impl Extend<String>) {
     }
 }
 
-/// The states a node may write (§6.14): every state its subtree names and
-/// every state an operator or map its subtree names writes.
+/// Every key in `node`: a schedule node names states by key too, as a relax
+/// method's `last_pass` does the states it sets (spec/methods.md §15.9).
+fn keys(node: &Value, out: &mut BTreeSet<String>) {
+    match node {
+        Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+        Value::Object(m) => {
+            out.extend(m.keys().cloned());
+            m.values().for_each(|v| keys(v, out))
+        }
+        _ => {}
+    }
+}
+
+/// The states a node may write (§6.14): every state its subtree names, as a
+/// value or as a key, and every state an operator or map its subtree names
+/// writes.
 fn node_writes(
     info: &ModelInfo,
     node: &Value,
@@ -395,6 +409,7 @@ fn node_writes(
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     strings(node, &mut names);
+    keys(node, &mut names);
     let mut out = BTreeSet::new();
     for n in &names {
         if info.is_state(n) {

@@ -243,9 +243,20 @@ function _handed_strings!(out, x)
     return out
 end
 
-"""The states a node may write (§6.14)."""
+"""Every key in `x`: a schedule node names states by key too, as a relax method's `last_pass` does the states it sets (spec/methods.md §15.9)."""
+function _handed_keys!(out, x)
+    if x isa AbstractVector
+        foreach(v -> _handed_keys!(out, v), x)
+    elseif x isa AbstractDict
+        foreach(k -> push!(out, String(k)), keys(x))
+        foreach(v -> _handed_keys!(out, v), values(x))
+    end
+    return out
+end
+
+"""The states a node may write (§6.14): those its subtree names, as a value or as a key, and those an operator or map it names writes."""
 function _handed_node_writes(m::PlanModel, node, writes_of)
-    names = _handed_strings!(Set{String}(), node)
+    names = _handed_keys!(_handed_strings!(Set{String}(), node), node)
     out = Set{String}()
     for n in names
         _handed_is_state(m, n) && push!(out, n)

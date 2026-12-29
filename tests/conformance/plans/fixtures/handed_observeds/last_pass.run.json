@@ -1,0 +1,74 @@
+{
+  "esm_integrator": "0.1.0",
+  "description": "A relax solve whose last_pass writes Salt.W stands between maps that read Salt.twice = 2 W: the value handed to the first two maps is not handed to the third (spec/plan.md §6.14).",
+  "model": "last_pass.esm",
+  "operators": {
+    "salt": {
+      "select": {
+        "components": "Salt"
+      }
+    },
+    "first": {
+      "map": {
+        "Salt.A": "Salt.A_src"
+      }
+    },
+    "second": {
+      "map": {
+        "Salt.B": "Salt.B_src"
+      }
+    },
+    "third": {
+      "map": {
+        "Salt.C": "Salt.C_src"
+      }
+    }
+  },
+  "step": {
+    "dt": 1
+  },
+  "schedule": {
+    "sequence": [
+      {
+        "map": "first"
+      },
+      {
+        "map": "second"
+      },
+      {
+        "solve": "salt",
+        "unknowns": [
+          "Salt.E"
+        ],
+        "method": {
+          "relax": {
+            "capacity": {
+              "Salt.E": "Salt.L"
+            },
+            "measure": {
+              "Salt.E": "Salt.phi"
+            },
+            "snap": {
+              "Salt.E": "Salt.small"
+            },
+            "stop": {
+              "Salt.E": "Salt.full"
+            },
+            "last_pass": {
+              "Salt.W": "Salt.L"
+            }
+          },
+          "converged": {
+            "residual": 0.01
+          },
+          "maxiter": 80
+        },
+        "warm_start": "initial",
+        "id": "solve_salt"
+      },
+      {
+        "map": "third"
+      }
+    ]
+  }
+}
