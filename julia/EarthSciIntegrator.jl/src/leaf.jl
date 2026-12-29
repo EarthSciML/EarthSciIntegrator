@@ -288,6 +288,10 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
     # operators decides again at every attempt at its first step.
     decided = false
     redecide = sw !== nothing && has_frozen(leaf.ops)
+    # Only a leaf binding or an `every` firing can change an ordinary
+    # frozen sum between trials. Held inputs still refresh on each trial.
+    refresh_trial = held || (redecide && (leaf_bound ||
+        any(op -> op isa FrozenTendency && any(!isnothing, op.every), leaf.ops.ops)))
     # A located crossing (§16.6): the step's start and the bracket (lo, hi]
     # of sizes its first crossing lies in.
     event = nothing
@@ -465,7 +469,7 @@ function _leaf_forward(leaf, cs::StepController{T}, u0, p, ta, tb, path, Δmacro
                             # The frozen sum of a step of this size, as the next
                             # attempt takes it: a shorter step may leave out a
                             # firing (§4.6 of spec/run-config.md).
-                            reuse_stage || freeze!(leaf.ops, u, px, t, x)
+                            refresh_trial && freeze!(leaf.ops, u, px, t, x)
                             r = forward_attempt(ctx, leaf, fsw, px, u, t, x, kx, adaptive, hist, sw, false, workspace, end_value)
                             nf += r.nf
                             return r.newton_fail || r.singular ? nothing : r.u

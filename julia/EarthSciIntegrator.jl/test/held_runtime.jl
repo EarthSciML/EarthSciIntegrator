@@ -176,13 +176,18 @@
 
     # The model of `held_switching_start` after `edit!`, planned and run with
     # its config `case`; x starts at `x0`, whatever the model's own value is.
-    function switching_start(edit!, case; x0 = 1.0, dt0 = nothing)
+    function switching_start(edit!, case; x0 = 1.0, dt0 = nothing, freeze_m = false)
         source = joinpath(PFIX, "held_switching_start")
         model = JSON.parsefile(joinpath(source, "model.esm"))
         edit!(model)
         config = JSON.parsefile(joinpath(source, "$case.run.json"))
         config["model"] = "model.esm"
-        dt0 === nothing || (config["schedule"]["sequence"][1]["control"]["dt0"] = dt0)
+        leaf = config["schedule"]["sequence"][1]
+        dt0 === nothing || (leaf["control"]["dt0"] = dt0)
+        if freeze_m
+            leaf["leaf"] = "s"
+            leaf["frozen"] = ["m"]
+        end
         return mktempdir() do dir
             write(joinpath(dir, "model.esm"), JSON.json(model))
             write(joinpath(dir, "run.json"), JSON.json(config))
@@ -195,6 +200,25 @@
         end
     end
     node(op, args...) = Dict{String, Any}("op" => op, "args" => collect(Any, args))
+
+    @testset "crossing trials reuse a size-independent frozen sum" begin
+        profile_reset!()
+        profile_enable!(true)
+        run = try
+            switching_start("tsit5"; x0 = 0.75, dt0 = 1, freeze_m = true) do model
+                # A constant rate removes the held input and crosses at t = 0.5.
+                model["models"]["M"]["equations"][1]["rhs"] = 0.5
+            end
+        finally
+            profile_enable!(false)
+        end
+        @test run.retcode == "Success"
+        record = first(r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord)
+        @test isapprox(record.steps[1][2], 0.5; atol = 1.0e-12)
+        evaluations = sum(d["evaluations"] for d in profile_report()["documents"] if d["document"] == "m.rhs")
+        # One freeze for the crossing attempt and one per accepted step.
+        @test evaluations == record.accepted + 1
+    end
 
     # The mode is decided once per invocation, also when the first attempt is
     # rejected or the first step's size is estimated: `m` is then evaluated
