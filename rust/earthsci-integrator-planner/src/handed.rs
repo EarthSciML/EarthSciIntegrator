@@ -375,26 +375,41 @@ struct Position {
 
 /// Schedule strings except keys and metadata of frozen `every` entries.
 fn strings(node: &Value, out: &mut impl Extend<String>) {
+    schedule_names(node, out, false, true);
+}
+
+fn schedule_names(node: &Value, out: &mut impl Extend<String>, keys: bool, values: bool) {
     match node {
-        Value::String(s) => out.extend([s.clone()]),
-        Value::Object(m) if m.get("every").is_some_and(Value::is_string) => {
-            strings(&m["every"], out)
+        Value::String(s) if values => out.extend([s.clone()]),
+        Value::Array(a) => a.iter().for_each(|v| schedule_names(v, out, keys, values)),
+        Value::Object(m) => {
+            // Frozen entries contribute only the operator as a value, but
+            // write sets still include all keys, even in nested metadata.
+            let frozen = m.get("every").is_some_and(Value::is_string);
+            for (k, v) in m {
+                if keys {
+                    out.extend([k.clone()]);
+                }
+                let read_value = values && (!frozen || k == "every");
+                if keys || read_value {
+                    schedule_names(v, out, keys, read_value);
+                }
+            }
         }
-        Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
-        Value::Object(m) => m.values().for_each(|v| strings(v, out)),
         _ => {}
     }
 }
 
-/// The states a node may write (§6.14): every state its subtree names and
-/// every state an operator or map its subtree names writes.
+/// The states a node may write (§6.14): every state its subtree names, as a
+/// value or as a key, and every state an operator or map its subtree names
+/// writes.
 fn node_writes(
     info: &ModelInfo,
     node: &Value,
     writes_of: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    strings(node, &mut names);
+    schedule_names(node, &mut names, true, true);
     let mut out = BTreeSet::new();
     for n in &names {
         if info.is_state(n) {
@@ -1120,6 +1135,18 @@ pub(crate) fn rewrite(
 mod tests {
     use super::*;
     use crate::kept::wire_defined;
+
+    #[test]
+    fn schedule_keys_only_contribute_to_writes() {
+        let node = json!([{"last_pass": {"W": "x"}}, {"every": "op", "meta": {"id": "skip"}}]);
+        let mut names = Vec::new();
+        strings(&node, &mut names);
+        assert_eq!(names, ["x", "op"]);
+        names.clear();
+        schedule_names(&node, &mut names, true, true);
+        names.sort();
+        assert_eq!(names, ["W", "every", "id", "last_pass", "meta", "op", "x"]);
+    }
 
     #[test]
     fn read_strings_are_replaced_outside_reference_names() {

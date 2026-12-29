@@ -141,6 +141,31 @@ fn handed_observeds_give_the_same_bits() {
     assert_eq!(ua, ub);
 }
 
+/// A solve whose `last_pass` writes `Salt.W` closes the span of `Salt.twice`,
+/// which reads it: the map after the solve computes the value anew (§6.14).
+#[test]
+fn a_last_pass_write_closes_the_span() {
+    let model: Value =
+        serde_json::from_slice(&std::fs::read(fixture().join("last_pass.esm")).unwrap()).unwrap();
+    let mut rc = run_config("last_pass");
+    rc["model"] = json!("model.esm");
+    let on = planned_with("last_pass_on", &rc, |m| *m = model.clone());
+    rc["passes"] = json!({"handed_observeds": false});
+    let off = planned_with("last_pass_off", &rc, |m| *m = model.clone());
+    let enabled = outputs(&on);
+    assert_eq!(enabled, outputs(&off));
+    let lp = load_plan::<f64>(&on).unwrap();
+    let u = &enabled.0.last().unwrap().1;
+    let end = |v: &str| -> Vec<f64> { lp.state_dofs[v].iter().map(|&j| u[j]).collect() };
+    // Set before the solve, from W = 0; after it, from the W it left.
+    assert_eq!(end("Salt.A"), [1.0; 3]);
+    assert_eq!(end("Salt.B"), [10.0; 3]);
+    let w = end("Salt.W");
+    assert!(w.iter().all(|w| *w > 0.0), "{w:?}");
+    let after: Vec<f64> = w.iter().map(|w| 100.0 + 2.0 * w).collect();
+    assert_eq!(end("Salt.C"), after);
+}
+
 #[test]
 fn pass_off_is_the_plan_without_the_pass() {
     // The pass off and a plan of a run config without the switch, made

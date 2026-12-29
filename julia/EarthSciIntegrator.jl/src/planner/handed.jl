@@ -230,22 +230,31 @@ function _handed_frontier(p::_HandedParsed, ids::Set{String})
     return out
 end
 
-function _handed_strings!(out, x)
+function _handed_strings!(out, x; include_keys = false, include_values = true)
     if x isa AbstractString
-        push!(out, String(x))
+        include_values && push!(out, String(x))
     elseif x isa AbstractVector
-        foreach(v -> _handed_strings!(out, v), x)
+        for v in x
+            _handed_strings!(out, v; include_keys, include_values)
+        end
     elseif x isa AbstractDict
-        # A frozen every entry names only its operator.
-        get(x, "every", nothing) isa AbstractString && return _handed_strings!(out, x["every"])
-        foreach(v -> _handed_strings!(out, v), values(x))
+        # Frozen entries contribute only the operator as a value, but
+        # write sets still include all keys, even in nested metadata.
+        frozen = get(x, "every", nothing) isa AbstractString
+        for (k, v) in x
+            include_keys && push!(out, String(k))
+            read_value = include_values && (!frozen || k == "every")
+            if include_keys || read_value
+                _handed_strings!(out, v; include_keys, include_values = read_value)
+            end
+        end
     end
     return out
 end
 
-"""The states a node may write (§6.14)."""
+"""The states a node may write (§6.14): those its subtree names, as a value or as a key, and those an operator or map it names writes."""
 function _handed_node_writes(m::PlanModel, node, writes_of)
-    names = _handed_strings!(Set{String}(), node)
+    names = _handed_strings!(Set{String}(), node; include_keys = true)
     out = Set{String}()
     for n in names
         _handed_is_state(m, n) && push!(out, n)
