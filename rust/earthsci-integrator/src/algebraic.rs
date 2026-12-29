@@ -4768,8 +4768,10 @@ impl RelaxRun {
             }
         }
         self.snapped_cells.clear();
-        let hit = self.active.iter().filter(|&&c| self.in_snapped[c]);
-        self.snapped_cells.extend(hit);
+        if snapped {
+            let hit = self.active.iter().filter(|&&c| self.in_snapped[c]);
+            self.snapped_cells.extend(hit);
+        }
         Some(snapped)
     }
 
@@ -6321,6 +6323,16 @@ mod relax_cell_tests {
             };
             run.init_active();
             run.begin_pass();
+            if case == 0 {
+                // A snap-free pass clears previous hits without consulting active cells.
+                let mut probe = run.clone();
+                probe.snapped_cells.push(0);
+                probe.in_snapped[0] = true;
+                probe.active.push(usize::MAX); // trap any lookup
+                assert_eq!(probe.rates(), Some(false));
+                assert!(probe.snapped_cells.is_empty());
+                assert!(!probe.in_snapped[0]);
+            }
             let mut masked = run.clone();
             let mut blocks = 0;
             loop {

@@ -592,6 +592,17 @@ end
         @test isapprox(_end(run, pp, "Salt.E"), [8.986666666666666, 0.0, 9.933]; atol = 1.0e-12)
         @test _solve_record(run).iterations == 3
     end
+    @testset "partial snaps read only the current slots" begin
+        vals = [ARReadState([1.0, 0.0], Int[])]
+        cell_vals = [ARReadState([0.0, 1.0], Int[])]
+        cs = (; vals, cell_vals, hit = Bool[true, false], cells = (cell_of = [2, 1],))
+        stopped = falses(2)
+        AR._relax_stop!(stopped, [[1], [2]], cs, [(1, 1), (1, 2)], ones(2), 0.0)
+        @test all(stopped)
+        @test only(vals).reads == [1]
+        @test only(cell_vals).reads == [2]
+    end
+
     @testset "relax evaluates a snapped cell again" begin
         # The stop observed of a pass is read at its snapped iterate: cell 2
         # stops once its salt 1 is 0, which the first pass's snap makes it, so

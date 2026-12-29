@@ -2075,9 +2075,6 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
     φ = zeros(nz)
     act_buf = Int[]
     aold = zeros(nz)
-    # The observeds at a snapped iterate (step 2), read only in the blocks
-    # still taking passes; `vals` keeps step 1's.
-    svals = nothing
     # Outside an owned state, reuse one copy across partial-cell passes.
     xz = nothing
     on = cells === nothing ? nothing : falses(size(cells.cells, 2))
@@ -2125,23 +2122,22 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
         hit === nothing || fill!(hit, false)
         snapped = _relax_snap!(z, rate, φ, l, vals, snap, stopped, B.of, hit, cells)
         # The capacity and stop observeds at the snapped iterate.
+        cs = vals
         if snapped
             at = cells === nothing ? nothing : _relax_active_cells!(hit_buf, hit)
             if at === nothing
-                svals = eval_frozen!(evals, ops, F, dofs, u, z, p, t; observeds_only = true)
+                cs = eval_frozen!(evals, ops, F, dofs, u, z, p, t; observeds_only = true)
             else
-                # Every other cell keeps step 1's values.
-                cell_vals === nothing ? (cell_vals = map(copy, vals)) : foreach(copyto!, cell_vals, vals)
-                svals = cell_vals
+                cell_vals === nothing && (cell_vals = map(similar, vals))
+                cs = (; vals, cell_vals, hit, cells)
                 xz === nothing && !_state_owned(u) && (xz = Float64.(u))
-                let svals = svals
+                let svals = cell_vals
                     with_z(u, dofs, z; scratch = xz) do x
                         relax_frozen!(svals, cells, x, p, t, at)
                     end
                 end
             end
         end
-        cs = snapped ? svals : vals
         _relax_stop!(stopped, B.blocks, cs, stop, φ, tol)
         if all(stopped)
             _relax_report!(last, reported, evals, ops, F, dofs, u, vals, zstart, p, t, one_block_per_cell)
@@ -2187,6 +2183,10 @@ function _relax_snap!(z, rate, φ, l, vals, snap, stopped, of, hit, cells)
     return snapped
 end
 
+# Only hit cells have fresh values in the partial evaluation buffer.
+_relax_values(cs, i) = cs
+_relax_values(cs::NamedTuple, i) = cs.hit[cs.cells.cell_of[i]] ? cs.cell_vals : cs.vals
+
 # Stop active blocks on a nonzero stop observed or convergence of every measure.
 function _relax_stop!(stopped, blocks, cs, stop, φ, tol)
     for (b, blk) in enumerate(blocks)
@@ -2200,7 +2200,7 @@ end
 # Whether a stop observed of block `blk` is nonzero.
 function _relax_halts(cs, stop, blk)
     for i in blk
-        v = _slot_value(cs, stop[i])
+        v = _slot_value(_relax_values(cs, i), stop[i])
         v !== nothing && v != 0 && return true
     end
     return false
@@ -2219,7 +2219,7 @@ function _relax_steps!(z, φ, φold, aold, rate, l, h, cs, cap, stopped, of, k)
         φold[i] = ph
         aold[i] = α
         fi = rate[i]
-        c = _slot_value(cs, cap[i])
+        c = _slot_value(_relax_values(cs, i), cap[i])
         step = if fi > 0
             τ = c / fi
             τ == 0 ? 0.0 : α * τ * fi
