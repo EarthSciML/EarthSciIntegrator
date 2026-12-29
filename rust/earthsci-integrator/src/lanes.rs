@@ -608,9 +608,21 @@ pub(crate) struct Request {
 pub(crate) struct Inputs {
     /// Unlike that of any others of the process.
     id: u64,
-    /// The program's parameters.
+    /// The places of the program's parameters the document may read, when they
+    /// are known, and the values of these (of all otherwise). Every document of
+    /// a plan declares the parameters of the whole model, and reads few of them.
+    reads: Option<Arc<[usize]>>,
     p: Vec<f64>,
     fs: earthsci_ast::ForcingSet,
+}
+
+/// Whether a program that reads the ranges `reads` (offset, length; ascending)
+/// of its state may read the element `slot`: any, where they are not known.
+fn may_read(reads: Option<&[(usize, usize)]>, slot: usize) -> bool {
+    reads.is_none_or(|reads| {
+        let after = reads.partition_point(|&(off, _)| off <= slot);
+        (reads[..after].last()).is_some_and(|&(off, n)| slot < off + n)
+    })
 }
 
 /// An id unlike any other this has given.
@@ -620,46 +632,55 @@ fn unique_id() -> u64 {
 }
 
 impl Inputs {
-    pub(crate) fn new(p: Vec<f64>, fs: &earthsci_ast::ForcingSet) -> Arc<Inputs> {
-        Arc::new(Inputs {
+    /// The inputs of a document of `n` parameters, `p` of each place, that may
+    /// read those at `reads` (`None`: any).
+    pub(crate) fn new(
+        n: usize,
+        p: impl Fn(usize) -> f64,
+        reads: Option<&Arc<[usize]>>,
+        fs: &earthsci_ast::ForcingSet,
+    ) -> Inputs {
+        Inputs {
             id: unique_id(),
-            p,
+            reads: reads.cloned(),
+            p: match reads {
+                Some(reads) => reads.iter().map(|&k| p(k)).collect(),
+                None => (0..n).map(p).collect(),
+            },
             fs: fs.clone(),
-        })
+        }
     }
 
-    /// Whether they are these parameters, bit for bit, and this forcing set.
-    pub(crate) fn are(&self, p: &[f64], fs: &earthsci_ast::ForcingSet) -> bool {
-        self.fs.epoch() == fs.epoch()
-            && self.p.len() == p.len()
-            && (self.p.iter().zip(p)).all(|(a, b)| a.to_bits() == b.to_bits())
+    /// Whether two inputs of one document are the same forcing set and, bit
+    /// for bit, the same parameters.
+    pub(crate) fn same(&self, other: &Inputs) -> bool {
+        self.id == other.id
+            || self.fs.epoch() == other.fs.epoch()
+                && self.p.len() == other.p.len()
+                && (self.p.iter().zip(&other.p)).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    /// Writes the values into a program's parameters `to`, whose other places
+    /// the document does not read and which stay as they are.
+    fn write(&self, to: &mut [f64]) {
+        match &self.reads {
+            Some(reads) => reads.iter().zip(&self.p).for_each(|(&k, &v)| to[k] = v),
+            None => to.copy_from_slice(&self.p),
+        }
     }
 }
 
 impl Request {
     /// Whether two requests of one document can be lanes of one call: the
     /// same forcing set and the same values, bit for bit, of the parameters
-    /// the document reads. Every document of a plan declares the parameters
-    /// of the whole model, and reads few of them.
+    /// the document reads.
     pub(crate) fn shares_call(&self, r: &Request) -> bool {
-        let (a, b) = (&*self.inputs, &*r.inputs);
-        let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
-        a.id == b.id
-            || a.fs.epoch() == b.fs.epoch()
-                && a.p.len() == b.p.len()
-                && match self.target.parameter_reads() {
-                    Some(reads) => reads.iter().all(|&k| same((&a.p[k], &b.p[k]))),
-                    None => a.p.iter().zip(&b.p).all(same),
-                }
+        self.inputs.same(&r.inputs)
     }
 
     /// The forcing set and the values of the parameters the document reads.
     fn inputs_key(&self) -> InputKey {
-        let p = &self.inputs.p;
-        let bits = match self.target.parameter_reads() {
-            Some(reads) => reads.iter().map(|&k| p[k].to_bits()).collect(),
-            None => p.iter().map(|x| x.to_bits()).collect(),
-        };
+        let bits = self.inputs.p.iter().map(|x| x.to_bits()).collect();
         (self.inputs.fs.epoch(), bits)
     }
 
@@ -710,15 +731,6 @@ enum Target {
 }
 
 impl Target {
-    /// The places of the scalar parameters the document may read, where that
-    /// is known.
-    fn parameter_reads(&self) -> Option<&[usize]> {
-        match self {
-            Target::Leaf { .. } => None,
-            Target::Cells { lanes, .. } => lanes.parameter_reads.as_deref(),
-        }
-    }
-
     /// Whether two requests evaluate the same document (and may share a
     /// call when their forcing sets and parameters agree too).
     fn same_document(&self, other: &Target) -> bool {
@@ -775,14 +787,10 @@ impl LaneOps {
                 })
                 .collect()
         };
-        let pv = d
-            .p_of
-            .iter()
-            .map(|s| match *s {
-                crate::planned::ParamSource::P(k) => p[k],
-                crate::planned::ParamSource::Fixed(v) => v,
-            })
-            .collect();
+        let pv = |i: usize| match d.p_of[i] {
+            crate::planned::ParamSource::P(k) => p[k],
+            crate::planned::ParamSource::Fixed(v) => v,
+        };
         let fs = d
             .array_inputs
             .forcing_set(&d.prog, self.timeline.at(t), p)?;
@@ -795,7 +803,7 @@ impl LaneOps {
             u: col(&d.u_fill),
             aux: col(&d.aux_fill),
             t,
-            inputs: Inputs::new(pv, &fs),
+            inputs: Arc::new(Inputs::new(d.p_of.len(), pv, None, &fs)),
             own: Default::default(),
         })
     }
@@ -1029,8 +1037,7 @@ impl LaneDoc {
                 }
             }
         }
-        s.p.clear();
-        s.p.extend_from_slice(&chunk[0].inputs.p);
+        chunk[0].inputs.write(&mut s.p);
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::profile::lane_document(&self.label, read, || {
@@ -1469,13 +1476,15 @@ pub(crate) struct CellLanes {
     /// on first use from `source`; `None` inside when its layout is another.
     docs: Vec<std::sync::OnceLock<Option<LaneDoc>>>,
     source: LaneSource,
-    /// The places of the scalar parameters the document may read.
-    parameter_reads: Option<Vec<usize>>,
-    /// Per input element, in fill order: its slot at the cell origin and
+    /// The places of the scalar parameters the document may read, when they are
+    /// known.
+    parameter_reads: Option<Arc<[usize]>>,
+    /// Per input element the document may read (all of a cell's where that is
+    /// not known), in fill order: its slot at the cell origin and
     /// its block (an index into `axes`).
     gather: Vec<(usize, usize)>,
-    /// Per element of a written block: its lane element, its slot at the
-    /// cell origin and its block.
+    /// Per element of a written block that the document's reader takes: its
+    /// lane element, its slot at the cell origin and its block.
     scatter: Vec<(usize, usize, usize)>,
     /// Per lane block, the whole-domain stride and storage origin of each
     /// lane set's axis.
@@ -1530,10 +1539,19 @@ struct ColumnPrograms {
 /// forcing set, the oldest first.
 #[derive(Default)]
 struct Gathered {
+    /// Scratch in program order. Only the parameters read are overwritten.
+    p: Vec<f64>,
     of: Vec<(InputKey, HashMap<Vec<i32>, OwnLane>)>,
     /// The most columns one call has gathered for.
     most: usize,
     next: u64,
+}
+
+impl Gathered {
+    fn prepare_parameters(&mut self, inputs: &Inputs, len: usize) {
+        self.p.resize(len, 0.0);
+        inputs.write(&mut self.p);
+    }
 }
 
 /// One lane's gathered inputs: lane `lane` of `of`. `id` is unlike that of
@@ -1633,6 +1651,10 @@ impl ColumnPrograms {
                     new.push(r);
                 }
             }
+            let Some(first) = new.first() else {
+                continue;
+            };
+            kept.prepare_parameters(&first.inputs, self.source.p_of.len());
             let mut done = 0;
             for k in sizes.cover(new.len()) {
                 let doc = (self.docs[k].get_or_init(|| self.source.build(sizes.sizes()[k])))
@@ -1644,9 +1666,9 @@ impl ColumnPrograms {
                     .flat_map(|r| r.target.coords().iter().copied())
                     .collect();
                 let mut own = doc.lanes.lane_inputs();
-                let (Inputs { p, fs, .. }, t) = (&*part[0].inputs, part[0].t);
+                let (inputs, t) = (&*part[0].inputs, part[0].t);
                 (doc.lanes)
-                    .gather_lane_inputs(&mut own, p, t, fs, &cells, part.len())
+                    .gather_lane_inputs(&mut own, &kept.p, t, &inputs.fs, &cells, part.len())
                     .map_err(|e| format!("EarthSciAST lane inputs: {e}"))?;
                 let own = Arc::new(own);
                 for (lane, r) in part.iter().enumerate() {
@@ -1868,6 +1890,11 @@ impl CellLanes {
         let whole = prog.layout();
         let writes: std::collections::HashSet<&str> =
             prog.writes().iter().map(String::as_str).collect();
+        // A lane's result does not depend on the elements the whole program
+        // does not read, since it is that program's result at the cell: they
+        // are neither gathered nor compared, and stay as they are in a call's
+        // buffers.
+        let reads = prog.state_reads();
         let mut gather = Vec::new();
         let mut fill: Vec<(usize, Source)> = Vec::new();
         let mut scatter = Vec::new();
@@ -1907,9 +1934,11 @@ impl CellLanes {
             axes.push(cell_axes);
             let written = writes.contains(b.name.as_str());
             for (e, &slot) in column.iter().enumerate() {
-                gather.push((slot, k));
-                fill.push((b.offset + e, Source::Leaf(0)));
-                if written {
+                if may_read(reads.as_deref(), slot) {
+                    gather.push((slot, k));
+                    fill.push((b.offset + e, Source::Leaf(0)));
+                }
+                if written && doc.hands_back(slot) {
                     scatter.push((b.offset + e, slot, k));
                 }
             }
@@ -1934,7 +1963,7 @@ impl CellLanes {
         Some(Arc::new(CellLanes {
             sizes,
             docs,
-            parameter_reads: source.prog.program().parameter_reads(),
+            parameter_reads: source.prog.program().parameter_reads().map(Arc::from),
             source,
             gather,
             scatter,
@@ -2010,11 +2039,10 @@ impl CellLanes {
         }
         let prog = self.source.prog.program();
         let mut names = columns.names.clone();
-        let bits = |x: &[f64], y: &[f64]| x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits());
-        let read = |k: &usize| (self.parameter_reads.as_ref()).is_none_or(|r| r.contains(k));
-        for (k, name) in (prog.parameters().iter().enumerate()).filter(|(k, _)| read(k)) {
-            if !bits(&a.inputs.p[k..=k], &b.inputs.p[k..=k]) {
-                names.push(name.name.clone());
+        for (at, (x, y)) in a.inputs.p.iter().zip(&b.inputs.p).enumerate() {
+            if x.to_bits() != y.to_bits() {
+                let k = self.parameter_reads.as_ref().map_or(at, |reads| reads[at]);
+                names.push(prog.parameters()[k].name.clone());
             }
         }
         for (k, slot) in prog.forcing_slots().iter().enumerate() {
@@ -2079,6 +2107,18 @@ impl CellLanes {
                 .all(|(&c, &(lo, hi))| i64::from(c) >= lo && i64::from(c) <= hi)
     }
 
+    /// The places of the parameters the document may read, when they are known.
+    pub(crate) fn parameter_reads(&self) -> Option<&Arc<[usize]>> {
+        self.parameter_reads.as_ref()
+    }
+
+    /// The inputs of an evaluation with the program's parameters `p` and the
+    /// forcing set `fs`.
+    pub(crate) fn inputs(&self, p: &[f64], fs: &earthsci_ast::ForcingSet) -> Arc<Inputs> {
+        let reads = self.parameter_reads.as_ref();
+        Arc::new(Inputs::new(p.len(), |k| p[k], reads, fs))
+    }
+
     /// The request of an evaluation of the document at `cell` with the
     /// whole-domain state `u` and `inputs` at time `t`: the cell's column of
     /// `u`.
@@ -2135,7 +2175,7 @@ impl CellLanes {
         cell: &[i32],
         du: &mut [f64],
     ) -> Result<(), String> {
-        let r = self.request(u, &Inputs::new(p.to_vec(), fs), t, cell);
+        let r = self.request(u, &self.inputs(p, fs), t, cell);
         let out = b.submit(lane, r)?;
         self.scatter(&out, cell, du);
         Ok(())
@@ -2583,7 +2623,7 @@ fn same_request(a: &Request, b: &Request) -> bool {
     a.target.same_document(&b.target)
         && a.target.coords() == b.target.coords()
         && a.t.to_bits() == b.t.to_bits()
-        && b.inputs.are(&a.inputs.p, &a.inputs.fs)
+        && a.inputs.same(&b.inputs)
         && bits(&a.u, &b.u)
         && bits(&a.aux, &b.aux)
 }
@@ -2603,7 +2643,7 @@ impl CellLanes {
         cell: &[i32],
         du: &mut [f64],
     ) -> Option<Result<(), String>> {
-        let req = self.request(u, &Inputs::new(p.to_vec(), fs), t, cell);
+        let req = self.request(u, &self.inputs(p, fs), t, cell);
         let served = ROUND.with(|r| {
             let mut r = r.borrow_mut();
             let st = r.as_mut()?;
@@ -2763,6 +2803,15 @@ fn request_hash(r: &Request) -> u64 {
 }
 
 impl NodeLane {
+    #[cfg(test)]
+    pub(crate) fn assert_shared_inputs(&self) {
+        assert_eq!(self.pending.len(), 2);
+        assert!(Arc::ptr_eq(
+            &self.pending[0].inputs,
+            &self.pending[1].inputs
+        ));
+    }
+
     /// Starts a run of the lane's node: nothing collected, no loop numbers
     /// given out, no effects.
     fn begin(&mut self) {
@@ -3087,8 +3136,9 @@ impl CellLanes {
             let mut cols: Vec<Option<Vec<f64>>> = Vec::new();
             let mut missing = Vec::new();
             let mut fresh = false;
+            let inputs = self.inputs(p, fs);
             for cell in cells.chunks_exact(d.max(1)) {
-                let r = self.request(u, &Inputs::new(p.to_vec(), fs), t, cell);
+                let r = self.request(u, &inputs, t, cell);
                 let h = request_hash(&r);
                 match nl.lookup(&r, h) {
                     Some((Ok(col), new)) => {
@@ -3126,6 +3176,72 @@ mod tests {
     fn calls(sizes: &[usize], n: usize) -> Vec<usize> {
         let s = CallSizes::new(sizes).unwrap();
         s.cover(n).map(|k| s.sizes()[k]).collect()
+    }
+
+    #[test]
+    fn an_element_is_gathered_unless_it_is_known_not_to_be_read() {
+        let gathered = |reads: Option<&[(usize, usize)]>| -> Vec<usize> {
+            (0..8).filter(|&slot| may_read(reads, slot)).collect()
+        };
+        assert_eq!(gathered(Some(&[(1, 2), (5, 1)])), [1, 2, 5]);
+        assert!(gathered(Some(&[])).is_empty());
+        assert_eq!(gathered(None), [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn inputs_hold_the_parameters_read_or_all_where_that_is_not_known() {
+        let doc = serde_json::json!({
+            "esm": "2.4.0", "metadata": {"name": "parameters"},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "default": 0.0},
+                    "a": {"type": "parameter", "default": 1.0},
+                    "b": {"type": "parameter", "default": 2.0},
+                    "c": {"type": "parameter", "default": 3.0}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "b"}
+                ]
+            }}
+        });
+        let dofs =
+            earthsci_integrator_planner::numeric::Dofs::from_shapes([("M.x".into(), vec![])]);
+        let prog = Program::new(&doc, (0.0, 1.0), &dofs).unwrap();
+        let prog = prog.program();
+        let reads: Arc<[usize]> = prog.parameter_reads().expect("a native program").into();
+        let place = |name: &str| {
+            let mut names = prog.parameters().iter().map(|p| &p.name);
+            names.position(|n| n == name).expect("a parameter")
+        };
+        assert_eq!(*reads, [place("M.b")]);
+
+        let fs = prog.default_forcing();
+        let p = vec![1.0, 2.0, 3.0];
+        let mut q = p.clone();
+        q[place("M.c")] = 5.0;
+        let of = |p: &[f64], reads| Inputs::new(p.len(), |k| p[k], reads, &fs);
+        let written = |inputs: Inputs| {
+            let mut to = vec![-1.0; 3];
+            inputs.write(&mut to);
+            to
+        };
+        // They differ in a parameter that is not read.
+        assert!(of(&p, Some(&reads)).same(&of(&q, Some(&reads))));
+        let mut read = vec![-1.0; 3];
+        read[place("M.b")] = p[place("M.b")];
+        assert_eq!(written(of(&p, Some(&reads))), read);
+
+        let mut gathered = Gathered::default();
+        gathered.prepare_parameters(&of(&p, None), p.len());
+        let buffer = gathered.p.as_ptr();
+        q[place("M.b")] = 7.0;
+        gathered.prepare_parameters(&of(&q, Some(&reads)), q.len());
+        assert_eq!(gathered.p.as_ptr(), buffer);
+        assert_eq!(gathered.p[place("M.b")], 7.0);
+        assert_eq!(gathered.p[place("M.c")], p[place("M.c")]);
+        // Where it is not known what is read, every parameter counts.
+        assert!(!of(&p, None).same(&of(&q, None)));
+        assert_eq!(written(of(&q, None)), q);
     }
 
     #[test]

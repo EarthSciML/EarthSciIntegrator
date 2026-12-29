@@ -310,47 +310,121 @@ jobs:
       - name: Whole-step XLA tests, within tolerance (the runner's ISA)
         run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --features xla --lib --test xla_step_m1 --test xla_step_m2 --test xla_kept --test handed_observeds_runtime --test solve_invariants_runtime
 
-  python:
+  # The example program that the Python tests and suites make plans with.
+  planner:
     needs: approve
-    name: Python
+    name: Planner for Python
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: cargo build --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --example plan_one
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan_one
+          path: rust/target/debug/examples/plan_one
+          if-no-files-found: error
+
+  python-tests:
+    needs: planner
+    name: Python tests (${{ matrix.part }} of ${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Any number of parts will do: the job's place in the matrix says which
+        # of them it runs. python/tests/shards.py divides the test files, and
+        # python/tests/test_shards.py checks that no file is left out.
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    env: &python-env
       # Times, parameters and error norms are 64-bit; the package checks this.
       JAX_ENABLE_X64: "1"
       JAX_PLATFORMS: cpu
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - &python-setup
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install -e "./python[test,dev]"
-      # Share compiled CPU executables across pytest workers and the M1 CLI.
+      # EarthSciAST comes from the commit in requirements-plan.txt, EarthSciIO
+      # from its latest release.
+      - &python-install
+        run: pip install -r python/requirements-plan.txt -e "./python[plan,test,dev]"
+      # Keep separate archives for each test shard and the conformance suites.
       # Only trusted main pushes publish executable cache entries.
-      - name: Configure JAX compilation cache
+      - &jax-configure
+        name: Configure JAX compilation cache
         id: jax
         run: |
           echo "JAX_COMPILATION_CACHE_DIR=$RUNNER_TEMP/jax-cache" >> "$GITHUB_ENV"
           echo "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0.1" >> "$GITHUB_ENV"
           # Start a new archive each month to retire obsolete programs.
           version=$(python -c 'import jaxlib; print(jaxlib.__version__)')
-          echo "prefix=jax-cpu-$RUNNER_ARCH-$version-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
+          echo "prefix=jax-cpu-${{ github.job }}-${{ strategy.job-index }}-$RUNNER_ARCH-$version-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
+      - &jax-restore
+        uses: actions/cache/restore@v6
         id: jax-cache
         with:
           path: ${{ runner.temp }}/jax-cache
           key: ${{ steps.jax.outputs.prefix }}${{ hashFiles('python/**/*.py') }}
           restore-keys: ${{ steps.jax.outputs.prefix }}
+      - &planner-download
+        uses: actions/download-artifact@v8
+        with:
+          name: plan_one
+          path: planner
+      # An artifact does not keep the permission to execute.
+      - &planner-executable
+        run: |
+          chmod +x planner/plan_one
+          echo "EARTHSCI_PLANNER=$PWD/planner/plan_one" >> "$GITHUB_ENV"
+      # Everything that a test can be skipped for want of is installed here.
+      - name: Tests
+        run: |
+          files=$(python tests/shards.py files "$PART_INDEX" "$PART_COUNT")
+          # Measure scaling without competing workers. Exit 5 means this
+          # shard has no timing tests. Still run the rest after a failure.
+          timing_status=0
+          python -m pytest -q -m solver_timing $files || timing_status=$?
+          if [ "$timing_status" -eq 5 ]; then timing_status=0; fi
+          python -m pytest -q -n auto -m "not solver_timing" --durations=20 $files
+          exit "$timing_status"
+        working-directory: python
+        env:
+          EARTHSCI_SKIPS_FAIL: "1"
+          PART_INDEX: ${{ strategy.job-index }}
+          PART_COUNT: ${{ strategy.job-total }}
+      - &jax-save
+        uses: actions/cache/save@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.jax-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/jax-cache
+          key: ${{ steps.jax-cache.outputs.cache-primary-key }}
+
+  python:
+    needs: planner
+    name: Python
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: *python-env
+    steps:
+      - uses: actions/checkout@v7
+      - *python-setup
+      - *python-install
+      - *jax-configure
+      - *jax-restore
       - run: ruff check . && ruff format --check .
       - run: mypy src
         working-directory: python
-      # Keep other pytest workers off the CPU during solver scaling measurements.
-      - name: Measure solver scaling and run Python tests
-        run: |
-          timing_status=0
-          python -m pytest -q -m solver_timing || timing_status=$?
-          python -m pytest -q -n auto -m "not solver_timing"
-          exit "$timing_status"
-        working-directory: python
+      - *planner-download
+      - *planner-executable
       # Cases that need a construct this runtime lacks are skipped by name;
       # `check` compares them with python/tests/conformance_expected.json.
       - name: M1 conformance cases
@@ -358,17 +432,44 @@ jobs:
           python -m earthsci_integrator.conformance run --suite m1 --out python-results
           python -m earthsci_integrator.conformance check --suite m1 --out python-results
           python tests/conformance/validate_schemas.py --results python-results
-      - uses: actions/cache/save@v6
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.jax-cache.outputs.cache-hit != 'true'
-        with:
-          path: ${{ runner.temp }}/jax-cache
-          key: ${{ steps.jax-cache.outputs.cache-primary-key }}
+      # `run` also runs the M1 cases that the M2 cases are compared with.
+      - name: M2 conformance cases
+        if: ${{ !cancelled() }}
+        run: |
+          python -m earthsci_integrator.conformance plan --suite m2 --plans python-m2-plans --planner "$EARTHSCI_PLANNER"
+          python -m earthsci_integrator.conformance run --suite m2 --plans python-m2-plans --out python-m2-results
+          python -m earthsci_integrator.conformance check --suite m2 --plans python-m2-plans --out python-m2-results
+          python tests/conformance/validate_schemas.py --results python-m2-results
+      # One plan that writes Zarr streams, compared with the values that the
+      # Julia and Rust runtimes compare theirs with.
+      - name: Output conformance case
+        if: ${{ !cancelled() }}
+        run: |
+          python -m earthsci_integrator.conformance plan --suite output --plans python-output-plans --planner "$EARTHSCI_PLANNER"
+          python -m earthsci_integrator.conformance run --suite output --plans python-output-plans --out python-output-results
+          python -m earthsci_integrator.conformance check --suite output --plans python-output-plans --out python-output-results
+          python tests/conformance/validate_schemas.py --results python-output-results
+      - *jax-save
       - name: Upload conformance result files
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: python-m1-results
           path: python-results/
+          if-no-files-found: ignore
+      - name: Upload M2 result files
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-m2-results
+          path: python-m2-results/
+          if-no-files-found: ignore
+      - name: Upload output result files
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-output-results
+          path: python-output-results/
           if-no-files-found: ignore
 
   cross-language:
@@ -405,12 +506,29 @@ jobs:
         with:
           name: python-m1-results
           path: python-results
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: rust-m2-results
+          path: rust-m2-results
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: python-m2-results
+          path: python-m2-results
       # Every M1 method is implemented in both languages, so a case that
       # either implementation did not run fails the job.
       - run: python tests/conformance/m1/compare_results.py julia-results rust-results --require-both
-      # The Python runtime runs some of the cases.
+      # The Python runtime may lack a construct: its own job checks what it runs.
       - name: Python against Julia and Rust
         if: ${{ !cancelled() }}
         run: >-
           python tests/conformance/m1/compare_results.py
           julia=julia-results rust=rust-results python=python-results
+      # Julia's result files of both suites are in one directory.
+      - name: Python against Julia and Rust (M2)
+        if: ${{ !cancelled() }}
+        run: >-
+          python tests/conformance/m1/compare_results.py
+          --cases tests/conformance/m2/cases.json --require-both
+          julia=julia-results rust=rust-m2-results python=python-m2-results

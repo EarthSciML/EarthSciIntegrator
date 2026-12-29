@@ -2515,6 +2515,9 @@ pub(crate) struct Document {
     /// use and shared by every solve that evaluates it there: the groups of
     /// a grouped subcycle each keep their own cells and offsets (D245).
     relax_cells: RelaxPrograms,
+    /// Bitmap of the places of its program's output that its reader takes
+    /// ([`Document::handing_back`]); `None` for any.
+    results: Option<Vec<u64>>,
     /// The document's name in the run profile (spec/profile.md §3.5): its
     /// plan file's name without `.esm`.
     pub(crate) label: String,
@@ -2879,10 +2882,11 @@ impl HeldState {
                     .block_range(&x)
                     .ok_or_else(|| format!("its held-values document has no {x}"))
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<(usize, usize)>, _>>()?;
+        let taken = slots.iter().flat_map(|&(off, len)| off..off + len);
         let mut state = HeldState {
             names,
-            values,
+            values: values.handing_back(taken),
             slots,
             initial: Vec::new(),
             pool: Arc::default(),
@@ -3239,6 +3243,7 @@ impl Document {
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
             relax_cells: Mutex::new(Vec::new()),
+            results: None,
             label: String::new(),
         })
     }
@@ -3295,6 +3300,33 @@ impl Document {
         }
     }
 
+    /// This document for a reader that takes only the places `slots` of the
+    /// program's output. A document has a row for every state of the model it
+    /// was derived from, most of them zero, so the shared calls hand back only
+    /// what is taken; the other places of a served result are unspecified.
+    fn handing_back(mut self, slots: impl IntoIterator<Item = usize>) -> Document {
+        let mut taken = Vec::new();
+        for slot in slots {
+            let word = slot / 64;
+            if word >= taken.len() {
+                taken.resize(word + 1, 0);
+            }
+            taken[word] |= 1u64 << (slot % 64);
+        }
+        self.results = Some(taken);
+        self
+    }
+
+    /// Whether the document's reader may take the place `slot` of its
+    /// program's output.
+    pub(crate) fn hands_back(&self, slot: usize) -> bool {
+        self.results.as_ref().is_none_or(|taken| {
+            taken
+                .get(slot / 64)
+                .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+        })
+    }
+
     /// The evaluation at cells of the current [`CellScope`]'s sets, when
     /// there is a scope and this document has a cell program over them.
     fn scope_cells(&self) -> Option<ResolvedScope> {
@@ -3338,6 +3370,7 @@ impl Document {
             relax_lanes: Mutex::new(Vec::new()),
             relax_cells: Mutex::new(Vec::new()),
             sources: Default::default(),
+            results: self.results.clone(),
             label: self.label.clone(),
         })
     }
@@ -9290,11 +9323,12 @@ impl PlannedFrozen {
         }
         // Preserve the accumulation order of bands that contribute to the same entry.
         points.sort_by_key(|&(_, row, _)| row);
+        let values = || fslots.iter().flatten().copied();
         Ok(PlannedFrozen {
             names,
-            resid,
-            observeds,
-            jac,
+            resid: resid.handing_back(values().chain(gslots.iter().flatten().copied())),
+            observeds: observeds.map(|doc| doc.handing_back(values())),
+            jac: jac.map(|doc| doc.handing_back(points.iter().map(|&(k, _, _)| k))),
             nf: lf.n,
             fromf: {
                 let mut fromf = vec![usize::MAX; lf.n];
@@ -9641,7 +9675,7 @@ impl DocCells {
             &extra,
             cells,
             |u, p, _| {
-                let inputs = crate::lanes::Inputs::new(p.to_vec(), &fs);
+                let inputs = lanes.inputs(p, &fs);
                 out.extend(
                     cells
                         .chunks_exact(self.sets.len())
@@ -9787,6 +9821,7 @@ impl Document {
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
             relax_cells: Mutex::new(Vec::new()),
+            results: self.results.clone(),
             label: self.label.clone(),
         })
     }
@@ -11453,6 +11488,9 @@ fn build_operator(
             .collect(),
         other: names("other"),
     });
+    let rows = rhs_writes.iter().flat_map(|&(_, off, len)| off..off + len);
+    let rhs = rhs.handing_back(rows);
+    let jacobian = jacobian.map(|doc| doc.handing_back(points.iter().map(|&(k, _, _)| k)));
     Ok(PlannedOperator {
         name: name.to_string(),
         class: entry["locality"]["class"]
@@ -12694,6 +12732,54 @@ mod tests {
                 .collect();
             assert_eq!(points_among(&points, &by_row, &dofs), scan, "{dofs:?}");
         }
+    }
+
+    #[test]
+    fn a_shared_call_hands_back_only_what_the_reader_takes() {
+        let doc = serde_json::json!({
+            "esm": "2.4.0", "metadata": {"name": "results"},
+            "index_sets": {"lev": {"kind": "interval", "size": 3}},
+            "models": {"M": {
+                "variables": {
+                    "x": {"type": "unknown", "shape": ["lev"], "default": 1.0},
+                    "y": {"type": "unknown", "shape": ["lev"], "default": 2.0}
+                },
+                "equations": [
+                    {"lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "y"},
+                    {"lhs": {"op": "D", "args": ["y"], "wrt": "t"}, "rhs": 0.0}
+                ]
+            }}
+        });
+        let dofs = Dofs::from_shapes([("M.x".into(), vec![3]), ("M.y".into(), vec![3])]);
+        let prog = Program::new(&doc, (0.0, 1.0), &dofs).unwrap();
+        let (off, len) = prog.block_range("M.x").unwrap();
+        let make = || {
+            let prog = RhsProgram::clone(prog.program());
+            let timeline = Arc::new(ForcingTimeline::empty(0.0));
+            Document::new(prog, &dofs, &[], &BTreeMap::new(), timeline).unwrap()
+        };
+        let lanes = crate::lanes::CellLanes::new(&make(), &["lev".to_string()]).unwrap();
+        let mut node = crate::lanes::NodeLane::default();
+        let fs = prog.program().default_forcing();
+        node.run(|| lanes.node_eval(&[0.0; 6], &[], 0.0, &fs, &[1, 2], &mut [0.0; 6]))
+            .unwrap()
+            .unwrap_err();
+        node.assert_shared_inputs();
+
+        let handed = |doc: Document| {
+            let lanes = crate::lanes::CellLanes::new(&doc, &["lev".to_string()]).unwrap();
+            let mut places: Vec<usize> = lanes.written(&[2]).into_keys().collect();
+            places.sort_unstable();
+            places
+        };
+        let (y, _) = prog.block_range("M.y").unwrap();
+        let mut both = vec![off + 1, y + 1];
+        both.sort_unstable();
+        let selected = make().handing_back([y, off, y]);
+        assert_eq!(selected.results.as_ref().unwrap().len(), 1);
+        assert_eq!(handed(selected), both);
+        assert_eq!(handed(make()), both);
+        assert_eq!(handed(make().handing_back(off..off + len)), [off + 1]);
     }
 
     #[test]
