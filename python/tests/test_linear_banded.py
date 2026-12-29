@@ -236,6 +236,7 @@ def test_the_program_grows_with_neither_unknowns_nor_columns():
     assert count(40, 100, 1) == count(40, 1000, 1) == count(400, 100, 1)
 
 
+@pytest.mark.solver_timing
 def test_the_time_grows_as_the_unknowns_do(rng):
     def time_of(size, columns):
         layout = layout_of((size, 0, 3, 3), columns)
