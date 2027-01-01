@@ -22,7 +22,6 @@ use crate::planned::{Document, PlannedOperator};
 use crate::Scalar;
 use earthsci_ast::{LaneInputs, LaneKind, LaneProgram, RhsWorkspace};
 use earthsci_integrator_planner::numeric::Program;
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -49,8 +48,7 @@ struct LaneDoc {
     u_len: usize,
     aux_len: usize,
     pool: Mutex<Vec<Scratch>>,
-    /// As many as the most calls of this size one evaluation has made.
-    own: Mutex<Vec<OwnBuffers>>,
+    own: Mutex<BufferPool>,
     /// Lane-program calls made, over the program's life (tests read it
     /// through [`LaneOps::calls`]).
     calls: std::sync::atomic::AtomicUsize,
@@ -104,8 +102,6 @@ impl LaneStates {
 struct OwnBuffers {
     states: LaneStates,
     own: Option<OwnInputs>,
-    /// Their place among the buffers of an evaluation's calls ([`Placing::take`]).
-    rank: (Reverse<usize>, usize),
 }
 
 /// The inputs that the lanes of a call have of their own, and per lane which
@@ -1031,7 +1027,6 @@ impl LaneDoc {
         OwnBuffers {
             states: self.states(),
             own: own.then(|| self.own_inputs()),
-            rank: Default::default(),
         }
     }
 
@@ -1104,7 +1099,7 @@ impl LaneDoc {
             cells,
         } = s;
         let (states, own) = match kept {
-            Some(OwnBuffers { states, own, .. }) => (states, own.as_ref().map(|own| &own.values)),
+            Some(OwnBuffers { states, own }) => (states, own.as_ref().map(|own| &own.values)),
             None => (states, None),
         };
         let mut held = 0;
@@ -1790,9 +1785,64 @@ struct Placing<'r> {
     /// first, the calls made with them, and the requests in the order in
     /// which they fill lanes that hold none: first those that are in no
     /// buffers, then those of the last buffers.
-    buffers: Vec<OwnBuffers>,
+    pool: BufferPool,
     calls: usize,
-    fill: std::vec::IntoIter<usize>,
+    fill: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+struct BufferPool {
+    buffers: Vec<OwnBuffers>,
+    sort: SortScratch,
+    home: Vec<usize>,
+    order: Vec<usize>,
+}
+
+#[derive(Default)]
+struct SortScratch {
+    dest: Vec<usize>,
+    next: Vec<usize>,
+}
+
+/// Stable counting sort, largest key first. Both placement keys are bounded
+/// by the number of lanes or buffers, so each pass takes linear work.
+fn descending_by_key<T>(
+    scratch: &mut SortScratch,
+    items: &mut [T],
+    max: usize,
+    key: impl FnMut(&T) -> usize,
+) {
+    if items.len() < 2 {
+        return;
+    }
+    let SortScratch { dest, next } = scratch;
+    dest.clear();
+    dest.extend(items.iter().map(key));
+    if dest.windows(2).all(|w| w[0] >= w[1]) {
+        return;
+    }
+    next.clear();
+    next.resize(max + 1, 0);
+    for &k in dest.iter() {
+        next[k] += 1;
+    }
+    let mut start = 0;
+    for count in next.iter_mut().rev() {
+        start += std::mem::replace(count, start);
+    }
+    // Assign destinations in input order so ties keep their order.
+    for k in dest.iter_mut() {
+        let slot = &mut next[*k];
+        *k = *slot;
+        *slot += 1;
+    }
+    for i in 0..items.len() {
+        while dest[i] != i {
+            let j = dest[i];
+            items.swap(i, j);
+            dest.swap(i, j);
+        }
+    }
 }
 
 impl<'r> Placing<'r> {
@@ -1815,9 +1865,9 @@ impl<'r> Placing<'r> {
             by_unchanged,
             by_own,
             placed: vec![false; reqs.len()],
-            buffers: Vec::new(),
+            pool: BufferPool::default(),
             calls: 0,
-            fill: Vec::new().into_iter(),
+            fill: 0..0,
         }
     }
 
@@ -1844,38 +1894,49 @@ impl<'r> Placing<'r> {
     /// Takes the buffers of `doc`, for the calls that follow.
     fn take(&mut self, doc: &LaneDoc) {
         self.calls = 0;
-        let mut buffers = std::mem::take(&mut *doc.own.lock().expect("lane buffers"));
-        // Both orders break ties by the index, so that the sorts need no list.
-        for (k, b) in buffers.iter_mut().enumerate() {
-            let waiting = self.held(b).filter(|&e| !self.placed[e]).count();
-            b.rank = (Reverse(waiting), k);
-        }
-        buffers.sort_unstable_by_key(|b| b.rank);
-        let mut home = vec![buffers.len(); self.reqs.len()];
+        let mut pool = std::mem::take(&mut *doc.own.lock().expect("lane buffers"));
+        let BufferPool {
+            buffers,
+            sort,
+            home,
+            order,
+        } = &mut pool;
+        descending_by_key(sort, buffers, doc.lanes.capacity(), |b| {
+            self.held(b).filter(|&e| !self.placed[e]).count()
+        });
+        home.clear();
+        home.resize(self.reqs.len(), buffers.len());
         for (k, b) in buffers.iter().enumerate() {
             for e in self.held(b) {
                 home[e] = home[e].min(k);
             }
         }
-        let mut fill: Vec<usize> = (0..self.reqs.len()).filter(|&e| !self.placed[e]).collect();
-        fill.sort_unstable_by_key(|&e| (Reverse(home[e]), e));
-        self.fill = fill.into_iter();
-        self.buffers = buffers;
+        order.clear();
+        order.extend((0..self.reqs.len()).filter(|&e| !self.placed[e]));
+        descending_by_key(sort, order, buffers.len(), |&e| home[e]);
+        self.fill = 0..order.len();
+        self.pool = pool;
     }
 
     /// Returns the buffers to `doc`.
     fn give_back(&mut self, doc: &LaneDoc) {
         let mut pool = doc.own.lock().expect("lane buffers");
-        pool.append(&mut self.buffers);
+        if pool.buffers.is_empty() {
+            std::mem::swap(&mut *pool, &mut self.pool);
+        } else {
+            pool.buffers.append(&mut self.pool.buffers);
+        }
     }
 
     /// Places the next `n` requests in a call of `doc`: per lane the request,
     /// `None` for a spare lane.
     fn call(&mut self, doc: &LaneDoc, n: usize) -> Vec<Option<usize>> {
-        if self.calls == self.buffers.len() {
-            self.buffers.push(doc.own_buffers(!self.own.is_empty()));
+        if self.calls == self.pool.buffers.len() {
+            self.pool
+                .buffers
+                .push(doc.own_buffers(!self.own.is_empty()));
         }
-        let b = &self.buffers[self.calls];
+        let b = &self.pool.buffers[self.calls];
         self.calls += 1;
         let mut left = n;
         let mut lanes = vec![None; b.states.held.len()];
@@ -1894,7 +1955,12 @@ impl<'r> Placing<'r> {
             }
         }
         for lane in lanes.iter_mut().filter(|l| l.is_none()).take(left) {
-            let e = (self.fill.by_ref().find(|&e| !self.placed[e])).expect("one request is left");
+            let e = (self
+                .fill
+                .by_ref()
+                .map(|i| self.pool.order[i])
+                .find(|&e| !self.placed[e]))
+            .expect("one request is left");
             (*lane, self.placed[e]) = (Some(e), true);
         }
         lanes
@@ -1910,12 +1976,12 @@ impl<'r> Placing<'r> {
         lanes: &[Option<usize>],
         d: usize,
     ) -> Result<(), ChunkFault> {
-        let b = &self.buffers[self.calls - 1];
+        let b = &self.pool.buffers[self.calls - 1];
         let one = *lanes.iter().flatten().next().expect("a call has a lane");
         let all: Vec<usize> = (lanes.iter().enumerate())
             .map(|(l, lane)| lane.or_else(|| self.held_at(b, l)).unwrap_or(one))
             .collect();
-        let b = &mut self.buffers[self.calls - 1];
+        let b = &mut self.pool.buffers[self.calls - 1];
         if let Some(own) = &mut b.own {
             let from: Vec<&OwnLane> = all.iter().map(|&e| &self.own[e]).collect();
             doc.copy_own(own, &from).map_err(|e| ChunkFault {
@@ -3290,6 +3356,19 @@ impl CellLanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_keeps_ties_and_reads_each_key_once() {
+        let keys = [2, 0, 4, 2, 1, 4, 0];
+        let mut order = [0, 1, 2, 3, 4, 5, 6];
+        let mut reads = 0;
+        descending_by_key(&mut SortScratch::default(), &mut order, 4, |&i| {
+            reads += 1;
+            keys[i]
+        });
+        assert_eq!(order, [2, 5, 0, 3, 4, 1, 6]);
+        assert_eq!(reads, keys.len());
+    }
 
     /// The calls of `sizes` that serve `n` lanes, by size.
     fn calls(sizes: &[usize], n: usize) -> Vec<usize> {
