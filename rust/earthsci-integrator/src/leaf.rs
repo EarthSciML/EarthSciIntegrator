@@ -289,6 +289,12 @@ impl JacReuseScope {
     }
 }
 
+/// Exchanges the calling thread's trial Jacobians with `parked`, those of a
+/// lane that is not running: a batch does so before and after a lane's code.
+pub(crate) fn swap_trial_jacobians(parked: &mut Option<Box<dyn Any>>) {
+    JAC_REUSE.with(|c| std::mem::swap(&mut *c.borrow_mut(), parked));
+}
+
 impl Drop for JacReuseScope {
     fn drop(&mut self) {
         let prev = self.0.take();
@@ -303,6 +309,16 @@ fn with_trial<T: Scalar, R>(f: impl FnOnce(&mut TrialJacobians<T>) -> R) -> Opti
         let mut cache = cache.borrow_mut();
         let c = cache.as_mut()?.downcast_mut::<TrialJacobians<T>>()?;
         c.trial.then(|| f(c))
+    })
+}
+
+/// Whether the current [`JacReuseScope`] reuses a Jacobian at the point it
+/// was formed at (D219).
+fn reuses_at_point<T: Scalar>() -> bool {
+    JAC_REUSE.with(|cache| {
+        (cache.borrow().as_ref())
+            .and_then(|c| c.downcast_ref::<TrialJacobians<T>>())
+            .is_some_and(|c| c.varies.is_some())
     })
 }
 
@@ -2877,14 +2893,7 @@ impl<T: Scalar> LeafSpec<T> {
                         let dofs = unit_dofs.as_deref().unwrap_or(&self.dofs);
                         let step = (out.accepted + 1, t, h);
                         let nonfinite = self.dof_names.nonfinite(dofs, u, w.unew(), step);
-                        out.failure = match (singular, nonfinite) {
-                            (true, Some(m)) => Some(format!("singular matrix; {m}")),
-                            (true, None) => Some(format!(
-                                "singular matrix (every entry of the new state finite), in step {} of the invocation, from t = {t} with h = {h}",
-                                step.0
-                            )),
-                            (false, m) => m,
-                        };
+                        out.failure = unstable_failure(singular, nonfinite, step);
                     }
                     break;
                 }
@@ -2926,6 +2935,22 @@ impl<T: Scalar> LeafSpec<T> {
         persist.held = held.into_inner().held;
         out.rhs_calls += w.nf() as u64;
         Ok(out)
+    }
+}
+
+/// Why a fixed step `(number, t, h)` ended the invocation as `Unstable`,
+/// `nonfinite` naming the entries of the new state that are not finite.
+fn unstable_failure(
+    singular: bool,
+    nonfinite: Option<String>,
+    (n, t, h): (u64, f64, f64),
+) -> Option<String> {
+    match (singular, nonfinite) {
+        (true, Some(m)) => Some(format!("singular matrix; {m}")),
+        (true, None) => Some(format!(
+            "singular matrix (every entry of the new state finite), in step {n} of the invocation, from t = {t} with h = {h}"
+        )),
+        (false, m) => m,
     }
 }
 

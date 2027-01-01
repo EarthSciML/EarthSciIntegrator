@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "schedule_direct.rs"]
 mod direct;
 pub use direct::direct_served;
-pub(super) use direct::{direct_batch, BatchColumn};
+pub(super) use direct::{direct_batch, invariants_at, shared_fault, BatchColumn};
 
 impl<T: Scalar> Exec<'_, '_, T> {
     /// The leaf (id and index) of each group of a grouped subcycle when
@@ -220,12 +220,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     &owns[l],
                     model,
                     ex.persist[0].clone(),
-                    // The run's vector itself when the lane's is it (D260).
-                    if ex.p.as_ptr() == seed.p.as_ptr() && ex.p.len() == seed.p.len() {
-                        std::borrow::Cow::Borrowed(seed.p)
-                    } else {
-                        std::borrow::Cow::Owned(ex.p.to_vec())
-                    },
+                    ex.p.of_run(seed.p),
                     lane.a,
                     b,
                     ex.macro_dt,
@@ -286,6 +281,8 @@ pub(super) fn batch<'m, T: Scalar>(
             stages: &stages,
             group: &|l| (batch[l], &groups[batch[l]].cells),
             broken: None,
+            direct: false,
+            batch: None,
         };
         earthsci_integrator_solvers::ros_lanes::attempt(m, &mut host, &attempting);
         if let Some((l, e)) = host.broken {
@@ -342,7 +339,13 @@ fn with_own<T: Scalar, R>(
 pub(super) enum Lockstep {
     Leaves(Vec<(String, usize)>),
     Nodes,
-    Direct { compact: bool },
+    Direct {
+        compact: bool,
+    },
+    /// Groups under `tolerance`, by the direct driver of trials.
+    Trials {
+        compact: bool,
+    },
 }
 
 /// Whether a lane of a lock-step batch of nodes (D252) can run `node`: a
@@ -400,7 +403,7 @@ enum Pos {
 }
 
 /// Copy the group's contiguous leaf entries, keeping their schedule offset.
-fn node_persist(persist: &[LeafPersist], leaves: &[usize]) -> (usize, Vec<LeafPersist>) {
+pub(super) fn node_persist(persist: &[LeafPersist], leaves: &[usize]) -> (usize, Vec<LeafPersist>) {
     let start = leaves.first().copied().unwrap_or(0);
     (start, persist[start..start + leaves.len()].to_vec())
 }
