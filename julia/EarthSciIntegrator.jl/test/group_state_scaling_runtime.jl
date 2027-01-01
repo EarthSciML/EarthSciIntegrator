@@ -16,12 +16,13 @@ const GSS_FIX = joinpath(PFIX, "toy_subcycle_groups")
 
 """
 The plan of toy_subcycle_groups' `limits` case over `n` cells, every cell the
-first's parameters; with `bounded`, the solve's unknown has an observed of the
+first's parameters, and the run config's `passes` where given; with `bounded`, the solve's unknown has an observed of the
 cell's own state as its upper bound, which it never reaches; with `relaxed`,
 the solve is a relaxation grouped by cell.
 """
-function _gss_plan(n; bounded = false, relaxed = false, grouped_method = true)
+function _gss_plan(n; bounded = false, relaxed = false, grouped_method = true, passes = nothing)
     config = JSON.parsefile(joinpath(GSS_FIX, "limits.run.json"))
+    passes === nothing || (config["passes"] = passes)
     model = JSON.parsefile(joinpath(GSS_FIX, config["model"]))
     model["index_sets"]["cell"]["size"] = n
     v = model["models"]["Box"]["variables"]
@@ -109,17 +110,22 @@ end
         # The bound's observed copied whole, once and to keep it, would make
         # `large` 12 KiB more than `small` per solve.
         @test large <= 1.25 * small
-        run, pp = GSS.build_plan_run(_gss_plan(3; bounded = true))
-        # The unrestricted operator uses dense, directly indexed bounds.
+        # By default the bound reads the operator's invariant document (spec/plan.md §6.13).
+        by_default, dpp = GSS.build_plan_run(_gss_plan(3; bounded = true))
+        @test "Box.zmax" in dpp.plan["operators"]["alg"]["invariant"]
+        # The unrestricted operator uses dense, directly indexed bounds. They
+        # are evaluated here outside a solve, where an operator that reads
+        # invariant observeds is refused (spec/plan.md §6.13).
+        run, pp = GSS.build_plan_run(_gss_plan(3; bounded = true, passes = Dict("solve_invariants" => false)))
         info = pp.prob.algebraic["alg"]
         method = GSS.SolveMethod(Dict("newton" => Dict(), "maxiter" => 50, "converged" => Dict("residual" => 1.0e-12)), "z_solve")
         obs = GSS.box_observeds(GSS.SolveEvals(), [pp.prob.operators["alg"]], info, method, pp.prob.u0, pp.prob.u0[info.dofs], pp.prob.p, 0.0)
         @test obs["Box.zmax"] isa Vector{Float64}
         free, fpp = GSS.build_plan_run(_gss_plan(3))
-        GSS.forward!(run; history = true)
-        GSS.forward!(free; history = true)
+        foreach(r -> GSS.forward!(r; history = true), (run, by_default, free))
         for o in ("Box.x", "Box.z")
             @test run.u[GSS.variable_dofs(pp.prob, o)] == free.u[GSS.variable_dofs(fpp.prob, o)]
+            @test by_default.u[GSS.variable_dofs(dpp.prob, o)] == free.u[GSS.variable_dofs(fpp.prob, o)]
         end
     finally
         GSS.GROUP_WRITE_CHECK[] = check

@@ -384,7 +384,7 @@ A runtime whose only stepper is a device stepper (spec/device.md) accepts both v
 
 - `handed_observeds` (spec/plan.md §6.14, D262): an observed that several documents of one `sequence` evaluate at states that agree on what it reads is evaluated once, by a handed document at the entry of the first child that reads it, and the others read its value. It runs before `solve_invariants` (whose documents it does not rewrite) and `kept_observeds`. Defaults to `true`.
 - `kept_observeds` (spec/plan.md §6.12): the observeds that depend on parameters only are evaluated once, in the plan's kept document, and the other documents read them. Defaults to `true`.
-- `solve_invariants` (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a `solve` node, in the operator's invariant document, and those documents read them. Defaults to `false`.
+- `solve_invariants` (spec/plan.md §6.13, D251): the observeds of a solved algebraic operator's residual documents that read none of its unknowns are evaluated once per invocation of a `solve` node, in the operator's invariant document, and those documents read them. Defaults to `true`; `false` leaves the residual documents as they are, and changes no result.
 
 These are the planner's passes, done when the plan is made. EarthSciAST's optimization passes (`power_lowering`, `fuse`, ...) are another set, switched at run time when a runtime loads a plan (spec/operator-interface.md §8.1, D249); the planner refuses one of their names here (`run_config_invalid` at `/passes/<name>`), saying where it is switched, and a runtime refuses a planner pass's name in its run-time option.
 
