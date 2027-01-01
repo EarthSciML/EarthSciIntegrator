@@ -134,7 +134,7 @@ def _sum_rows(rows: np.ndarray, terms: jax.Array, count: int) -> jax.Array:
     """
     active = np.arange(count)
     counts = np.bincount(rows, minlength=count)
-    levels = []
+    levels: list[jax.Array] = []
     result = np.empty(count, dtype=int)
     offset = 0
     while True:
