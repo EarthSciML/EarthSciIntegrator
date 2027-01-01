@@ -12,11 +12,16 @@ from dataclasses import replace
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from earthsci_integrator import RunOptions, UnsupportedError, load_plan, replay, run
 from earthsci_integrator.host.tape import LeafRecord
+from earthsci_integrator.program.carry import TrialHolds
+from earthsci_integrator.program.forcing import ForcingEpochs
+from earthsci_integrator.program.method import Equations
+from earthsci_integrator.program.step_start import Lasting, StepStart
 from earthsci_integrator.schedule import Control
 from made_plans import derivative_of, op, unknown
 from plain_schedule import HeldTerm
@@ -252,7 +257,49 @@ def test_a_crossing_is_decided_with_the_value_its_step_held(modes):
     np.testing.assert_allclose(again.final_state, result.final_state, rtol=1e-12)
 
 
+def array_push():
+    return HeldTerm(
+        "push",
+        np.array([0]),
+        lambda xp, u, p, t, o: xp.diff(o("rates")),
+        formulas={"rates": lambda xp, u, p, t, o: u[0] + xp.array([1.0, 3.0])},
+        observeds=("rates",),
+        held=("rates",),
+        states=1,
+    )
+
+
+def test_switching_watch_infers_the_shape_of_a_held_array():
+    """The difference of the two held rates carries x through 1 at t = 0.5."""
+    own = Switching(lambda xp, u, t, side: 0.0 * u, lambda xp, u, t: u[:1] - 1.0, 1, 1)
+    spec = spec_for(own, [0.0], array_push(), tf=1.0, control=Control(dt0=1.0))
+    node = replace(spec.config.schedule, operators=("switching", "push"))
+    result = completed(replace(spec, config=replace(spec.config, schedule=node)))
+    np.testing.assert_allclose(steps_of(result)[0], [0.0, 0.5], atol=LINEAR, rtol=0)
+    np.testing.assert_allclose(result.final_state, [2.0], rtol=LINEAR)
+
+
 # Held inputs without surfaces
+
+
+def test_step_start_binds_an_active_operator_once(monkeypatch):
+    calls = []
+    given = HeldTerm.given
+
+    def counted(operator, values):
+        calls.append(values)
+        return given(operator, values)
+
+    monkeypatch.setattr(HeldTerm, "given", counted)
+    u = jnp.zeros(1)
+    equations = Equations(
+        (array_push(),), (slice(None),), slice(None), u, lambda h: u, ForcingEpochs(())
+    )
+    start = StepStart({"push": ("rates",)}, (), (), {})
+    last = Lasting((), TrialHolds((), ()))
+    bound, _, _ = start.equations(equations, u, 0.0, 1.0, last)
+    assert len(calls) == 1
+    np.testing.assert_array_equal(bound.operators[0].now_given["rates"], [1.0, 3.0])
 
 
 @needs_compiler

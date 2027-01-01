@@ -202,7 +202,7 @@ class StepStart:
         def ready(
             operator: Operator, holds: TrialHolds, fault: DocumentFault, *, frozen: bool = False
         ) -> tuple[Operator, TrialHolds, DocumentFault]:
-            """Return the operator with the observeds that the leaf holds for it."""
+            """Sample held observeds. Bind frozen operators here and active ones in holding()."""
             if operator.name not in self.held:
                 return operator, holds, fault
             trial, known = list(holds.values), list(holds.known)
@@ -231,9 +231,11 @@ class StepStart:
                 )
                 trial[place], known[place] = values[name], jnp.bool_(True)
                 fault = first_failed(fault, failed)
-            if not frozen:
+            if frozen:
+                operator = sampling.given(values)
+            else:
                 given[operator.name] = values
-            return sampling.given(values), TrialHolds(tuple(trial), tuple(known)), fault
+            return operator, TrialHolds(tuple(trial), tuple(known)), fault
 
         for op in equations.operators:
             _, holds, fault = ready(op, holds, fault)
