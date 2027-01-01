@@ -619,12 +619,7 @@ impl<T: Scalar> SparseBlockLu<T> {
         }
         if has_row_scaling(&self.rs) {
             if let Some(original) = &mut self.original {
-                original.data.clone_from(&matrix.data);
-                original.stored.clone_from(&matrix.stored);
-                original.columns.clone_from(&matrix.columns);
-                original.layout.clone_from(&matrix.layout);
-                original.blocks.clone_from(&matrix.blocks);
-                original.implicit_zero = matrix.implicit_zero;
+                original.clone_from(matrix);
             } else {
                 self.original = Some(matrix.clone());
             }
