@@ -192,3 +192,15 @@ end
     @test s1.forms_p == (vjp_p = true, hess_p = true, ft_vjp_p = true)
     @test EarthSciIntegrator.vjp_p!(s1, zeros(2), u, [1.0, 2.0], 0.5, ν) == zeros(2)
 end
+
+struct ColumnContribution <: AbstractOperator
+    value::Float64
+end
+EarthSciIntegrator.vjp_u!(op::ColumnContribution, out, u, p, t, w) = (out[1] += op.value * w[1]; out)
+
+@testset "Linearized IMEX accumulates overlapping columns in declared order" begin
+    ops = ColumnContribution.([1e16, -1e16, 1.0])
+    # Grouping the two explicit contributions first loses the unit term.
+    out = EarthSciIntegrator.imex_state_product!(ops, [ops[2]], zeros(1), [0.0], Float64[], 0.0, [1.0])
+    @test out == [1.0]
+end

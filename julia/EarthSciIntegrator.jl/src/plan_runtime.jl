@@ -4261,6 +4261,11 @@ function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
         return only(xs)
     end
     src = layout_positions(n -> bad("does not declare state element $n"), Lv, L)
+    function block_length(s, x)
+        n = prod(L.extents[s]; init = 1)
+        prod(Lv.extents[x]; init = 1) == n || bad("wrong length for $x of $s")
+        return n
+    end
     function inputs(m)
         idx = zeros(Int, length(L.names))
         for (s, v) in m
@@ -4269,7 +4274,7 @@ function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
                 return [Lv.offset[x] + 1]
             end
             haskey(L.offset, s) || bad("has an input for $s, which is not a state")
-            for e in 1:prod(L.extents[s]; init = 1)
+            for e in 1:block_length(s, x)
                 idx[L.offset[s] + e] = Lv.offset[x] + e
             end
         end
@@ -4284,7 +4289,7 @@ function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
     for (c, v) in outputs
         x = var(String(v))
         if haskey(L.offset, c)
-            for e in 1:prod(L.extents[c]; init = 1)
+            for e in 1:block_length(c, x)
                 push!(out, (L.offset[c] + e, Lv.offset[x] + e))
             end
         else

@@ -3894,6 +3894,20 @@ impl<T: Scalar> Bound<'_, T> {
         })
     }
 
+    /// Linearized IMEX formed only the implicit Jacobian. Accumulate both
+    /// parts in declared order (spec/operator-interface.md §3).
+    pub(crate) fn imex_state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.lift(out, u, false, &[w], |o, uu, x| {
+            for (k, op) in self.leaf.ops.iter().enumerate() {
+                if self.leaf.in_part(k, Part::Implicit) {
+                    op.vjp_u(o, uu, p, t, x[0]);
+                } else {
+                    op.state_product(o, uu, p, t, x[0]);
+                }
+            }
+        })
+    }
+
     /// `out += Σ_{k ∈ part} f_{k,p}(u)ᵀ w`.
     pub fn vjp_p_part(&self, part: Part, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
         self.model(u, &[w], |uu, x| {

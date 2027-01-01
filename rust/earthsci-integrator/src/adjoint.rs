@@ -1037,8 +1037,7 @@ fn imp_adjoint_step_with_param_count<T: Scalar>(
             w.lu.solve_t(&mut mu);
             let mut s1 = vec![T::zero(); n];
             // `refactor` formed the implicit part's Jacobian at u_n.
-            leaf.state_product_part(Part::Explicit, &mut s1, un, p, t, &mu);
-            leaf.vjp_u_part(Part::Implicit, &mut s1, un, p, t, &mu);
+            leaf.imex_state_product(&mut s1, un, p, t, &mu);
             add_psi_grad(&mut s1, leaf, mu_q);
             for (l, &x) in lam.iter_mut().zip(&s1) {
                 *l += x;

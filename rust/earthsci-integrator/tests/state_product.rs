@@ -399,3 +399,32 @@ fn an_unusable_document_is_refused() {
     let e = case.spec().err().expect("an entry without its document");
     assert!(e.contains("vjp_u"), "{e}");
 }
+
+#[test]
+fn incompatible_product_blocks_are_refused() {
+    let mut model = read(&toys().join("photostationary_cells.esm"));
+    let photo = &mut model["models"]["Photo"];
+    photo["variables"]["x"] = json!({"type": "unknown", "default": 1});
+    photo["equations"].as_array_mut().unwrap().push(json!({
+        "lhs": {"op": "D", "args": ["x"], "wrt": "t"}, "rhs": "x"
+    }));
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mixed.esm");
+    std::fs::write(&path, model.to_string()).unwrap();
+    let rc = json!({
+        "operators": {"photo": {"select": {"components": "Photo"}}},
+        "schedule": {"leaf": "photo", "alg": "RK4", "dt": 1},
+        "step": {"dt": 1},
+        "adjoint": {"functional": {"sum": "Photo.O3", "over": "final"}, "wrt": ["u0"]}
+    });
+    let case = Case::plan("mixed", path, rc, (0.0, 1.0));
+    let file = case.dir.join("plan.json");
+    let good = read(&file);
+    for key in ["lam", "vjp"] {
+        let mut bad = good.clone();
+        let map = &mut bad["operators"]["photo"]["vjp_u"][key];
+        map["Photo.O3"] = map["Photo.x"].clone();
+        std::fs::write(&file, bad.to_string()).unwrap();
+        let e = case.spec().err().expect("a scalar block for an array");
+        assert!(e.contains("wrong length") && e.contains("Photo.O3"), "{e}");
+    }
+}

@@ -595,6 +595,21 @@ function imex_linearized_step(ctx::ImplicitContext, u, p, t, h; ψ = nothing, ke
     return StepResult(u1, NaN, nothing, nf, false, false, dq, false)
 end
 
+# The implicit operators form a subsequence in declared order. Only those
+# operators formed a Jacobian at uₙ (spec/operator-interface.md §3).
+function imex_state_product!(ops, implicit, out, u, p, t, μ)
+    i = 1
+    for op in ops
+        if i <= length(implicit) && op === implicit[i]
+            vjp_u!(op, out, u, p, t, μ)
+            i += 1
+        else
+            state_product!(op, out, u, p, t, μ)
+        end
+    end
+    return out
+end
+
 function imex_linearized_adjoint(ctx::ImplicitContext, u, p, t, h, λ; ψ = nothing, np = length(p), kept = nothing)
     k, F = _stages_of(kept, () -> imex_linearized_stage(ctx, u, p, t, h))
     k === nothing && throw(ReplayMismatchError("W is singular on replay of the step at t = $t, h = $h"))
@@ -604,9 +619,7 @@ function imex_linearized_adjoint(ctx::ImplicitContext, u, p, t, h, λ; ψ = noth
     μ = lu_solve_transpose(F, rhs)
     λn = copy(λ)
     s = zeros(N)
-    # The step formed the implicit part's Jacobian at uₙ.
-    ctx.opsE === nothing || state_product!(ctx.opsE, s, u, p, t, μ)
-    vjp_u!(ctx.opsI, s, u, p, t, μ)
+    imex_state_product!(ctx.ops.ops, ctx.opsI.ops, s, u, p, t, μ)
     ψ === nothing || _addto!(s, μq, ψ.w)
     λn .+= s
     hu = zeros(N)

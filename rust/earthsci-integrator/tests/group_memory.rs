@@ -93,6 +93,7 @@ fn bytes_per_group(cells: usize) -> (f64, f64) {
 #[test]
 fn what_a_group_holds_does_not_grow_with_the_domain() {
     static_lanes_reuse_storage();
+    state_product_reuses_storage();
     let ((small, built_small), (large, built_large)) = (bytes_per_group(30), bytes_per_group(120));
     println!("bytes per group: {small} over 30 cells, {large} over 120");
     // One number more for each cell of the domain would be 720 bytes more.
@@ -155,4 +156,38 @@ fn static_lanes_reuse_storage() {
     let before = ALLOCATED.load(Ordering::Relaxed);
     attempt();
     assert_eq!(ALLOCATED.load(Ordering::Relaxed), before);
+}
+
+fn state_product_reuses_storage() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("product_memory");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut model: Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/toys/photostationary_cells.esm"
+    ))
+    .unwrap();
+    model["index_sets"]["cell"]["size"] = json!(512);
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "operators": {"photo": {"select": {"components": "Photo"}}},
+        "schedule": {"leaf": "photo", "alg": "RK4", "dt": 1},
+        "step": {"dt": 1},
+        "adjoint": {"functional": {"sum": "Photo.O3", "over": "final"}, "wrt": ["u0"]}
+    });
+    std::fs::write(dir.join("model.esm"), model.to_string()).unwrap();
+    std::fs::write(dir.join("run.json"), rc.to_string()).unwrap();
+    plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&dir.join("plan")))
+        .unwrap();
+    let lp = load_plan_with::<f64>(&dir.join("plan"), &DataOptions::default()).unwrap();
+    let op = &lp.problem.operators[0];
+    let u = &lp.problem.u0;
+    let mut out = vec![0.0; u.len()];
+    let mut product = || op.state_product(&mut out, u, &lp.problem.p, 0.0, u);
+    product();
+    let start = ALLOCATED.load(Ordering::Relaxed);
+    product();
+    let bytes = ALLOCATED.load(Ordering::Relaxed) - start;
+    assert!(op.fault().is_none(), "{:?}", op.fault());
+    assert!(bytes < (u.len() * 8) as isize, "allocated {bytes} bytes");
 }

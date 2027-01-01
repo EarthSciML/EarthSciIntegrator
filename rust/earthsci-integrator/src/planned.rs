@@ -5966,11 +5966,20 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     fn state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
         // A plan written before the kind existed has no document: its
         // products go through the Jacobian (spec/plan.md §6.6).
-        if !self.hvp.contains_key("vjp_u") {
+        let Some(base) = self.hvp.get("vjp_u") else {
             return self.jprod(out, u, p, t, w, true);
+        };
+        let result = self.shifted_product("vjp_u", p).and_then(|shifted| {
+            let h = match shifted {
+                Some(ShiftedKind::Hvp(h)) => h,
+                _ => base,
+            };
+            h.add_state_product(out, u, p, t, w)
+        });
+        if let Err(e) = result {
+            self.record("vjp_u", e);
+            out.fill(T::from_f64(f64::NAN));
         }
-        let pairs = vec![(w.iter().map(|v| v.to_f64()).collect(), vec![])];
-        self.hvp_into("vjp_u", out, u, p, t, pairs);
     }
     fn jac_over(
         &self,
@@ -10535,6 +10544,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
 pub(crate) struct PlannedHvp {
     doc: Document,
     n: usize,
+    state_input: Mutex<Vec<f64>>,
     /// Each model DOF's DOF in the product's layout.
     src: Vec<usize>,
     /// Per stage pair: each model DOF's `μ` input DOF, when it has one.
@@ -10727,10 +10737,13 @@ impl PlannedHvp {
             }
         };
         let mut src = vec![0usize; dofs.n];
-        for (st, (start, _)) in &dofs.states {
+        for (st, (start, shape)) in &dofs.states {
             let r = lv
                 .dofs_of(st)
                 .ok_or_else(|| refuse(name, path, format!("it does not declare the state {st}")))?;
+            if r.len() != shape.iter().product::<usize>() {
+                return Err(refuse(name, path, format!("wrong length for state {st}")));
+            }
             for (k, j) in r.enumerate() {
                 src[start + k] = j;
             }
@@ -10752,6 +10765,13 @@ impl PlannedHvp {
                         format!("an input for {s}, which is not a state"),
                     ));
                 };
+                if sr.len() != r.len() {
+                    return Err(refuse(
+                        name,
+                        path,
+                        format!("wrong length for input {x} of {s}"),
+                    ));
+                }
                 for (a, b) in sr.zip(r) {
                     idx[a] = Some(b);
                 }
@@ -10775,6 +10795,13 @@ impl PlannedHvp {
                 .block_range(&x)
                 .ok_or_else(|| refuse(name, path, format!("no block {x}")))?;
             if let Some(r) = dofs.dofs_of(c) {
+                if r.len() != len {
+                    return Err(refuse(
+                        name,
+                        path,
+                        format!("wrong length for output {x} of {c}"),
+                    ));
+                }
                 for (e, d) in r.enumerate() {
                     out.push((d, off + e));
                 }
@@ -10797,6 +10824,7 @@ impl PlannedHvp {
         Ok(PlannedHvp {
             doc,
             n: lv.n,
+            state_input: Mutex::default(),
             src,
             mu,
             w,
@@ -10804,6 +10832,38 @@ impl PlannedHvp {
             out,
             fout,
         })
+    }
+
+    /// A state product always overwrites the same inputs. Unmapped slots
+    /// stay zero across calls. Return the buffer after evaluation so concurrent
+    /// calls can evaluate independently.
+    fn add_state_product<T: Scalar>(
+        &self,
+        out: &mut [T],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        w: &[T],
+    ) -> Result<(), String> {
+        let mut input = std::mem::take(&mut *self.state_input.lock().unwrap());
+        input.resize(self.n, 0.0);
+        for (&j, v) in self.src.iter().zip(u) {
+            input[j] = v.to_f64();
+        }
+        for (&slot, v) in self.mu[0].iter().zip(w) {
+            if let Some(j) = slot {
+                input[j] = v.to_f64();
+            }
+        }
+        let result = self.doc.eval(&input, p, t, |du| {
+            for &(k, j) in &self.out {
+                if du[j] != 0.0 {
+                    out[k] += T::from_f64(du[j]);
+                }
+            }
+        });
+        *self.state_input.lock().unwrap() = input;
+        result
     }
 
     /// `out += ∇ Σᵢ μᵢᵀ J wᵢ` (on a time pair `∇ Σᵢ wᵢ μᵢᵀ f_t`, `wᵢ` the
