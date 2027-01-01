@@ -77,8 +77,8 @@ from ..schedule import (
 )
 from .bindings import as_index
 from .carry import KeptJacobian
-from .context import BuildContext
-from .linearization import BLOCK_SOLVERS, SOLVE_LINSOLVES, build_solve_linearization
+from .context import BuildContext, keeps_jacobian
+from .linearization import BLOCK_SOLVERS, SOLVE_LINSOLVES, Linearization, build_solve_linearization
 from .storage import cell_numbers, group_numbers
 
 
@@ -90,12 +90,7 @@ def _any_method(node: SolveNode, has: Callable[[NonlinearMethod | AlternateMetho
 
 def keeps_jacobian_through_subcycle(node: SolveNode) -> bool:
     """Return whether an iteration of the node has `newton.chord: "subcycle"`."""
-    return _any_method(
-        node,
-        lambda method: (
-            isinstance(method.iteration, Newton) and method.iteration.chord == "subcycle"
-        ),
-    )
+    return _any_method(node, keeps_jacobian)
 
 
 UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
@@ -674,7 +669,6 @@ class Invocation:
             operators = tuple(cast(HoldingOperator, each).given(held) for each in operators)
             observeds = None if observeds is None else observeds.given(held)
         operator = operators[0]
-        size = self.context.positions(node).size
         unknowns = as_index(self.context.positions(node))
         parts = [
             as_index(np.searchsorted(self.context.positions(node), each.writes))
@@ -693,7 +687,7 @@ class Invocation:
             model = place(z)
             if len(operators) == 1:
                 return in_f64(call_operator(operator.rhs, model, p, t, forcing))
-            value, fault = jnp.zeros(size), no_document_fault()
+            value, fault = jnp.zeros(self._whole.number.size), no_document_fault()
             for each, part in zip(operators, parts, strict=True):
                 made = in_f64(call_operator(each.rhs, model, p, t, forcing))
                 value = value.at[part].set(made.value)
@@ -713,7 +707,7 @@ class Invocation:
             observeds=None if observeds is None else sample,
             layout=None,
             solver=None,
-            linear_blocks=Blocks.whole(size),
+            linear_blocks=self._whole,
             block_solve=False,
             independent=False,
             bounded=self._bounded,
@@ -733,27 +727,54 @@ class Invocation:
         if freezes:
             assert observeds is not None and observeds.frozen is not None
             differentiated = (observeds.frozen,)
-        formed = build_solve_linearization(node, linsolve, self.context, differentiated)
-        by_cell = linsolve.kind in BLOCK_SOLVERS
-        cells = cell_numbers(operator, self.states) if by_cell else None
+        if method is node.method and keeps_jacobian(method):
+            formed, blocks, independent = self._kept_linearization
+            if held:
+                formed = formed.given({each.name: held for each in self.operators})
+        else:
+            formed, blocks, independent = self._linearization(method, differentiated)
 
         def jacobian(z: jax.Array, p: jax.Array, values: _Values) -> Evaluation:
             linear = formed.given({operator.name: values}) if freezes else formed
             return in_f64(linear.jacobian(place(z), p, t, forcing))
 
-        layout, solver = cast(BlockLayout, formed.layout), formed.solver
-        inexact = isinstance(method.iteration, Newton) and method.iteration.inexact
-        if inexact and not isinstance(solver, GMRES):
-            solver = GMRES(layout, solver if by_cell else DiagonalPreconditioner())
         return replace(
             system,
             jacobian=jacobian,
-            layout=layout,
-            solver=solver,
-            linear_blocks=system.linear_blocks if cells is None else Blocks.of(cells),
-            block_solve=by_cell,
-            independent=by_cell and not inexact and self._cells_are_independent,
+            layout=cast(BlockLayout, formed.layout),
+            solver=formed.solver,
+            linear_blocks=blocks,
+            block_solve=linsolve.kind in BLOCK_SOLVERS,
+            independent=independent,
         )
+
+    def _linearization(
+        self, method: NonlinearMethod, operators: tuple[Operator, ...]
+    ) -> tuple[Linearization, Blocks, bool]:
+        """Return the matrix and solver, their blocks and whether those are independent."""
+        linsolve = method.linsolve
+        if linsolve is None:
+            raise ConfigError(f"schedule node {self.node.id!r}: the method needs a linsolve")
+        formed = build_solve_linearization(self.node, linsolve, self.context, operators)
+        by_cell = linsolve.kind in BLOCK_SOLVERS
+        cells = cell_numbers(self.operators[0], self.states) if by_cell else None
+        blocks = self._whole if cells is None else Blocks.of(cells)
+        inexact = isinstance(method.iteration, Newton) and method.iteration.inexact
+        if inexact and not isinstance(formed.solver, GMRES):
+            solver = GMRES(
+                cast(BlockLayout, formed.layout),
+                formed.solver if by_cell else DiagonalPreconditioner(),
+            )
+            formed = replace(formed, solver=solver)
+        return formed, blocks, by_cell and not inexact and self._cells_are_independent
+
+    @cached_property
+    def _whole(self) -> Blocks:
+        return Blocks.whole(self.context.positions(self.node).size)
+
+    @cached_property
+    def _kept_linearization(self) -> tuple[Linearization, Blocks, bool]:
+        return self._linearization(self.node.method, self.operators)
 
     @cached_property
     def _cells_are_independent(self) -> bool:
@@ -791,10 +812,9 @@ class Invocation:
     def _keeping(self) -> tuple[BlockLayout, Blocks]:
         """Return the layout of the Jacobian that the node's own method forms, and the blocks
         that stop on their own, each of which keeps its rows of it."""
-        method, problem = self.node.method, self.context.problem
-        system = self._system(method, jnp.asarray(problem.u0), jnp.zeros(()), (), {})
-        assert system.layout is not None
-        return system.layout, stopping_blocks(system, *self._iteration(method))
+        formed, blocks, independent = self._kept_linearization
+        stopping = stopping_blocks(blocks, independent, *self._iteration(self.node.method))
+        return cast(BlockLayout, formed.layout), stopping
 
     def no_jacobian(self) -> KeptRows:
         """Return what a solve that keeps its Jacobian has before it formed any."""

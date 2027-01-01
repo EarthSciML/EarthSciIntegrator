@@ -11,9 +11,9 @@ from dataclasses import dataclass
 import jax
 
 from ..kernels.algebraic import KeptRows
-from ..schedule import Newton, ScheduleNode, SolveNode, SubcycleNode, children
+from ..schedule import ScheduleNode, SolveNode, SubcycleNode, children
 from .carry import Carry, KeptJacobian
-from .context import BuildContext
+from .context import BuildContext, keeps_jacobian
 from .solve_attempts import Invocation
 
 
@@ -71,6 +71,5 @@ def _keeping(node: ScheduleNode) -> list[SolveNode]:
     if isinstance(node, SubcycleNode):
         return []
     if isinstance(node, SolveNode):
-        iteration = node.method.iteration
-        return [node] if isinstance(iteration, Newton) and iteration.chord == "subcycle" else []
+        return [node] if keeps_jacobian(node.method) else []
     return [solve for child in children(node) for solve in _keeping(child)]

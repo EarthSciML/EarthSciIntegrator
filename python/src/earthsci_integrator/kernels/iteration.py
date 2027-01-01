@@ -135,17 +135,16 @@ class _Step(NamedTuple):
 
 
 def stopping_blocks(
-    system: AlgebraicSystem, method: NewtonStep | PseudoTimeStep, test: Convergence
+    blocks: Blocks, independent: bool, method: NewtonStep | PseudoTimeStep, test: Convergence
 ) -> Blocks:
     """Return the unknowns that stop together: each block of the linear system on its own, or
     all of them (spec/methods.md §15.2)."""
     alone = (
         test.by_block
-        and system.independent
+        and independent
         and test.change is None
         and not (isinstance(method, NewtonStep) and method.frozen)
     )
-    blocks = system.linear_blocks
     return blocks if alone else Blocks.whole(blocks.number.size)
 
 
@@ -157,7 +156,7 @@ def iterate(
 ) -> Attempt:
     """Return where the method ends from `start`."""
     groups = system.linear_blocks if test.by_block else Blocks.whole(start.z.size)
-    blocks = stopping_blocks(system, method, test)
+    blocks = stopping_blocks(system.linear_blocks, system.independent, method, test)
     box, scale = start.box, start.scale
     solve = _Solve(system, method, start, groups, blocks)
 
@@ -626,10 +625,14 @@ class _Solve:
             s = solver.solve(factors, b)
         singular = blocks.any(needed & ~by_position(layout, usable))
         if takes_flow is not None and not isinstance(solver, GMRES):
-            finite = by_position(layout, finite_blocks(layout, matrix))
-            flows = needed & blocks.spread(singular) & finite & self.groups.spread(takes_flow)
-            singular &= ~blocks.any(flows)
-            s = jnp.where(self.groups.spread(self.groups.any(flows)), 0.0, s)
+
+            def fallback() -> tuple[jax.Array, jax.Array]:
+                finite = by_position(layout, finite_blocks(layout, matrix))
+                flows = needed & blocks.spread(singular) & finite & self.groups.spread(takes_flow)
+                zero = self.groups.spread(self.groups.any(flows))
+                return jnp.where(zero, 0.0, s), singular & ~blocks.any(flows)
+
+            s, singular = lax.cond(jnp.any(singular), fallback, lambda: (s, singular))
         return _Linear(
             s=jnp.where(needed, s, 0.0),
             singular=singular,

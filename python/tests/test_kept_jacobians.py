@@ -15,6 +15,7 @@ import pytest
 
 import plain_solve as plain
 from earthsci_integrator import run
+from earthsci_integrator.errors import ConfigError
 from earthsci_integrator.host.tape import SolveRecord, SubcycleRecord
 from earthsci_integrator.operators.interface import (
     AlgebraicEquations,
@@ -23,6 +24,7 @@ from earthsci_integrator.operators.interface import (
 )
 from earthsci_integrator.operators.toy_algebraic import ToyObserveds, ToyResidual
 from earthsci_integrator.problem import Problem, StateLayout
+from earthsci_integrator.program import solve_attempts
 from earthsci_integrator.schedule import (
     AlternateMethod,
     MaximumLimit,
@@ -176,6 +178,34 @@ def sequence(*children, node_id="child"):
 
 DECAY = leaf("decay", "decay", alg="ForwardEuler")
 KICKED = leaf("decay", "decay", "kick", alg="Heun")
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_subcycle_chord_requires_a_primary_method_inside_a_subcycle(recovery):
+    problem = problem_of()
+    node, _ = solving(problem)
+    if recovery:
+        alternate = AlternateMethod(iteration=Newton(chord="subcycle"))
+        node, _ = solving(problem, iteration=Newton(), recover=(alternate,))
+        node = SubcycleNode(id="parts", n=2, child=node)
+    with pytest.raises(ConfigError, match="solve_chord_invalid"):
+        run(spec_of(problem, node, (0.0, 1.0), 0.5, [0.5, 1.0]))
+
+
+def test_kept_storage_and_solve_share_one_linearization(monkeypatch):
+    problem = problem_of()
+    node, _ = solving(problem)
+    schedule = SubcycleNode(id="parts", n=2, child=node)
+    builds = []
+    build = solve_attempts.build_solve_linearization
+
+    def counted(node, *args):
+        builds.append(node.id)
+        return build(node, *args)
+
+    monkeypatch.setattr(solve_attempts, "build_solve_linearization", counted)
+    assert run(spec_of(problem, schedule, (0.0, 1.0), 0.5, [0.5, 1.0])).succeeded
+    assert builds == [node.id]
 
 
 def without_keeping(problem, schedule, node):

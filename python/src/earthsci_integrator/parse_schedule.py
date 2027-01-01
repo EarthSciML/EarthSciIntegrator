@@ -27,6 +27,7 @@ from .kernels.linear import UNSUPPORTED_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.context import check_chord
 from .program.initialization import (
     FROZEN_OF_COUPLED,
     GMRES_OF_COUPLED,
@@ -231,6 +232,7 @@ class _Reader:
                     "another node has the same id",
                 )
         _check_increments(root, ())
+        check_chord(root)
         return root
 
     def node(self, raw: Json, path: str) -> ScheduleNode:
