@@ -75,14 +75,15 @@ using Test
     solves(run) = [r for r in run.tape.records if r isa MP.SolveRecord]
     recovers(run) = [r.recover for r in solves(run)]
     roots(run) = [r.z for r in solves(run)]
-    # The Newton reference also checks the default when the pass is omitted.
-    (k1, r1, n1), (k0, r0, n0) = both(
+    # The pass is on when the run config leaves its switch out (spec/run-config.md §7.6).
+    (k1, r1, n1), (k0, r0, n0), (kd, rd, nd) = both(
         config(Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50));
-        switches = (true, nothing)
+        switches = (true, false, nothing)
     )
     @test k1 == ["Box.q", "Box.s"] && k0 === nothing
     @test r1.outputs == r0.outputs
     @test length(recovers(r1)) == 4 && n1 == 4 && n0 == 0
+    @test kd == k1 && rd.outputs == r1.outputs && nd == n1
     (k1, r1, _), (k0, r0, _) = both(
         config(
             Dict(

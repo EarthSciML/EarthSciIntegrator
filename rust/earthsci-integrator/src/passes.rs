@@ -264,6 +264,39 @@ pub struct BuildPasses {
 pub struct PassTally {
     switches: PassSwitches,
     built: Arc<Mutex<Vec<(String, Built)>>>,
+    whole_in_groups: WholeInGroups,
+}
+
+/// A document that a subcycle's groups evaluate over the whole domain,
+/// because it has no evaluation at a group's cells (spec/methods.md §18.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WholeInGroup {
+    /// The document's name in the run profile (spec/profile.md §3.5).
+    pub document: String,
+    /// The group's index sets.
+    pub sets: Vec<String>,
+    /// Why: EarthSciAST's refusal of the evaluation at cells.
+    pub reason: String,
+}
+
+/// The [`WholeInGroup`] documents of a plan, each once, in the order found.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WholeInGroups(Arc<Mutex<Vec<WholeInGroup>>>);
+
+impl WholeInGroups {
+    pub(crate) fn push(&self, document: &str, sets: &[String], reason: &str) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !all
+            .iter()
+            .any(|r| r.document == document && r.sets == sets && r.reason == reason)
+        {
+            all.push(WholeInGroup {
+                document: document.to_string(),
+                sets: sets.to_vec(),
+                reason: reason.to_string(),
+            });
+        }
+    }
 }
 
 impl PassTally {
@@ -271,7 +304,22 @@ impl PassTally {
         PassTally {
             switches,
             built: Arc::default(),
+            whole_in_groups: Default::default(),
         }
+    }
+
+    /// The tally with the documents `whole` of its plan.
+    pub(crate) fn with_whole_in_groups(mut self, whole: WholeInGroups) -> Self {
+        self.whole_in_groups = whole;
+        self
+    }
+
+    /// The documents that groups evaluate over the whole domain because
+    /// they have no evaluation at a group's cells, so far: a document is
+    /// found when a group first needs it.
+    pub fn whole_in_groups(&self) -> Vec<WholeInGroup> {
+        let all = self.whole_in_groups.0.lock();
+        all.unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn push(&self, label: &str, b: Built) {
@@ -374,6 +422,7 @@ impl PassTally {
             builds: builds.len(),
             programs: builds.iter().filter(|(b, _)| b.program).count(),
             passes,
+            whole_in_groups: self.whole_in_groups(),
         }
     }
 }
@@ -393,6 +442,9 @@ pub struct PassSummary {
     /// backend the builds reported it for; a pass no build reported has one
     /// row with no backend.
     pub passes: Vec<PassTotal>,
+    /// The documents that groups evaluate over the whole domain, and why
+    /// ([`PassTally::whole_in_groups`]).
+    pub whole_in_groups: Vec<WholeInGroup>,
 }
 
 /// One pass in a [`PassSummary`].
@@ -435,7 +487,8 @@ impl PassSummary {
     /// The summary as JSON: `{"switches": "fuse=off", "builds": n,
     /// "programs": m, "measuring": [names], "passes": [{"name", "level",
     /// "backend", "on", "default_on", "may_change", "builds", "fired"},
-    /// ...]}`, the form a run's report carries.
+    /// ...], "whole_in_groups": [{"document", "sets", "reason"}, ...]}`, the
+    /// form a run's report carries.
     pub fn to_json(&self) -> Value {
         json!({
             "switches": self.switches.to_string(),
@@ -451,6 +504,11 @@ impl PassSummary {
                 "may_change": p.may_change.as_str(),
                 "builds": p.builds,
                 "fired": p.fired,
+            })).collect::<Vec<_>>(),
+            "whole_in_groups": self.whole_in_groups.iter().map(|w| json!({
+                "document": w.document,
+                "sets": w.sets,
+                "reason": w.reason,
             })).collect::<Vec<_>>(),
         })
     }
@@ -490,6 +548,15 @@ impl fmt::Display for PassSummary {
                 "  a measuring run: {} switched from the default, so results may differ \
                  from the plan's in the last bits",
                 m.join(", ")
+            )?;
+        }
+        for w in &self.whole_in_groups {
+            writeln!(
+                f,
+                "  {} is evaluated over the whole domain in every group over {}: {}",
+                w.document,
+                w.sets.join(", "),
+                w.reason
             )?;
         }
         Ok(())

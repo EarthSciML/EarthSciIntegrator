@@ -1753,8 +1753,9 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # plan gives one, and its document's set of the epoch it last evaluated in.
     vjp::Union{Nothing, ParamProduct}
     vjp_fs::EpochSetRef
-    # The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
-    # `ft_vjp_p`; spec/plan.md §6.6, M4), those the plan gives.
+    # The state product (`vjp_u`) and the second-order products (`hess_u`,
+    # `hess_p`, `ft_vjp_u`, `ft_vjp_p`; spec/plan.md §6.6, M4) by kind, those
+    # the plan gives.
     hvp::Dict{String, HvpProduct}
     # The DOFs of the columns of the bands a `split_jacobian` document leaves
     # out (spec/plan.md §6.2): the operator may still read them.
@@ -2150,6 +2151,11 @@ function vjp_p!(op::PlannedOperator, out, u, p, t, w)
     fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, P.doc.prog, t, ref)
     return product!(P, out, u, p, t, w, fs)
 end
+
+# A plan written before the kind existed has no document: its products go
+# through the Jacobian (spec/plan.md §6.6).
+state_product!(op::PlannedOperator, out, u, p, t, w) =
+    haskey(op.hvp, "vjp_u") ? _hvp!(op, "vjp_u", out, u, p, t, [(w, nothing)]) : vjp_u!(op, out, u, p, t, w)
 
 function _hvp!(op::PlannedOperator, kind, out, u, p, t, pairs)
     H = get(op.hvp, kind, nothing)
@@ -2565,6 +2571,22 @@ with_spread(f, o::LeafOperator, v, N) = with_zeros(vm -> f(place!(vm, o.leaf.dof
 function with_spread_pairs(f, o::LeafOperator, μ, N)
     return with_zeros(o.scratch, N, 2 * length(μ)) do vs
         f([(place!(vs[2i - 1], o.leaf.dofs, m), w isa Number ? w : place!(vs[2i], o.leaf.dofs, w)) for (i, (m, w)) in enumerate(μ)])
+    end
+end
+
+function state_product!(o::LeafOperator, out, x, p, t, w)
+    haskey(o.op.hvp, "vjp_u") || return vjp_u!(o, out, x, p, t, w)
+    return with_full_state(o, x) do u
+        N = length(u)
+        with_spread(o, w, N) do wm
+            with_zeros(o.scratch, N) do om
+                state_product!(o.op, om, u, p, t, wm)
+                @inbounds for (i, d) in enumerate(o.leaf.dofs)
+                    out[i] += om[d]
+                end
+                out
+            end
+        end
     end
 end
 
@@ -3622,7 +3644,7 @@ function build_plan_problem(
         # Keep the checked sources with the loaded plan and build their shifted
         # forms only when the adjoint needs them (§6.6, D254).
         products = Dict{String, Any}()
-        for kind in ("vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing")
+        for kind in ("vjp", "vjp_u", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing")
             haskey(entry, kind) || continue
             product_src = String(last(checked_path(n, kind)))
             products[kind] = LazyProduct(() -> shifted_product_build(kind, product_src))
@@ -3729,8 +3751,11 @@ function build_plan_problem(
         # second-order products.
         entry = plan["operators"][n]
         vj = first_kind(n) == "rhs" && haskey(entry, "vjp") ? param_product(n, "vjp", entry, L, pnames, doc) : nothing
+        # A state product is used or refused, never passed over (§6.6).
+        haskey(entry, "vjp_u") == haskey(plan["derived"], "derived/$n.vjp_u.esm") ||
+            throw(ConfigError("operator '$n': derived/$n.vjp_u.esm: the plan has one of this document and the operator's `vjp_u` entry without the other"))
         hv = Dict{String, HvpProduct}(
-            k => hvp_product(n, k, entry, L, pnames, doc) for k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
+            k => hvp_product(n, k, entry, L, pnames, doc) for k in ("vjp_u", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
         )
         # D286: its forcing products.
         fp = Dict{String, Any}(
@@ -4236,6 +4261,11 @@ function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
         return only(xs)
     end
     src = layout_positions(n -> bad("does not declare state element $n"), Lv, L)
+    function block_length(s, x)
+        n = prod(L.extents[s]; init = 1)
+        prod(Lv.extents[x]; init = 1) == n || bad("wrong length for $x of $s")
+        return n
+    end
     function inputs(m)
         idx = zeros(Int, length(L.names))
         for (s, v) in m
@@ -4244,20 +4274,22 @@ function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
                 return [Lv.offset[x] + 1]
             end
             haskey(L.offset, s) || bad("has an input for $s, which is not a state")
-            for e in 1:prod(L.extents[s]; init = 1)
+            for e in 1:block_length(s, x)
                 idx[L.offset[s] + e] = Lv.offset[x] + e
             end
         end
         return idx
     end
     io = entry[kind]
-    mu = [inputs(m) for m in io["mu"]]
-    w = [inputs(m) for m in io["w"]]
+    # The state product is of first order: its cotangent input is the one
+    # stage pair's `μ`, with no `w`.
+    mu, w, outputs = kind == "vjp_u" ? ([inputs(io["lam"])], [inputs(Dict())], io["vjp"]) :
+        ([inputs(m) for m in io["mu"]], [inputs(m) for m in io["w"]], io["hvp"])
     out = Tuple{Int, Int}[]
-    for (c, v) in io["hvp"]
+    for (c, v) in outputs
         x = var(String(v))
         if haskey(L.offset, c)
-            for e in 1:prod(L.extents[c]; init = 1)
+            for e in 1:block_length(c, x)
                 push!(out, (L.offset[c] + e, Lv.offset[x] + e))
             end
         else

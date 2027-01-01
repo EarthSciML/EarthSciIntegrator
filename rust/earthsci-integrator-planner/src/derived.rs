@@ -912,6 +912,13 @@ pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
     product(sv, earthsci_astdiff::Wrt::Parameters, None)
 }
 
+/// §6.6: EarthSciASTDiff's `vjp` product on the states axis of the view `sv`
+/// of a right-hand-side document (`J(u)ᵀ w`), written as
+/// [`parameter_product`] writes its document.
+pub fn state_product(sv: &SysView) -> Result<(Value, Value)> {
+    product(sv, earthsci_astdiff::Wrt::States, None)
+}
+
 /// §6.6 (D286): EarthSciASTDiff's `vjp` product on the forcing axis of the
 /// view `sv` of a right-hand-side document, the axis the data-fed
 /// parameters `forcing` (code-point order), written as
