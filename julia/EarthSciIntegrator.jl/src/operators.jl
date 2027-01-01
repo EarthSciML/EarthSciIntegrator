@@ -410,6 +410,14 @@ function jvp_u! end
 """
 function vjp_u! end
 """
+    state_product!(op, out, u, p, t, w)
+
+[`vjp_u!`](@ref) at a state where the caller formed no Jacobian: an operator
+with a cheaper way to the product than through its Jacobian takes it here
+(spec/operator-interface.md §8.3).
+"""
+state_product!(op::AbstractOperator, out, u, p, t, w) = vjp_u!(op, out, u, p, t, w)
+"""
     vjp_p!(op, out, u, p, t, w)
 
 `out += f_{k,p}(u)ᵀ w`: the vector-Jacobian product with respect to the parameters.
@@ -828,7 +836,7 @@ for call in (:rhs!, :jac!)
         return out
     end
 end
-for call in (:jvp_u!, :vjp_u!)
+for call in (:jvp_u!, :vjp_u!, :state_product!)
     @eval function $call(s::OperatorSum, out, u, p, t, x)
         for op in s.ops
             $call(op, out, u, p, t, x)
