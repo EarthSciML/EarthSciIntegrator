@@ -13,7 +13,9 @@
 
 use earthsci_integrator::debug_checks;
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::lifted::{load_lifted_plan_files, LiftedSpec, StepCells};
+use earthsci_integrator::lifted::{
+    load_lifted_plan_files_with_array_inputs, LiftedSpec, StepCells,
+};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -133,7 +135,8 @@ fn plain(name: &str) -> String {
 /// each of its levels; an unknown found by Newton's method, and one whose
 /// `PARTS` elements in a level all end at their bound; and three quantities
 /// that read the same `HANDED` values, which the plan hands on from the first
-/// to the second.
+/// to the second. Two of them also read an array that each step is given, one
+/// by itself and one through a value of it alone, which the plan keeps.
 fn column() -> Value {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures/box_relax/model.esm");
@@ -151,7 +154,9 @@ fn column() -> Value {
             *a = a.iter().cycle().take(LEVELS).cloned().collect();
         }
     }
-    salt["variables"]["supply"] = json!({"type": "parameter", "default": 0.1});
+    salt["variables"]["supply"] =
+        json!({"type": "parameter", "shape": ["cell"], "default": vec![0.1; LEVELS]});
+    salt["variables"]["gain"] = json!({"type": "unknown", "shape": ["cell"]});
     for (x, start) in [("X", 1.0), ("Y", 2.0), ("C", 0.0)] {
         salt["variables"][x] = json!({"type": "unknown", "shape": ["cell"], "default": start});
     }
@@ -160,6 +165,8 @@ fn column() -> Value {
         salt["variables"][q] = json!({"type": "unknown", "shape": ["cell"]});
     }
     let equations = salt["equations"].as_array_mut().unwrap();
+    equations
+        .push(json!({"lhs": "gain", "rhs": cell(json!({"op": "*", "args": [2.5, ix("supply")]}))}));
     for (n, q) in shared.iter().enumerate() {
         // Each another value, and their sum is K (1 + C).
         let share = (2 * n + 1) as f64 / (HANDED * HANDED) as f64;
@@ -169,8 +176,11 @@ fn column() -> Value {
     let q = json!({"op": "+", "args": shared.iter().map(|q| ix(q)).collect::<Vec<_>>()});
     let rates = [
         ("X", json!({"op": "*", "args": [-0.5, q, ix("X")]})),
-        ("Y", json!({"op": "*", "args": [-0.25, q, ix("Y")]})),
-        ("C", json!({"op": "*", "args": ["supply", q]})),
+        (
+            "Y",
+            json!({"op": "*", "args": [-1.0, ix("gain"), q, ix("Y")]}),
+        ),
+        ("C", json!({"op": "*", "args": [ix("supply"), q]})),
     ];
     for (x, rate) in rates {
         equations.push(
@@ -278,7 +288,8 @@ fn calls(
             if at.cells.start == 0 {
                 ended(at.step);
             }
-            rows.fill(0.1);
+            // Each step has other values, and the columns have the same.
+            rows.fill(0.1 + 0.01 * at.step as f64);
             Ok(())
         },
         |_, _, _| Ok(()),
@@ -319,7 +330,12 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
             .files()
             .unwrap();
-        let loaded = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+        let loaded = load_lifted_plan_files_with_array_inputs::<f64>(
+            &files,
+            &DataOptions::default(),
+            &["Salt.supply".to_string()],
+        )
+        .unwrap();
         let mut spec = LiftedSpec::new(loaded, Some(&[STEPS as f64])).unwrap();
         for (chunk, may) in [1, COLUMNS]
             .into_iter()
