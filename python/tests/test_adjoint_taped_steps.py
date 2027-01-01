@@ -9,8 +9,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from earthsci_integrator import ConfigError, UnsupportedError, gradient
+from earthsci_integrator import ConfigError, UnsupportedError, build_run, gradient
 from earthsci_integrator.host.tape import LeafRecord, MacroRecord, SubcycleRecord
+from earthsci_integrator.operators.toy import toy_problem
 from earthsci_integrator.schedule import (
     Domain,
     FrozenOperator,
@@ -67,6 +68,30 @@ def test_substeps_that_limits_chose():
     node = strang(parts, chemistry(alg="Heun"))
     made = assert_gradient_is_right(limited(node, MacroStep(limits=(MaximumLimit(0.4),))))
     assert len({record.n for record in records_of(made, SubcycleRecord)}) > 1
+
+
+@pytest.mark.parametrize("substeps", [False, True])
+def test_a_map_before_the_interval_is_known_gets_no_length(substeps):
+    """The reverse sweep gives it the length that the run gave it, which is zero.
+
+    The map multiplies the state by exp(-r length) = 1, so that u(4) = u(0) + 4 a.
+    """
+    fade = {"id": "fade", "map": "decay"}
+    source = {"leaf": "source", "alg": "ForwardEuler", "dt": "step"}
+    child, limits = {"sequence": [fade, source]}, {"limits": [{"max": 0.5}], "after": "fade"}
+    chosen_parts = {"id": "parts", "subcycle": child, **limits}
+    config = {
+        "esm_integrator": "0.1.0",
+        "model": "toy:source_decay_map",
+        "schedule": chosen_parts if substeps else child,
+        "step": {"dt": 1.0} if substeps else limits,
+        "adjoint": {"functional": {"sum": "u", "over": "final"}, "wrt": ["u0", "params:*"]},
+    }
+    made = gradient(build_run(toy_problem(config["model"]), config, (0.0, 4.0)))
+    # All the sums are exact in binary64.
+    np.testing.assert_array_equal(made.run.final_state, [4.0])
+    np.testing.assert_array_equal(made.p, [4.0, 0.0])
+    np.testing.assert_array_equal(made.u0, [1.0])
 
 
 def pushed(alg, **options):
