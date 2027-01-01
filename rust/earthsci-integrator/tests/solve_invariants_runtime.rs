@@ -105,27 +105,38 @@ fn run_case(
     op: &str,
     on: bool,
 ) -> (Value, ForwardRun<f64>, usize) {
-    run_case_by(name, model, config, data, op, on, NodeRounds::default())
+    run_case_by(
+        name,
+        model,
+        config,
+        data,
+        op,
+        Some(on),
+        NodeRounds::default(),
+    )
 }
 
+/// [`run_case`] with the pass's switch as given: `None` leaves it out.
 fn run_case_by(
     name: &str,
     model: &Value,
     config: &Value,
     data: &DataOptions,
     op: &str,
-    on: bool,
+    on: Option<bool>,
     rounds: NodeRounds,
 ) -> (Value, ForwardRun<f64>, usize) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("solve_invariants_runtime")
-        .join(format!("{name}_{on}"));
+        .join(format!("{name}_{on:?}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
     let mut rc = config.clone();
     rc["model"] = json!("model.esm");
-    rc["passes"]["solve_invariants"] = json!(on);
+    if let Some(on) = on {
+        rc["passes"]["solve_invariants"] = json!(on);
+    }
     std::fs::write(dir.join("case.run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
     plan(
         &dir.join("case.run.json"),
@@ -163,14 +174,24 @@ fn recover_of(run: &ForwardRun<f64>) -> Vec<Vec<String>> {
 }
 
 /// Newton: `Box.q` is invariant, `Box.s` too (no recovery scales `cap`);
-/// the bits are the plan's without the pass.
+/// the bits are the plan's without the pass. The pass is on when the run
+/// config leaves its switch out (spec/run-config.md §7.6).
 #[test]
 fn newton_reads_invariant_observeds() {
-    let runs = both(
+    let config = config(json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50}));
+    let runs = both("newton", &model(), &config);
+    let by_default = run_case_by(
         "newton",
         &model(),
-        &config(json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50})),
+        &config,
+        &DataOptions::default(),
+        "eq",
+        None,
+        NodeRounds::default(),
     );
+    assert_eq!(by_default.0, runs[0].0);
+    assert_eq!(by_default.1.outputs, runs[0].1.outputs);
+    assert_eq!(by_default.2, runs[0].2);
     assert_eq!(runs[0].0["invariant"], json!(["Box.q", "Box.s"]));
     assert!(runs[1].0.get("invariant").is_none());
     assert_eq!(runs[0].1.outputs, runs[1].1.outputs);
@@ -562,7 +583,7 @@ fn relax_at_cells_reads_invariant_observeds() {
         let data = DataOptions::default();
         profile::reset();
         profile::set_enabled(true);
-        let on = run_case_by(name, m, rc, &data, "salt", true, rounds);
+        let on = run_case_by(name, m, rc, &data, "salt", Some(true), rounds);
         profile::set_enabled(false);
         if !at.is_empty() {
             assert!(profile::report()["documents"]
@@ -571,7 +592,10 @@ fn relax_at_cells_reads_invariant_observeds() {
                 .iter()
                 .any(|d| d["document"] == "salt.frozen_residual" && d["at"] == at));
         }
-        let runs = [on, run_case_by(name, m, rc, &data, "salt", false, rounds)];
+        let runs = [
+            on,
+            run_case_by(name, m, rc, &data, "salt", Some(false), rounds),
+        ];
         assert_eq!(runs[0].0["invariant"], json!(["Salt.Kt"]), "{name}");
         assert_eq!(runs[0].0["frozen_gives_residual"], json!(true), "{name}");
         assert!(runs[0].2 > 0, "{name}");

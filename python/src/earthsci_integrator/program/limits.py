@@ -12,7 +12,7 @@ import jax.numpy as jnp
 
 from ..errors import ConfigError
 from ..numerics import call_operator
-from ..operators.interface import ReadingLimit
+from ..operators.interface import DocumentFault, ReadingLimit
 from ..schedule import MaximumLimit, StepLimit
 from ..time_arithmetic import stop_rule
 from .carry import Carry, SegmentInputs
@@ -70,10 +70,24 @@ class StepLimits:
         record = MACRO_STEP if of_macro_step else number
         return cls(limits, resolution, record, number, context)
 
-    def fault(self, carry: Carry, t: jax.Array, tripped: jax.Array, code: ReturnCode) -> Carry:
+    def fault(
+        self,
+        carry: Carry,
+        t: jax.Array,
+        tripped: jax.Array,
+        code: ReturnCode,
+        details: jax.Array | None = None,
+    ) -> Carry:
         """Return `carry` with a fault recorded, if `tripped` and it has none yet."""
+        where = self._where(carry, t)
         return carry._replace(
-            status=first_fault(carry.status, tripped, code=code, **self._where(carry, t))
+            status=first_fault(carry.status, tripped, code=code, details=details, **where)
+        )
+
+    def checked(self, carry: Carry, t: jax.Array, fault: DocumentFault) -> Carry:
+        """Return `carry` with a failed check of a document that was evaluated at `t`."""
+        return carry._replace(
+            status=first_document_fault(carry.status, fault, **self._where(carry, t))
         )
 
     def _where(self, carry: Carry, t: jax.Array) -> dict[str, Any]:
@@ -101,9 +115,7 @@ class StepLimits:
                     own = cast(ReadingLimit, own).given(handed[limit.source])
                 made = call_operator(own.value, carry.u, carry.p, t, inputs.buffers)
                 value = jnp.reshape(made.value, ()).astype(jnp.float64)
-                carry = carry._replace(
-                    status=first_document_fault(carry.status, made.fault, **self._where(carry, t))
-                )
+                carry = self.checked(carry, t, made.fault)
             carry = self.fault(carry, t, jnp.isnan(value), ReturnCode.DtNaN)
             carry = self.fault(carry, t, value <= 0.0, ReturnCode.DtLessThanMin)
             smaller = value < least

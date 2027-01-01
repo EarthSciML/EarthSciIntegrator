@@ -129,11 +129,19 @@ class LeafSystem:
     start: StepStart
     switching: Switching | None
     """The surfaces that it steps to, and not across."""
+    decides_by_size: bool
+    """Whether its mode at the start of an invocation depends on the size of its first step, as
+    its frozen tendencies do. Each attempt at that step then decides the mode
+    (spec/methods.md §16.3)."""
 
     @classmethod
     def of(cls, node: StepOptions, context: BuildContext) -> "LeafSystem":
         operators = tuple(context.problem.operators[name] for name in node.operators)
         positions = context.positions(node)
+        switching = Switching.of(node, context)
+        sized = "leaf" in node.bind_dt.values() or any(
+            entry.period is not None for entry in node.frozen
+        )
         return cls(
             node.id,
             positions,
@@ -141,7 +149,8 @@ class LeafSystem:
             bind_parameters(node, context),
             context.integrand,
             StepStart.of(node, context, positions),
-            Switching.of(node, context),
+            switching,
+            switching is not None and bool(node.frozen) and sized,
         )
 
     def equations(
@@ -173,9 +182,9 @@ class LeafSystem:
     def frozen(
         self, equations: Equations, u: jax.Array, t: jax.Array, extent: jax.Array, held: Lasting
     ) -> Callable[[], tuple[jax.Array, DocumentFault]] | None:
-        """Return what evaluates the leaf's frozen tendencies at `t`, if it has any.
+        """Return what evaluates the frozen tendencies of a step from `t`, if the leaf has any.
 
-        One with a period is evaluated if it fires within `extent` from there.
+        `extent` is the size of the step. One with a period is evaluated if it fires in it.
         """
         if not self.start.frozen:
             return None
@@ -270,6 +279,7 @@ def _step_if(
     carried: Carried,
     held: Lasting,
     searching: jax.Array | None = None,
+    prepared: tuple[Equations, Lasting, DocumentFault] | None = None,
 ) -> tuple[StepResult, Lasting, jax.Array | None]:
     """Return a method's step if `taken` holds, and otherwise one that leaves `u` as it is.
 
@@ -284,7 +294,11 @@ def _step_if(
     """
 
     def whole(using: StepMethod) -> tuple[StepResult, Lasting, jax.Array | None]:
-        own, now, fault = start.equations(equations, u, t, h, held)
+        if prepared is None:
+            own, now, fault = start.equations(equations, u, t, h, held)
+        else:
+            own, now, fault = prepared
+            own = replace(own, mode=equations.mode)
         made = using.step(own, u, t, h, carried)
         added = None if own.mode is None else own.added
         return made._replace(fault=first_failed(fault, made.fault)), now, added
@@ -533,31 +547,33 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
 
         u = carry.u[equations.states]
         before = _paused_at(carry, part, method.start(u))
-        held, status, watch = system.start.lasting(carry), carry.status, None
+        start = _Progress(
+            done=jnp.int32(0),
+            t=interval.t0,
+            u=u,
+            carried=before.carried,
+            held=system.start.lasting(carry),
+            reusable=before.reusable,
+            work=no_work(),
+            integral=before.integral,
+            records=carry.records,
+            status=carry.status,
+            watch=None,
+        )
         if watcher is not None:
-            frozen = system.frozen(equations, u, interval.t0, interval.dt, held)
+            first = upcoming(start)
+            extent = jnp.where(first.taken, first.h, first.end - first.t)
+            frozen = system.frozen(equations, u, interval.t0, extent, start.held)
             watch, hindrance = _watch(carry, part, partial(watcher.begin, u, interval.t0, frozen))
             status = watcher.recorded(
-                status,
+                start.status,
                 hindrance,
                 node=node_number,
                 macro_index=carry.clock.macro_index,
                 macro_t=carry.clock.t,
                 node_t=interval.t0,
             )
-        start = _Progress(
-            done=jnp.int32(0),
-            t=interval.t0,
-            u=u,
-            carried=before.carried,
-            held=held,
-            reusable=before.reusable,
-            work=no_work(),
-            integral=before.integral,
-            records=carry.records,
-            status=status,
-            watch=watch,
-        )
+            start = start._replace(status=status, watch=watch)
         end = lax.while_loop(keep_going, step, start)
         status, counts, cursors = end.status, carry.counts, carry.cursors
         if left is not None:
@@ -671,6 +687,8 @@ class _Lane(NamedTuple):
     status: Status
     watch: Watch | None
     """`None` for a leaf without switching surfaces."""
+    undecided: jax.Array
+    """bool: whether each attempt decides the mode, which the next accepted step then keeps."""
 
 
 def _with_chosen_steps(
@@ -735,17 +753,32 @@ def _with_chosen_steps(
             next_stop = jnp.asarray(next_stop, jnp.int32)
             size, status = memory.dt, carry.status
             calls, now, watch = jnp.int64(0), equations, None
+            estimates = control.dt0 is None and not controller.starts_afresh
+            farthest = jnp.minimum(dtmax, upcoming(next_stop)[0] - t)
+            undecided = jnp.bool_(False)
             if watcher is not None:
-                frozen = system.frozen(equations, u, t, interval.dt, held)
-                watch, hindrance = _watch(carry, part, partial(watcher.begin, u, t, frozen))
+                frozen = system.frozen(equations, u, t, farthest, held)
+                decided = partial(watcher.begin, u, t, frozen)
+                decide: Callable[[], tuple[Watch, Hindrance]] = decided
+                if system.decides_by_size:
+                    # Before the first attempt, only the estimate of its size reads a mode.
+                    nothing = Watch.unset(watcher.located.surfaces, u), Hindrance.none()
+                    decide = (
+                        partial(lax.cond, jnp.isnan(size), decided, lambda: nothing)
+                        if estimates
+                        else lambda: nothing
+                    )
+                    undecided = jnp.bool_(True)
+                    if part is not None and carry.paused is not None:
+                        undecided = ~part.keeps_mode
+                watch, hindrance = _watch(carry, part, decide)
                 status = watcher.recorded(status, hindrance, **where, node_t=t)
                 now = watcher.in_mode(watch)
             unset = jnp.isnan(size) & (status.code == ReturnCode.Success)
-            if control.dt0 is not None or controller.starts_afresh:
+            if not estimates:
                 given = max(control.dtmin, 1e-5) if control.dt0 is None else control.dt0
                 size = jnp.where(unset, clamp_step(jnp, t, given, dtmin, dtmax), size)
             else:
-                farthest = jnp.minimum(dtmax, upcoming(next_stop)[0] - t)
 
                 def estimated() -> tuple[jax.Array, jax.Array, DocumentFault]:
                     none = jnp.float64(0.0)
@@ -780,6 +813,7 @@ def _with_chosen_steps(
                 records=carry.records,
                 status=status,
                 watch=watch,
+                undecided=undecided,
             )
 
         def refusal(
@@ -827,8 +861,31 @@ def _with_chosen_steps(
                 code = refusal(lane, h, lands, sizes.bounded)
                 code = jnp.where(sizes.searching, ReturnCode.Success, code)
             allowed = code == ReturnCode.Success
+            status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
+            short = lands & (h < eps(jnp, lane.t))
+            prepared = None
+            if system.decides_by_size:
+                assert watcher is not None and watch is not None and sizes is not None
+                # The steps that locate a crossing are taken in the mode of the one that crossed.
+                deciding = lane.undecided & allowed & ~sizes.searching
+                prepared = system.start.equations(
+                    equations, lane.u, lane.t, h, lane.held, needed=deciding | (allowed & ~short)
+                )
+                own, _, failed = prepared
+
+                def frozen() -> tuple[jax.Array, DocumentFault]:
+                    assert own.added is not None
+                    return own.added, failed
+
+                watch, hindrance = lax.cond(
+                    deciding,
+                    partial(watcher.decide_again, watch, lane.u, lane.t, frozen),
+                    lambda watch=watch: (watch, Hindrance.none()),
+                )
+                status = watcher.recorded(status, hindrance, **where, node_t=lane.t)
+                allowed = status.code == ReturnCode.Success
             # A stop step this short is accepted without computing it.
-            skipped = allowed & lands & (h < eps(jnp, lane.t))
+            skipped = allowed & short
             computed = allowed & ~skipped
 
             made, held, added = _step_if(
@@ -842,8 +899,8 @@ def _with_chosen_steps(
                 lane.carried,
                 lane.held,
                 None if sizes is None else sizes.searching,
+                prepared,
             )
-            status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
             status = first_document_fault(status, made.fault, **where, node_t=lane.t)
             computed = computed & (status.code == ReturnCode.Success)
 
@@ -961,6 +1018,7 @@ def _with_chosen_steps(
                 records=records,
                 status=status,
                 watch=watch,
+                undecided=lane.undecided & ~advances,
             )
 
         def keep_going(lane: _Lane) -> jax.Array:
