@@ -2646,7 +2646,7 @@ impl Values {
     }
 
     /// The values to write on: a copy of its own when another holds them.
-    fn to_write(&mut self) -> &mut Vec<Vec<f64>> {
+    fn writable(&mut self) -> &mut Vec<Vec<f64>> {
         if self.at.as_mut().and_then(Arc::get_mut).is_some() {
             return &mut self.own().observeds;
         }
@@ -4735,7 +4735,7 @@ fn relax_attempt<T: Scalar>(
         let at_cells = (bl.cells).filter(|_| run.cells(snapped).len() < run.slots.n_cells);
         let done = match (at_cells, snapped) {
             (Some(c), false) => {
-                let vals = &mut run.vals.to_write()[..];
+                let vals = &mut run.vals.writable()[..];
                 let g = Some(&mut run.g[..]);
                 r.at_cells(c, &run.z, &mut xbuf, p, &run.active, g, vals, held)
             }
@@ -4744,7 +4744,7 @@ fn relax_attempt<T: Scalar>(
                 if run.snapped_vals.is_empty() {
                     run.snapped_vals = run.vals.clone();
                 }
-                let vals = &mut run.snapped_vals.to_write()[..];
+                let vals = &mut run.snapped_vals.writable()[..];
                 r.at_cells(
                     c,
                     &run.z,
@@ -5283,9 +5283,9 @@ impl LaneRun for RelaxJob {
         let snapped = self.next == RelaxNext::Evaluate { snapped: true };
         let run = &mut self.run;
         let vals = if snapped {
-            run.snapped_vals.to_write()
+            run.snapped_vals.writable()
         } else {
-            run.vals.to_write()
+            run.vals.writable()
         };
         for &(m, at, o) in &self.frozen[cell] {
             vals[m][at] = value(o);
@@ -7154,7 +7154,7 @@ mod held_references {
         ev.keep(&[1.0], None, Some(vec![vec![1.0, 2.0]].into()));
         let mut taken = ev.at(&[1.0]).unwrap().vals.clone().unwrap();
         // As a pass at cells writes its cells' elements.
-        taken.to_write()[0][1] = 9.0;
+        taken.writable()[0][1] = 9.0;
         assert_eq!(
             **ev.at(&[1.0]).unwrap().vals.as_ref().unwrap(),
             [vec![1.0, 2.0]]
@@ -7337,7 +7337,7 @@ mod kept_buffers {
         };
         let kept = fill(1.0);
         let mut written = kept.clone();
-        written.to_write()[0][0] = 2.0;
+        written.writable()[0][0] = 2.0;
         assert_eq!((kept[0][0], written[0][0]), (1.0, 2.0));
         let second = kept.clone();
         drop(kept);
