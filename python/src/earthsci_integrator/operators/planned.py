@@ -44,7 +44,7 @@ class Sampler:
     @property
     def buffers(self) -> frozenset[int]:
         """The numbers of the forcing buffers it reads."""
-        return frozenset(self.document.forcing)
+        return self.document.buffers
 
     def __call__(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Samples:
         """Return the values of all of them. The document must read no observeds itself."""
@@ -146,7 +146,7 @@ class PlannedOperator:
         documents = [*own, *(sampler.document for sampler in self.samplers)]
         if self.switches is not None:
             documents += [self.switches.functions, *self.switches.shifted.values()]
-        return frozenset(i for document in documents if document for i in document.forcing)
+        return frozenset(i for document in documents if document for i in document.buffers)
 
     @property
     def held(self) -> tuple[str, ...]:
@@ -179,13 +179,16 @@ class PlannedOperator:
         self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
     ) -> Evaluation:
         """Evaluate a document with the observeds that this operator is given."""
-        values = self.values
-        if self.switches is not None and p.size > document.model_parameters:
-            shifts = p[document.model_parameters :]
-            own = {name: shifts[places] for name, places in self.switches.shifts.items()}
-            values = {**values, **own}
+        values = {**self.values, **self._shifts(document, p)}
         self._require_values(document, values)
         return document(u, p, t, forcing, values)
+
+    def _shifts(self, document: BoundDocument, p: jax.Array) -> dict[str, jax.Array]:
+        """Return the shifts that follow the parameters, by the states of a document for them."""
+        if self.switches is None or p.size == document.model_parameters:
+            return {}
+        shifts = p[document.model_parameters :]
+        return {name: shifts[places] for name, places in self.switches.shifts.items()}
 
     def _require_values(self, document: BoundDocument, values: Mapping[str, jax.Array]) -> None:
         for name in document.observeds:
@@ -448,7 +451,7 @@ class PlannedMap:
     @property
     def buffers(self) -> frozenset[int]:
         """The numbers of the forcing buffers it reads."""
-        return frozenset(self.document.forcing)
+        return self.document.buffers
 
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedMap":
         return replace(self, handed={**self.handed, **values})

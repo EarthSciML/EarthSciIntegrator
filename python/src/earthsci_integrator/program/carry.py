@@ -155,6 +155,9 @@ class Carry(NamedTuple):
     counts: Counts
     records: Records
     status: Status
+    watch: Any = None
+    """A `Watch`: the mode in which the leaf that is the whole schedule goes on, in a replay for an adjoint of
+    one that locates switching surfaces. Each of its steps is then an invocation of its own."""
     paused: Paused | None = None
     """`None` unless `BuildContext.in_parts` holds. It is read only in the middle of a macro
     step, so a checkpoint does not need it."""
@@ -223,6 +226,11 @@ class SolutionTable(NamedTuple):
     """f64[I, unknowns]."""
     last_pass: jax.Array
     """f64[I, elements]: the values of the states that `last_pass` sets."""
+    actions: jax.Array
+    """int32[I]: the recovery actions that were taken."""
+    active: jax.Array
+    """uint8[I, 2, bytes]: the unknowns at their lower and at their upper bounds, one bit each,
+    as `jnp.packbits` stores them."""
 
 
 class MacroParts(NamedTuple):

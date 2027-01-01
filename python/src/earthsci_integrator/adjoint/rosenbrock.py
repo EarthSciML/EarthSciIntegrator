@@ -10,7 +10,7 @@ import numpy as np
 
 from ..kernels.explicit import first_failed
 from ..kernels.linear import LeafGMRES, shifted
-from ..kernels.linear.rows import BlockLayout, meets_transposed
+from ..kernels.linear.rows import BlockLayout, meets_transposed, system_matrix
 from ..kernels.linearized import of_differential_rows
 from ..kernels.newton import KAPPA
 from ..kernels.sums import add_up
@@ -40,8 +40,10 @@ def transposed_solver(
     sigma: jax.Array,
     *,
     of_stage: bool = False,
+    held: jax.Array | None = None,
 ) -> tuple[_Solve, Cotangents]:
-    """Factor M = sigma I - J, with the Jacobian at the leaf's states `u` and the time `t`.
+    """Factor M = sigma I - J, with the Jacobian at the leaf's states `u` and the time `t`. The
+    rows where `held` holds are those of the identity.
 
     Returns the solution of Mᵀ x = b as a function of b, and cotangents of zero with the failed
     check of the Jacobian and whether the matrix is singular.
@@ -51,16 +53,21 @@ def transposed_solver(
     (spec/adjoint.md §4.3): then no relative residual may be above `KAPPA`, for `gmres` and for
     factors in single precision, whose residual is taken in f64 for each block.
     """
-    linear = linearization.at_step(equations.place, equations.p, equations.forcing)
+    linear = linearization.at_step(equations.place, equations.given, equations.forcing)
     jacobian = linear.jac(u, t)
-    matrix, solver = shifted(linear.layout, jacobian.value, sigma, linear.algebraic), linear.solver
+    if held is None:
+        matrix = shifted(linear.layout, jacobian.value, sigma, linear.algebraic)
+    else:
+        layout, one = cast(BlockLayout, linear.layout), jnp.ones(held.size)
+        matrix = system_matrix(layout, jacobian.value, one, sigma * one, held)
+    solver = linear.solver
     if isinstance(solver, LeafGMRES) and of_stage:
         solver = solver.at_most(KAPPA)
     factors, usable = solver.factor(matrix)
     singular = jnp.where(jnp.all(usable), Unsolved.NONE, Unsolved.SINGULAR)
     nothing = Cotangents(
         jnp.zeros_like(u),
-        jnp.zeros_like(equations.p),
+        equations.wanted.none,
         jacobian.fault,
         first_unsolved(jacobian.fault, Unsolved.NONE, singular),
     )
@@ -158,7 +165,7 @@ class RosenbrockAdjoint:
             )
 
         none = stages.none(w)
-        start = none, none, stages.none(equations.p), matrix.fault, matrix.unsolved
+        start = none, none, stages.none(equations.wanted.none), matrix.fault, matrix.unsolved
         of_state, of_rhs, of_parameters, fault, unsolved = stages.backwards(stage, start)
         mu = stages.stacked(of_rhs)
         parts = [

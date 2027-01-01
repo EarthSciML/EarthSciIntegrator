@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import UnsupportedError, gradient
+from earthsci_integrator.adjoint.equations import Wanted
 from earthsci_integrator.adjoint.steps import adjoint_method
 from earthsci_integrator.conformance import adjoint_checks
 from earthsci_integrator.kernels.linear.block import BlockLU
@@ -148,7 +149,8 @@ def test_every_solver_agrees_with_dense(alg, options, solver):
 def test_the_runtime_chooses_the_sparse_elimination():
     """The comparison above covers it."""
     spec = cells("Theta", None, theta=0.5)
-    method = adjoint_method(spec.config.schedule, build_context(spec), np.arange(16), True)
+    wanted = Wanted(spec.problem.p.size, True)
+    method = adjoint_method(spec.config.schedule, build_context(spec), np.arange(16), wanted)
     assert isinstance(method.linearization.solver, ReducedBlockLU)
 
 

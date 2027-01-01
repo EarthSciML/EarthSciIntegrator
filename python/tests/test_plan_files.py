@@ -219,15 +219,6 @@ def test_the_known_entries_are_those_of_the_schema():
     assert set(json.loads(schema.read_text())["properties"]) == KNOWN_ENTRIES
 
 
-def test_a_plan_that_writes_gradients_by_data_is_refused(plan):
-    stores = {"Wind": {"path": "Wind.zarr", "parameters": ["A.w"]}}
-    entry = {"path": "/data/gradients", "time_units": "seconds since 1970-01-01", "stores": stores}
-    edit(plan, lambda raw: raw.update(gradient_output=entry))
-    load_plan_files(plan)
-    with pytest.raises(UnsupportedError, match="gradient_output"):
-        load_plan(plan)
-
-
 def test_an_operator_evaluated_for_several_states_in_turn_is_refused(plan):
     """One state of its documents stands for each of the states (spec/plan.md §7.8)."""
     raw = json.loads((plan / "plan.json").read_text())

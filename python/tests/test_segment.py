@@ -53,10 +53,10 @@ def attempt(steps=4, **changes):
     """Return a carry with two records, and what a macro step made of it."""
     context, clock, carry = setup(steps=steps)
     inputs = segment_inputs(clock, context, 0, 8, capacity=8)
-    first = macro_interval(carry, inputs)
+    first = macro_interval(inputs, carry.clock.done_in_segment)
     old, _ = StubNode(records=lambda k: 0 * k + 2)(carry, None, first, inputs)
     old = end_macro(old, first)
-    interval = macro_interval(old, inputs)
+    interval = macro_interval(inputs, old.clock.done_in_segment)
     new, _ = StubNode(**changes)(old, None, interval, inputs)
     return old, end_macro(new, interval)
 

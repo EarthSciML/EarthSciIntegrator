@@ -63,7 +63,7 @@ class ExplicitAdjoint:
                 first_failed(fault, made.fault),
             )
 
-        start = stages.none(w), stages.none(equations.p), no_document_fault()
+        start = stages.none(w), stages.none(equations.wanted.none), no_document_fault()
         of_state, of_parameters, fault = stages.backwards(stage, start)
         return Cotangents(w + stages.total(of_state), stages.total(of_parameters), fault)
 
@@ -104,7 +104,7 @@ class ExplicitAdjoint:
             )
 
         of_end = stages.put(stages.none(w), count, w)
-        start = of_end, stages.none(equations.p), no_document_fault()
+        start = of_end, stages.none(equations.wanted.none), no_document_fault()
         of_state, of_parameters, fault = stages.backwards(stage, start)
         before = of_state[0]
         assert before is not None  # the last iteration made it

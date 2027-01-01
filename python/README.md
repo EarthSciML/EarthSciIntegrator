@@ -12,17 +12,22 @@ EarthSciAST, whose `jax` compiler builds the operators from the plan's documents
 writes the output streams, and MessagePack, for restart files. With `RunOptions(history=True)` a run keeps its tape
 and its checkpoints. `replay` repeats a run from its tape, and `Spans` runs any part of it again from a checkpoint.
 `gradient` returns the derivative of the functional that the run configuration's `adjoint` names, by the discrete
-adjoint, for schedules of every one-step method and for `sequence`, `strang`, `subcycle` and `coupled` nodes, and for
-maps over the hand-written operators. The derivatives of a plan's operators come from the documents that the planner
-derived, never from JAX. A plan without output streams does not keep the `adjoint` it was made with, so
-`load_plan(directory, adjoint=...)` takes it. Plans hold no derivatives of maps, by gridded fields or by data yet.
+adjoint, for schedules of every one-step method and for `sequence`, `strang`, `solve` and `coupled` nodes, for
+`subcycle` nodes with a fixed count or whose limits choose it, and for maps over the hand-written operators. Steps that
+limits chose, clips at a fixed step, parameters that `bind_dt` sets and located switching surfaces are held as the run
+recorded them. The derivatives of a plan's operators come from the documents that the planner derived, never from JAX.
+They can be with respect to the initial state, the parameters, whole array parameters (`fields:`) and the records of
+data (`forcing:`), which `adjoint.output` has written to Zarr stores, and they include what acts through the equations
+of the initial state. A plan without output streams does not keep the `adjoint` it was made with, so
+`load_plan(directory, adjoint=...)` takes it. Without a gradient are `every` and `split_explicit` nodes, a subcycle
+with `tolerance` or `group`, a solve by `relax`, a step that slides along a switching surface, `frozen` operators,
+`uses_increment`, observeds that are held, kept or handed on, maps of plans and maps that set parameters.
 
 A `coupled` node without algebraic operators is a leaf. One with them integrates an index-1 system, and solves for
 its unknowns at the start of each of its invocations. No `coupled` node takes `frozen` operators yet, and one with
-algebraic operators needs `step.dt` or `step.limits`. It has no gradient if a
-parameter is bound to a step size with `bind_dt`, or if `initialize` recovers with `scale_param`. With a Rosenbrock
-method the gradient also needs second derivatives of the residual, which a plan does not hold: such a plan has no
-gradient by parameters, and one by the initial state only if the residual is linear.
+algebraic operators needs `step.dt` or `step.limits`. It has no gradient if `initialize` recovers with `scale_param`.
+With a Rosenbrock method the gradient also needs second derivatives of the residual, which a plan does not hold: such
+a plan has no gradient by parameters, and one by the initial state only if the residual is linear.
 
 The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from` resumes it.
 A restart file is read by the runtime that wrote it, and needs `step.dt` or `step.limits`. A run with `restart` has no

@@ -37,7 +37,7 @@ def swept(spec):
     """Return the cotangents of a gradient, and the sweep that made them."""
     spec, reverse, *_ = prepare(spec)
     forward = run(spec)
-    made = reverse.run(clock_of_run(spec, forward.tape), forward.checkpoints)
+    made, _ = reverse.run(clock_of_run(spec, forward.tape), forward.checkpoints)
     return made, reverse
 
 

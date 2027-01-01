@@ -102,15 +102,15 @@ class Kept(NamedTuple):
     """`StepResult.kept` of every row of each leaf's table, indexed by
     `BuildContext.table_numbers`. Every array has a leading axis of rows."""
     states: tuple[jax.Array, ...]
-    """[invocations, degrees of freedom]: the model state before each invocation of each map, or
-    after each initialization of a `coupled` node, indexed by `BuildContext.map_numbers`."""
+    """[invocations, degrees of freedom]: the model state before each invocation of each map or
+    `solve` node, or after each initialization of a `coupled` node, indexed by `BuildContext.map_numbers`."""
 
     def with_step(self, table: int, row: jax.Array, step: Any) -> "Kept":
         """Return this with what a step of a leaf keeps."""
         return self._replace(steps=_with_row(self.steps, table, row, step))
 
     def with_state(self, number: int, row: jax.Array, u: jax.Array) -> "Kept":
-        """Return this with the model state of an invocation of a map or an initialization."""
+        """Return this with the model state of an invocation of a node."""
         return self._replace(states=_with_row(self.states, number, row, u))
 
 
