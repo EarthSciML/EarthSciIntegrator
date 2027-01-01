@@ -10,6 +10,8 @@ One `Tsit5` leaf advances operators `a`, `b` and `c` (a single leaf, since `A` r
 - `b`: `{"offset": [0, 9], "shape": [2, 3]}`: cells 10–12, at the edge of the grid.
 - `c`: `{"offset": [0, 0], "shape": [2, 12]}`: the wrapped index is an `ifelse`, which the box cannot bound, so the output keeps the whole grid and its document is EarthSciASTDiff's as written.
 
+No reverse step forms the operators' Jacobians, so each also gets its state product `<op>.vjp_u.esm` (spec/plan.md §6.6). The other cases' operators get none, `c` of `imex_linearized` excepted.
+
 ## rosenbrock
 
 As `tsit5` with the leaf advanced by `Rosenbrock23`: each operator also gets `<op>.hess_forcing.esm` and, since its right-hand side reads `t` through `Met.w`, `<op>.ft_vjp_forcing.esm`, each with the box of its `vjp_forcing` (`_hvp_Met_F` over `_hvp_Met_F_d2` for `a` and `b`; the whole grid for `c`).
@@ -20,4 +22,4 @@ As `tsit5` with the leaf advanced by `BackwardEuler` with `implicit_solve: "line
 
 ## imex_linearized
 
-As `tsit5` with the leaf advanced by `IMEXEuler`, `imex` `{"implicit": ["a", "b"]}`, `implicit_solve: "linearized"` and `dt` 900: `a` and `b`, in the implicit part, get `hess_forcing` as in `backward_euler_linearized`; `c`, in the explicit part, gets none.
+As `tsit5` with the leaf advanced by `IMEXEuler`, `imex` `{"implicit": ["a", "b"]}`, `implicit_solve: "linearized"` and `dt` 900: `a` and `b`, in the implicit part, get `hess_forcing` as in `backward_euler_linearized`; `c`, in the explicit part, gets none, but the state product `c.vjp_u.esm`.

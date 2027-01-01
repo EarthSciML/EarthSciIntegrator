@@ -1341,12 +1341,42 @@ function second_order_stages(ctx, schedule)
     return out
 end
 
+"""
+The operators of the resolved schedule that get a state product `vjp_u`
+(spec/plan.md §6.6): those whose Jacobian no reverse step forms, though it
+takes `Jᵀw`.
+"""
+function state_product_operators(schedule)
+    out = Set{String}()
+    function walk(n)
+        for k in ("leaf", "coupled")
+            haskey(n, k) || continue
+            family = TABLEAUS[n["alg"]].family
+            implicit = family === :imex ? _as_list(n["imex"]["implicit"]) : String[]
+            all_explicit = family === :explicit_rk || (family === :theta && n["theta"] == 0)
+            for o in _as_list(n[k])
+                (all_explicit || (family === :imex && !(o in implicit))) && push!(out, String(o))
+            end
+        end
+        for k in ("sequence", "strang"), c in get(n, k, Any[])
+            walk(c)
+        end
+        for k in ("subcycle", "every")
+            haskey(n, k) && walk(n[k])
+        end
+        return
+    end
+    walk(schedule)
+    return out
+end
+
 function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validate = b.validate)
     bind!(b, ctx)
     m = ctx.model
     names = sort!(collect(keys(ctx.ops)))
     timed = schedule === nothing ? Set{String}() : rosenbrock_time_operators(ctx, schedule)
     rstages = schedule === nothing ? Dict{String, Int}() : second_order_stages(ctx, schedule)
+    sproducts = schedule === nothing || !haskey(ctx.config, "adjoint") ? Set{String}() : state_product_operators(schedule)
     # Frozen tendencies and split operators evaluated explicitly need no Jacobian.
     rhs_only = Set{String}()
     # §6.2: an operator only implicit split fast stages differentiate, with
@@ -1394,6 +1424,8 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing; validat
         product_documents!(b, ctx, op, wrt_params)
         # §6.6 (D286): the forcing product.
         is_algebraic(op) || forcing_products!(b, ctx, op, op_forcing(op))
+        # §6.6: the state product.
+        is_algebraic(op) || !(o in sproducts) || state_product_document!(b, ctx, op)
         # §6.6 (M4): the second-order products of an operator a Rosenbrock leaf advances.
         is_algebraic(op) || !haskey(rstages, o) || second_order_documents!(b, ctx, op, rstages[o], o in timed, wrt_params, op_forcing(op))
         haskey(b.products, o) && append!(docs, first(b.products[o]))
