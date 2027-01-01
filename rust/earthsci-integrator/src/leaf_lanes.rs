@@ -149,48 +149,45 @@ impl<T: Scalar> LeafSpec<T> {
 
     /// Why this leaf cannot run as a lane of a lock-step batch (D232), or
     /// `None` when it can: see [`LaneLeaf`].
-    pub(crate) fn lockstep_refusal(&self) -> Option<String> {
-        let why = |s: &str| Some(format!("leaf {}: {s}", self.id));
+    pub(crate) fn lockstep_refusal(&self) -> Option<&'static str> {
         match &self.method {
             LeafMethod::Ros(m, _) if matches!(m.form, RosForm::Transformed { .. }) => {}
-            _ => return why("not a transformed-form Rosenbrock method"),
+            _ => return Some("not a transformed-form Rosenbrock method"),
         }
         if self.dt_mode != DtMode::Adaptive || self.controller.is_none() {
-            return why("not adaptive");
+            return Some("not adaptive");
         }
         self.lane_refusal()
     }
 
     /// Why this leaf cannot run as a lane of a batch of trials, or
     /// `None` when it can: fixed steps of a method in the transformed form.
-    pub(crate) fn trial_lane_refusal(&self) -> Option<String> {
-        let why = |s: &str| Some(format!("leaf {}: {s}", self.id));
+    pub(crate) fn trial_lane_refusal(&self) -> Option<&'static str> {
         match &self.method {
             LeafMethod::Ros(m, _) if matches!(m.form, RosForm::Transformed { .. }) => {}
-            _ => return why("not a transformed-form Rosenbrock method"),
+            _ => return Some("not a transformed-form Rosenbrock method"),
         }
         if !matches!(self.dt_mode, DtMode::Fixed(_) | DtMode::Step) {
-            return why("not of fixed steps");
+            return Some("not of fixed steps");
         }
         self.lane_refusal()
     }
 
-    fn lane_refusal(&self) -> Option<String> {
-        let why = |s: &str| Some(format!("leaf {}: {s}", self.id));
+    fn lane_refusal(&self) -> Option<&'static str> {
         if self.scope.is_some() || self.unit.is_some() {
-            return why("dt_scope units");
+            return Some("dt_scope units");
         }
         if self.dae.is_some() {
-            return why("an index-1 DAE");
+            return Some("an index-1 DAE");
         }
         if self.integrand.is_some() {
-            return why("an integrand");
+            return Some("an integrand");
         }
         if !self.frozen.is_empty() {
-            return why("frozen operators");
+            return Some("frozen operators");
         }
         if self.ops.iter().any(|o| !o.switches().is_empty()) {
-            return why("switching surfaces");
+            return Some("switching surfaces");
         }
         None
     }

@@ -181,7 +181,10 @@ struct LeafJacobians<T> {
     // The second half must not evict the trial start used by retries.
     start: Option<Rc<JacAt<T>>>,
     recent: Option<Rc<JacAt<T>>>,
+    /// The Jacobian at the trial's start, when `at_start`; otherwise only the
+    /// memory of the one of a trial before.
     trial_start: Option<Rc<MatrixStorage<T>>>,
+    at_start: bool,
     /// `reuse_jacobian: "trial"` (D273): the factors of `σI − J` the
     /// first run of a pair formed, with the start and size of the step
     /// they were formed for, by the pair and the step's index in the run,
@@ -195,6 +198,7 @@ impl<T> Default for LeafJacobians<T> {
             start: None,
             recent: None,
             trial_start: None,
+            at_start: false,
             factors: HashMap::new(),
         }
     }
@@ -213,10 +217,32 @@ struct TrialJacobians<T> {
     trial: bool,
     leaves: HashMap<String, LeafJacobians<T>>,
     /// The place in a pair of the run in progress (D273), the steps each
-    /// leaf has taken in it, and the pairs begun in this scope.
+    /// leaf has begun in it, and the pairs begun in this scope.
     role: TrialRole,
     steps: HashMap<String, usize>,
     pairs: u64,
+}
+
+impl<T> Default for TrialJacobians<T> {
+    fn default() -> Self {
+        TrialJacobians {
+            start: 0,
+            varies: None,
+            trial: false,
+            leaves: HashMap::new(),
+            role: TrialRole::Own,
+            steps: HashMap::new(),
+            pairs: 0,
+        }
+    }
+}
+
+/// What `of` has for `leaf`, whose name is only copied the first time.
+fn of_leaf<'a, V: Default>(of: &'a mut HashMap<String, V>, leaf: &str) -> &'a mut V {
+    if !of.contains_key(leaf) {
+        of.insert(leaf.to_owned(), V::default());
+    }
+    of.get_mut(leaf).expect("inserted above")
 }
 
 /// How a grouped subcycle's Rosenbrock leaves reuse Jacobians over a trial
@@ -247,6 +273,8 @@ enum TrialRole {
 thread_local! {
     /// The typed Jacobians of trials from the current substep start (D219).
     static JAC_REUSE: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
+    /// Those of scopes that ended, for the next ones to use the memory of.
+    static JAC_SPARE: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Retains the first and the most recent Jacobian per leaf until a grouped
@@ -261,17 +289,22 @@ impl JacReuseScope {
         varies: Rc<GroupVaries>,
     ) -> Self {
         debug_assert!(mode != JacobianReuse::Off);
-        JacReuseScope(JAC_REUSE.with(|c| {
-            c.replace(Some(Box::new(TrialJacobians::<T> {
-                start: start.to_bits(),
-                trial: mode == JacobianReuse::Trial,
-                varies: (mode == JacobianReuse::Start).then_some(varies),
-                leaves: HashMap::new(),
-                role: TrialRole::Own,
-                steps: HashMap::new(),
-                pairs: 0,
-            })))
-        }))
+        let mut cache = JAC_SPARE
+            .with(|s| s.borrow_mut().pop())
+            .filter(|c| c.is::<TrialJacobians<T>>())
+            .unwrap_or_else(|| Box::new(TrialJacobians::<T>::default()));
+        let c = (cache.downcast_mut::<TrialJacobians<T>>()).expect("of this scalar type");
+        c.start = start.to_bits();
+        c.trial = mode == JacobianReuse::Trial;
+        c.varies = (mode == JacobianReuse::Start).then_some(varies);
+        c.role = TrialRole::Own;
+        c.pairs = 0;
+        c.steps.values_mut().for_each(|n| *n = 0);
+        for leaf in c.leaves.values_mut() {
+            (leaf.start, leaf.recent, leaf.at_start) = (None, None, false);
+            leaf.factors.clear();
+        }
+        JacReuseScope(JAC_REUSE.with(|c| c.replace(Some(cache))))
     }
 
     /// Under D273, the first run of a new pair while the guard lives.
@@ -298,7 +331,8 @@ pub(crate) fn swap_trial_jacobians(parked: &mut Option<Box<dyn Any>>) {
 impl Drop for JacReuseScope {
     fn drop(&mut self) {
         let prev = self.0.take();
-        JAC_REUSE.with(|c| *c.borrow_mut() = prev);
+        let ended = JAC_REUSE.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev));
+        JAC_SPARE.with(|s| s.borrow_mut().extend(ended));
     }
 }
 
@@ -330,7 +364,7 @@ impl<T: Scalar> TrialRunScope<T> {
     fn enter(role: impl FnOnce(&mut TrialJacobians<T>) -> TrialRole) -> Option<Self> {
         with_trial::<T, _>(|c| {
             c.role = role(c);
-            c.steps.clear();
+            c.steps.values_mut().for_each(|n| *n = 0);
         })
         .map(|()| TrialRunScope(std::marker::PhantomData))
     }
@@ -440,13 +474,22 @@ fn trial_jacobian<T: Scalar>(
 
 /// Under D273, the leaf's Jacobian at the trial start, when formed.
 fn trial_start_jacobian<T: Scalar>(leaf: &str) -> Option<Rc<MatrixStorage<T>>> {
-    with_trial::<T, _>(|c| c.leaves.get(leaf)?.trial_start.clone()).flatten()
+    with_trial::<T, _>(|c| {
+        let kept = c.leaves.get(leaf).filter(|l| l.at_start)?;
+        kept.trial_start.clone()
+    })
+    .flatten()
 }
 
 fn save_trial_start_jacobian<T: Scalar>(leaf: &str, t: f64, jac: &MatrixStorage<T>) {
     with_trial::<T, _>(|c| {
         if t.to_bits() == c.start {
-            c.leaves.entry(leaf.to_owned()).or_default().trial_start = Some(Rc::new(jac.clone()));
+            let kept = of_leaf(&mut c.leaves, leaf);
+            kept.at_start = true;
+            match kept.trial_start.as_mut().and_then(Rc::get_mut) {
+                Some(to) => to.clone_from(jac),
+                None => kept.trial_start = Some(Rc::new(jac.clone())),
+            }
         }
     });
 }
@@ -455,12 +498,9 @@ fn save_trial_start_jacobian<T: Scalar>(leaf: &str, t: f64, jac: &MatrixStorage<
 /// step in it.
 fn trial_role_step<T: Scalar>(leaf: &str) -> Option<(TrialRole, usize)> {
     with_trial::<T, _>(|c| {
-        if let Some(k) = c.steps.get_mut(leaf) {
-            *k += 1;
-            return (c.role, *k);
-        }
-        c.steps.insert(leaf.to_owned(), 0);
-        (c.role, 0)
+        let begun = of_leaf(&mut c.steps, leaf);
+        *begun += 1;
+        (c.role, *begun - 1)
     })
 }
 
@@ -486,11 +526,7 @@ fn take_trial_factor<T: Scalar>(
 
 fn put_trial_factor<T: Scalar>(leaf: &str, pair: u64, k: usize, lu: (LinearSolver<T>, f64, f64)) {
     with_trial::<T, _>(|c| {
-        c.leaves
-            .entry(leaf.to_owned())
-            .or_default()
-            .factors
-            .insert((pair, k), lu)
+        of_leaf(&mut c.leaves, leaf).factors.insert((pair, k), lu);
     });
 }
 
@@ -512,7 +548,7 @@ fn save_trial_jacobian<T: Scalar>(
             return;
         };
         let GroupVaries { state, params } = varies;
-        let entry = entries.leaves.entry(leaf.to_owned()).or_default();
+        let entry = of_leaf(&mut entries.leaves, leaf);
         let at = Rc::new(JacAt {
             u: state.iter().map(|&j| u[j].to_bits_u64()).collect(),
             t: t.to_bits(),
