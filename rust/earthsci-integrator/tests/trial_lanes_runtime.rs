@@ -223,3 +223,60 @@ fn every_number_of_places_gives_each_group_alone() {
         );
     }
 }
+
+/// A run's error is the one of the first failing group in their order, with
+/// why that group's own evaluation failed, also where a later group of the
+/// batch failed earlier in time.
+#[test]
+fn the_first_groups_own_fault_is_reported() {
+    let mut model = toy(CELLS);
+    model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+    let b = &mut model["models"]["Box"];
+    let cells = |third: f64, sixth: f64, other: f64| {
+        let mut of = [other; CELLS];
+        (of[2], of[5]) = (third, sixth);
+        json!({"type": "parameter", "shape": ["cell"], "default": of.to_vec()})
+    };
+    // Cell 6 looks up the index 4 from its first stage on, and cell 3 the
+    // index 3 once the time is past 2.
+    b["variables"]["table"] =
+        json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
+    b["variables"]["selector"] = cells(3.0, 4.0, 1.0);
+    b["variables"]["from"] = cells(2.0, 0.0, 0.0);
+    let cell = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    let rhs = &mut b["equations"][2]["rhs"]["expr"];
+    let rate = rhs.take();
+    *rhs = json!({"op": "+", "args": [rate, {"op": "index", "args": ["table",
+        {"op": "floor", "args": [{"op": "ifelse", "args": [
+            {"op": ">", "args": ["t", cell("from")]}, cell("selector"), 1
+        ]}]}
+    ]}]});
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("trial_lanes_fault");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    let rc = config(json!(false), json!(false), false, false);
+    std::fs::write(dir.join("run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
+    plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&dir.join("plan")))
+        .unwrap();
+    // An operator keeps its first fault, so each run has its own.
+    let failure = |rounds: NodeRounds, places: usize| {
+        let lp = load_plan::<f64>(&dir.join("plan")).unwrap();
+        let spec =
+            RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+        spec.set_min_lockstep_lanes(2);
+        spec.set_node_rounds(rounds);
+        spec.set_lanes(places);
+        spec.set_threads(1);
+        let r = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+        r.expect_err("the table lookup must fail").to_string()
+    };
+    let alone = failure(NodeRounds::Off, 1);
+    assert!(alone.contains("index 3 out of range"), "{alone}");
+    for places in [3, CELLS] {
+        let lanes = failure(NodeRounds::Direct, places);
+        assert!(lanes.contains("index 3 out of range"), "{places}: {lanes}");
+        assert!(!lanes.contains("index 4"), "{places}: {lanes}");
+    }
+}

@@ -24,8 +24,9 @@
 //! leaves work out.
 
 use super::*;
-use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext};
-use crate::planned::wide::{WidePoint, WideResults, WideScope};
+use crate::lanes::LeafFaultScope;
+use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
+use crate::planned::wide::{WidePoint, WideResults, WideScope, WideState};
 use crate::planned::{invariant_docs, CellScope, InvariantScope, PlannedFrozen, PlannedMap};
 use crate::trials::Phase;
 use std::cell::RefCell;
@@ -54,14 +55,21 @@ impl Parked {
 struct Active<'h> {
     parked: &'h RefCell<Parked>,
     _cells: CellScope,
+    _faults: LeafFaultScope,
 }
 
 impl<'h> Active<'h> {
-    fn enter(parked: &'h RefCell<Parked>, sets: &Arc<[String]>, gr: &GroupRun) -> Self {
+    fn enter(
+        parked: &'h RefCell<Parked>,
+        sets: &Arc<[String]>,
+        groups: &[GroupRun],
+        g: usize,
+    ) -> Self {
         parked.borrow_mut().swap();
         Active {
             parked,
-            _cells: CellScope::enter(sets.clone(), gr.cells.clone()),
+            _cells: CellScope::enter(sets.clone(), groups[g].cells.clone()),
+            _faults: LeafFaultScope::enter(g),
         }
     }
 }
@@ -191,7 +199,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         f: impl FnOnce(&mut Lane<'t, 'p, T>, &mut [T]) -> Result<R, Error>,
     ) -> (Result<R, Error>, Option<Error>) {
         let lane = self.lanes[place].as_mut().expect("a lane at the position");
-        let _active = Active::enter(&self.parked[place], self.sets, &self.groups[lane.g]);
+        let _active = Active::enter(&self.parked[place], self.sets, self.groups, lane.g);
         let r = {
             let _wide = WideScope::enter(from, k);
             f(lane, &mut self.model.borrow_mut())
@@ -218,7 +226,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
     /// the model state are the invocation's start's again.
     fn ended(&mut self, place: usize, r: Result<(), Error>) {
         let lane = self.lanes[place].take().expect("a lane that ends");
-        let _active = Active::enter(&self.parked[place], self.sets, &self.groups[lane.g]);
+        let _active = Active::enter(&self.parked[place], self.sets, self.groups, lane.g);
         let Lane {
             g,
             trials,
@@ -368,7 +376,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                 WidePoint {
                     column: 0,
                     group: lane.g,
-                    u: &u[..],
+                    u: WideState::Whole(&u[..]),
                     cell: cell.unwrap_or(&self.groups[lane.g].cells),
                     p: &lane.ex.p,
                     t: if maps { t.max(lane.ex.min_map_time) } else { t },
@@ -435,7 +443,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         let (seed, model) = (self.seed, self.model);
         let gs: Vec<usize> = places.iter().map(|&p| self.lane(p).g).collect();
         let (parked, sets, groups) = (&self.parked, self.sets, self.groups);
-        let scope = |n: usize| Active::enter(&parked[places[n]], sets, &groups[gs[n]]);
+        let scope = |n: usize| Active::enter(&parked[places[n]], sets, groups, gs[n]);
         let mut results: Vec<Option<Result<(), Error>>> = places.iter().map(|_| None).collect();
         let mut runs: Vec<Option<LaneLeaf<'_, T>>> = Vec::with_capacity(places.len());
         let mut of: Vec<Of> = Vec::with_capacity(places.len());
@@ -479,6 +487,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             unreachable!("checked by lockstep_trials")
         };
         let mut factors = earthsci_integrator_solvers::ros_lanes::StaticLanes::default();
+        let stages = Stages::default();
         loop {
             let mut attempting = Vec::with_capacity(places.len());
             for (n, run) in runs.iter_mut().enumerate() {
@@ -498,6 +507,9 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                     lanes: &mut runs,
                     factors: &mut factors,
                     scope: &scope,
+                    stages: &stages,
+                    group: &|n| (gs[n], &groups[gs[n]].cells),
+                    broken: None,
                     direct: true,
                     batch: (!self.compact).then_some(self.lanes.len()),
                 };
@@ -517,6 +529,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             let slot = of.idx - ex.persist_start;
             ex.persist[slot] = persist;
             put_own(&mut model.borrow_mut(), &leaf.dofs, &x);
+            let _a = scope(n);
             results[n] = Some(ex.leaf_record(of.idx, of.path, of.t, of.to - of.t, &out, None));
         }
         (results.into_iter())
@@ -560,6 +573,7 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         .map(|&g| lockstep::node_persist(persist0, &groups[g].leaves))
         .collect();
     let mut waiting = persists.iter_mut().zip(batch);
+    LeafFaultScope::begin();
     let places = places.min(batch.len());
     let len = batch.first().map_or(0, |&g| match &groups[g].child {
         SNode::Sequence { children, .. } => children.len(),
@@ -597,7 +611,7 @@ pub(super) fn trial_batch<'m, T: Scalar>(
                 ex.persist_start = *start;
                 let gr = &groups[g];
                 let trials = {
-                    let _active = Active::enter(&run.parked[place], sets, gr);
+                    let _active = Active::enter(&run.parked[place], sets, groups, g);
                     TrialLane::new(&ex, gr, after, spec, g, tol, u0.len(), t0, t1, true)
                 };
                 run.lanes[place] = Some(Lane {
