@@ -472,7 +472,7 @@ fn a_plan_whose_handed_and_documents_disagree_is_refused() {
 /// cell 2 snaps at the cells still taking passes (D190). So it does where
 /// its passes are made at the solve's cells alone, and where they are made in
 /// shared calls with a lane per cell. By default the solve's own `q` is in its
-/// operator's invariant document (D320), which the residual reads; without that
+/// operator's invariant document (spec/plan.md §6.13), which the residual reads; without that
 /// pass the residual defines it.
 #[test]
 fn a_relaxation_at_cells_never_reads_handed_values() {

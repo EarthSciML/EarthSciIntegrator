@@ -399,7 +399,7 @@ using Test
         solve["method"]["relax"]["group"] = ["cell"]
         leaf(o) = Dict("leaf" => o, "alg" => "ForwardEuler", "dt" => "step", "control" => Dict("dt_scope" => "global"))
         # By default the solve's own `q` is in its operator's invariant document
-        # (D320), which the residual reads; without that pass the residual
+        # (spec/plan.md §6.13), which the residual reads; without that pass the residual
         # defines it.
         by_default, without = map((true, false)) do invariants
             plans = map((true, false)) do on

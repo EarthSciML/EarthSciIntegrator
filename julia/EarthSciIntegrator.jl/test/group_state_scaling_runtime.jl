@@ -110,7 +110,7 @@ end
         # The bound's observed copied whole, once and to keep it, would make
         # `large` 12 KiB more than `small` per solve.
         @test large <= 1.25 * small
-        # By default the bound reads the operator's invariant document (D320).
+        # By default the bound reads the operator's invariant document (spec/plan.md §6.13).
         by_default, dpp = GSS.build_plan_run(_gss_plan(3; bounded = true))
         @test "Box.zmax" in dpp.plan["operators"]["alg"]["invariant"]
         # The unrestricted operator uses dense, directly indexed bounds. They

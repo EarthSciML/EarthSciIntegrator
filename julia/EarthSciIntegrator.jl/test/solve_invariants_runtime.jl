@@ -75,7 +75,7 @@ using Test
     solves(run) = [r for r in run.tape.records if r isa MP.SolveRecord]
     recovers(run) = [r.recover for r in solves(run)]
     roots(run) = [r.z for r in solves(run)]
-    # The pass is on when the run config leaves its switch out (D320).
+    # The pass is on when the run config leaves its switch out (spec/run-config.md §7.6).
     (k1, r1, n1), (k0, r0, n0), (kd, rd, nd) = both(
         config(Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50));
         switches = (true, false, nothing)

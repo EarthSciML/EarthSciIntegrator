@@ -175,7 +175,7 @@ fn recover_of(run: &ForwardRun<f64>) -> Vec<Vec<String>> {
 
 /// Newton: `Box.q` is invariant, `Box.s` too (no recovery scales `cap`);
 /// the bits are the plan's without the pass. The pass is on when the run
-/// config leaves its switch out (D320).
+/// config leaves its switch out (spec/run-config.md §7.6).
 #[test]
 fn newton_reads_invariant_observeds() {
     let config = config(json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50}));
