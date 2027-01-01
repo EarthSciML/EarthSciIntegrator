@@ -38,7 +38,7 @@ from .program.initialization import (
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
 from .program.linearization import UNSUPPORTED_PRECISIONS, automatic_linsolve
-from .program.solve_attempts import UNSUPPORTED_OPTIONS, keeps_jacobian_through_subcycle
+from .program.solve_attempts import UNSUPPORTED_OPTIONS
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
     Adjoint,
@@ -1096,8 +1096,6 @@ _NOT_SUPPORTED: tuple[
             lambda node, _, test=test: (solve := node.initialization) is not None and test(solve),
         )
         for construct, test in UNSUPPORTED_OPTIONS
-        # `check_coupled` refuses this one, which the specification does not allow there.
-        if test is not keeps_jacobian_through_subcycle
     ),
     (
         StepOptions,

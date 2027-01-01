@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 
 from .data import plan_data
-from .errors import ConfigError
+from .errors import ConfigError, UnsupportedError
 from .numerics import require_64_bit
 from .operators.plan_problem import plan_problem, scheduled_operators
 from .parse_schedule import (
@@ -175,6 +175,9 @@ def load_plan(
     """
     require_64_bit()
     files = load_plan_files(directory)
+    for name, entry in files.raw["operators"].items():
+        if "applied" in entry:
+            raise UnsupportedError(f"the plan entry operators.{name}.applied")
     if adjoint is not None:
         files = _with_adjoint(files, adjoint)
     require_supported(files.config)

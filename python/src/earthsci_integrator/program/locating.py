@@ -37,6 +37,7 @@ from ..time_arithmetic import midpoint, stop_rule
 from .carry import Carry, Interval, Local, SegmentInputs, TrialHolds, make_interval
 from .context import BuildContext
 from .doubling import Pair, StepDoubling, restored
+from .kept_jacobians import given_up
 from .status import ReturnCode, Status, no_fault
 
 if TYPE_CHECKING:
@@ -144,10 +145,10 @@ class _Done(NamedTuple):
     passed: "Passed"
     """What the last leading children passed on."""
     u: jax.Array
-    """The model state after the first leg."""
+    """The model state after the first leg, or after the fourth advance for QUARTERS."""
     p: jax.Array
     regimes: Regimes
-    """Those at the start of each leg, or zero for a leg that no leading children start."""
+    """Those at the start of each leg, or zero when no regimes were sampled."""
 
     def at(self, leg: int) -> Regimes:
         return tuple(each[leg] for each in self.regimes)
@@ -180,6 +181,8 @@ class _Search(NamedTuple):
     one_p: jax.Array
     failure: Status
     """The fault that ended the last trial, if a leaf could not take its step."""
+    entered: jax.Array
+    """bool: whether the trials start in regimes entered from a threshold."""
     middle_regimes: Regimes
     """Those at the middle of the last trial."""
     crossed_end: jax.Array
@@ -425,6 +428,7 @@ class _Pairs:
             one_u=start.u,
             one_p=start.p,
             failure=no_fault(),
+            entered=jnp.bool_(False),
             middle_regimes=nothing,
             crossed_end=zero,
             crossed=nothing,
@@ -448,13 +452,18 @@ class _Pairs:
             _Run.EVENT_END: self._left,
         }
 
+        def counted(run: jax.Array) -> jax.Array:
+            return _is(run, _Run.TRIAL, _Run.PROBE, _Run.EVENT)
+
         def keep_going(search: _Search) -> jax.Array:
             carry = search.carry
             usable = (carry.status.code == ReturnCode.Success) & ~carry.records.full
-            return ~search.accepted & usable & (search.trials < most_trials)
+            return (
+                ~search.accepted & usable & (~counted(search.run) | (search.trials < most_trials))
+            )
 
         def step(search: _Search) -> _Search:
-            is_trial = _is(search.run, _Run.TRIAL, _Run.PROBE, _Run.EVENT)
+            is_trial = counted(search.run)
             stuck = ~((t < search.middle) & (search.middle < search.end))
             stuck |= search.end >= search.rejected_end
             before = self.doubling.stopped(search.carry, t, is_trial & stuck, search.failure)
@@ -480,7 +489,8 @@ class _Pairs:
 
     def _run(self, search: _Search) -> _Done:
         """Make the next run of a search."""
-        start, run, t, staged = self.start, search.run, self.t, self.doubling.staged
+        run, t, staged = search.run, self.t, self.doubling.staged
+        start = given_up(self.start, search.entered)
         middle, end = search.middle, search.end
         times = jnp.stack([t, midpoint(jnp, t, middle), middle, midpoint(jnp, middle, end), end])
         carry = restored(search.carry, start, ~_is(run, _Run.END, _Run.EVENT_END))
@@ -499,15 +509,19 @@ class _Pairs:
             carry = restored(carry, start, again)
             passed = jax.tree.map(lambda x, y: jnp.where(again, x, y), search.begin.passed, passed)
 
-            def lead(carry: Carry, _: "Passed") -> tuple[Carry, "Passed", Regimes]:
-                carry, passed = staged.lead(carry, self.local, begins, self.inputs)
-                carry, regimes = self.locating._regimes(carry, begins, self.inputs)
-                return carry, passed, regimes
-
-            def skip(carry: Carry, passed: "Passed") -> tuple[Carry, "Passed", Regimes]:
-                return carry, passed, jax.tree.map(jnp.zeros_like, search.begin.regimes)
-
-            carry, passed, regimes = lax.cond(leads, lead, skip, carry, passed)
+            carry, passed = lax.cond(
+                leads,
+                lambda carry: staged.lead(carry, self.local, begins, self.inputs),
+                lambda carry: (carry, passed),
+                carry,
+            )
+            # EVENT_END keeps the regimes found by the locator, even if a solve differs.
+            carry, regimes = lax.cond(
+                leads & (run != _Run.EVENT_END),
+                lambda carry: self.locating._regimes(carry, begins, self.inputs),
+                lambda carry: (carry, jax.tree.map(jnp.zeros_like, search.begin.regimes)),
+                carry,
+            )
             part = make_interval(begins, ends, self.interval.macro_dt)
             carry = lax.cond(
                 advances,
@@ -515,8 +529,9 @@ class _Pairs:
                 lambda carry: carry,
                 carry,
             )
-            one_u = jnp.where(number == 0, carry.u, one_u)
-            one_p = jnp.where(number == 0, carry.p, one_p)
+            save = number == jnp.where(run == _Run.QUARTERS, 3, 0)
+            one_u = jnp.where(save, carry.u, one_u)
+            one_p = jnp.where(save, carry.p, one_p)
             return (carry, passed, one_u, one_p), regimes
 
         def of_run(table: np.ndarray) -> jax.Array:
@@ -549,6 +564,7 @@ class _Pairs:
         search = search._replace(
             carry=done.carry,
             begin=begin._replace(regimes=_either(enters, regimes, begin.regimes)),
+            entered=enters,
         )
         return self._next(search, _Run.TRIAL, end)
 
@@ -624,7 +640,11 @@ class _Pairs:
         size = size_past(location.hi.x, whole, location.fine)
         # The trial that crossed is the run past a switch at its end.
         ends = size >= whole
-        closer = ends & location.found & self._crosses_another(search, location, search.crossed)
+        closer = lax.cond(
+            ends & location.found & ~location.is_fine,
+            lambda: self._crosses_another(search, location, search.crossed),
+            lambda: jnp.bool_(False),
+        )
         location = jax.tree.map(lambda x, y: jnp.where(closer, x, y), location.closer(), location)
         search = search._replace(location=location)
 
@@ -765,7 +785,7 @@ class _Pairs:
         usable = done.carry.status.code == ReturnCode.Success
         for leg in (1, 2, 3, 4):
             usable &= ~self.locating.any_changed(begin.regimes, done.at(leg), begin.live)
-        quarters = done.carry.u[doubling.positions]
+        quarters = done.u[doubling.positions]
         error = 2.0 * self._error(search.halves - quarters, search.halves)
         before = search.carry
         search = search._replace(
@@ -784,6 +804,7 @@ class _Pairs:
         def accepted(search: _Search) -> _Search:
             search, begin = self._recorded(search), search.begin
             return search._replace(
+                carry=given_up(search.carry, jnp.bool_(True)),
                 begin=begin._replace(
                     # A solve can find another regime this close to the switch.
                     regimes=search.switched,

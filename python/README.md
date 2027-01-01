@@ -25,10 +25,9 @@ with `tolerance` or `group`, a solve by `relax`, a step that slides along a swit
 
 A `coupled` node without algebraic operators is a leaf. One with them integrates an index-1 system, and solves for
 its unknowns at the start of each of its invocations. No `coupled` node takes `frozen` operators yet, and one with
-algebraic operators needs `step.dt` or `step.limits`, and no `ptc.step_limit` in `initialize`. It has no gradient if
-`initialize` recovers with `scale_param`. With a Rosenbrock
-method the gradient also needs second derivatives of the residual, which a plan does not hold: such a plan has no
-gradient by parameters, and one by the initial state only if the residual is linear.
+algebraic operators needs `step.dt` or `step.limits`. It has no gradient if `initialize` recovers with `scale_param`.
+With a Rosenbrock method the gradient also needs second derivatives of the residual, which a plan does not hold: such
+a plan has no gradient by parameters, and one by the initial state only if the residual is linear.
 
 The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from` resumes it.
 A restart file is read by the runtime that wrote it, and needs `step.dt` or `step.limits`. A run with `restart` has no
