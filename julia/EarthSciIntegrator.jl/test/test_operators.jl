@@ -199,7 +199,7 @@ end
 EarthSciIntegrator.vjp_u!(op::ColumnContribution, out, u, p, t, w) = (out[1] += op.value * w[1]; out)
 
 @testset "Linearized IMEX accumulates overlapping columns in declared order" begin
-    ops = ColumnContribution.([1e16, -1e16, 1.0])
+    ops = ColumnContribution.([1.0e16, -1.0e16, 1.0])
     # Grouping the two explicit contributions first loses the unit term.
     out = EarthSciIntegrator.imex_state_product!(ops, [ops[2]], zeros(1), [0.0], Float64[], 0.0, [1.0])
     @test out == [1.0]
