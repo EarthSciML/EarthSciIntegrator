@@ -5494,10 +5494,10 @@ pub fn active_sets(info: &AlgebraicInfo, o: &SolveOutcome) -> BTreeMap<String, A
             let z = info.names[i].as_str();
             let pos = i - first[z];
             // The name is copied once for an unknown, not for each element.
-            if !out.contains_key(z) {
-                out.insert(z.to_string(), ActiveSet::default());
-            }
-            let e = out.get_mut(z).expect("inserted");
+            let e = match out.get_mut(z) {
+                Some(e) => e,
+                None => out.entry(z.to_owned()).or_default(),
+            };
             match k {
                 0 => e.lower.push(pos),
                 1 => e.upper.push(pos),
