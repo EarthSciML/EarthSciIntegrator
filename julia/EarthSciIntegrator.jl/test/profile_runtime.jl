@@ -155,12 +155,12 @@ end
     docs = Dict("$(d["document"])@$(d["at"])" => (d["evaluations"], d["served"]) for d in r["documents"])
     # The frozen residual document gives the residual (D245): the bounds'
     # evaluation at the warm start serves pass 1 (one start evaluation), pass
-    # 1's snap and passes 2 to 4 evaluate it over the whole domain, and
-    # passes 5 to 9 at cell 2 alone, once per pass; the residual document is
-    # not evaluated.
+    # 1's snap evaluates it at the cell that snapped, passes 2 to 4 over the
+    # whole domain, and passes 5 to 9 at cell 2 alone, once per pass; the
+    # residual document is not evaluated.
     @test !haskey(docs, "salt.residual@cells") && !haskey(docs, "salt.residual@domain")
-    @test docs["salt.frozen_residual@cells"] == (5, 5)
-    @test docs["salt.frozen_residual@domain"][1] == 5
+    @test docs["salt.frozen_residual@cells"] == (6, 6)
+    @test docs["salt.frozen_residual@domain"][1] == 4
     io = IOBuffer()
     profile_table(io, r)
     @test occursin("schedule nodes account for", String(take!(io)))

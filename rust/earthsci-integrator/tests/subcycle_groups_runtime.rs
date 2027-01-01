@@ -1624,6 +1624,31 @@ fn invariant_saturation(path: &std::path::Path) {
     std::fs::write(&model_path, text).unwrap();
 }
 
+/// The salt boxes of [`node_inputs`] at `path` with both salts of a cell one
+/// block, which stops once its salt 1 is 0: a pass that snaps salt 1 to 0
+/// stops the cell's salt 2 where it is, at the observeds of the snapped iterate.
+fn stop_at_the_snap(path: &std::path::Path) {
+    let model_path = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&model_path).unwrap()).unwrap();
+    // Every third cell starts with a little of salt 1 (`E0`), undersaturated.
+    let k = model["models"]["Salt"]["variables"]["K"]["default"]
+        .as_array_mut()
+        .unwrap();
+    for of_cell in k.iter_mut().skip(1).step_by(3) {
+        of_cell[0] = json!(20.0);
+    }
+    let full = model["models"]["Salt"]["equations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e["lhs"] == "full")
+        .unwrap();
+    let expr = full["rhs"]["expr"].take();
+    full["rhs"]["expr"] = json!({"op": "ifelse", "args": [
+        {"op": "==", "args": [{"op": "index", "args": ["E", "i", 1]}, 0.0]}, 1.0, expr]});
+    std::fs::write(&model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+}
+
 /// The salt boxes' solve by MOSAIC's relaxation, each cell and salt a block.
 fn relax_solve(maxiter: usize) -> Value {
     json!({"id": "salt_solve", "solve": "salt", "unknowns": ["Salt.E"],
@@ -1718,6 +1743,8 @@ fn lockstep_nodes_match_groups_alone() {
     };
     let served = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed);
     type Wrap<'a> = &'a dyn Fn(Value) -> Value;
+    let mut cell_blocks = relax_solve(80);
+    cell_blocks["method"]["relax"]["group"] = json!(["cell"]);
     let cases: Vec<(&str, Value, Wrap, bool)> = vec![
         ("relax", relax_solve(80), &same, false),
         ("relax_after", relax_solve(80), &same, true),
@@ -1725,6 +1752,7 @@ fn lockstep_nodes_match_groups_alone() {
         ("unrelated_chord", newton_solve(), &same, false),
         ("relax_subcycled", relax_solve(80), &subcycled, false),
         ("relax_invariant", relax_solve(80), &same, false),
+        ("relax_snap", cell_blocks, &same, false),
         ("newton_invariant", newton_solve(), &same, false),
     ];
     let mut relax_taken = 0;
@@ -1746,6 +1774,9 @@ fn lockstep_nodes_match_groups_alone() {
             let mut rc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             rc["schedule"]["sequence"][0]["after"] = json!("take");
             std::fs::write(&path, serde_json::to_vec(&rc).unwrap()).unwrap();
+        }
+        if case == "relax_snap" {
+            stop_at_the_snap(&path);
         }
         if case.ends_with("_invariant") {
             invariant_saturation(&path);
@@ -2037,13 +2068,13 @@ fn groups_of_several_columns_share_calls() {
                 // Each cell of a column has two salts.
                 let one = if case == "whole" { 2 * N } else { N };
                 assert!(chunk == 1 || widths.last() > Some(&one), "{what}");
+                // A solve over a column that runs by itself makes shared calls too.
+                assert!(case != "whole" || !widths.is_empty(), "{what}");
                 // The last chunk may hold fewer columns.
                 let batches = [chunk, X - X / chunk * chunk];
                 let full = |w: &usize| batches.iter().any(|n| *w == n * N || *w == 2 * n * N);
                 match rounds {
                     NodeRounds::DirectMasked => assert!(widths.iter().all(full), "{what}"),
-                    // A solve over one whole column shares with none.
-                    _ if case == "whole" && chunk == 1 => assert!(widths.is_empty(), "{what}"),
                     _ => assert!(case == "newton" || !widths.iter().all(full), "{what}"),
                 }
             }

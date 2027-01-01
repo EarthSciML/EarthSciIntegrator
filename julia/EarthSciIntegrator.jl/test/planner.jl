@@ -36,6 +36,25 @@ catch e
 end
 
 @testset "planner passes" begin
+    @testset "authored names of intermediates (run-config §2.1)" begin
+        schedule(q, alone) = Dict{String, Any}(
+            "sequence" => Any[
+                Dict{String, Any}("split_explicit" => Dict{String, Any}("slow" => "A.q", (k => q for k in ("hold", "hold_first", "lag", "carry", "average", "step_start"))...)),
+                Dict{String, Any}("every" => Dict{String, Any}("leaf" => Any["A.q"], "freeze" => q), "hold" => "tendency"),
+                Dict{String, Any}("subcycle" => Dict{String, Any}("leaf" => "a"), "tolerance" => Dict{String, Any}("hold" => alone, "locate" => alone)),
+            ]
+        )
+        config = Dict{String, Any}("schedule" => schedule(Any["B.w", "A.q", "A.C.y.q", "B.z"], Any["A.none", "A.q"]))
+        instances = Dict("A.q" => ["A.C.x.q", "A.C.y.q"], "A.none" => String[])
+        written = EarthSciIntegrator.name_instances!(config, instances)
+        @test config["schedule"] == schedule(["B.w", "A.C.x.q", "A.C.y.q", "B.z"], ["A.none", "A.C.x.q", "A.C.y.q"])
+        at(p) = refusal(() -> EarthSciIntegrator.at_written(() -> EarthSciIntegrator.refuse("freeze_invalid", p, ""), written))[2]
+        list = "/schedule/sequence/0/split_explicit/step_start"
+        @test at("$list/2") == "$list/1"
+        @test at("$list/3") == "$list/3"
+        @test at("/schedule/sequence/1") == "/schedule/sequence/1"
+        @test at("/schedule/sequence/2/tolerance/hold/2") == "/schedule/sequence/2/tolerance/hold/1"
+    end
     @testset "additive terms (§5.1.1)" begin
         E(x) = EarthSciAST.expression_from_json(x)
         S(e) = EarthSciAST.serialize_expression(e)

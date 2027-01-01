@@ -5,11 +5,16 @@ using TOML
 const PACKAGE = joinpath(@__DIR__, "..", "..", "julia", "EarthSciIntegrator.jl")
 
 @testset "EarthSciAST compatibility floor" begin
+    for crate in ("earthsci-integrator", "earthsci-integrator-planner")
+        path = joinpath(@__DIR__, "..", "..", "rust", crate, "Cargo.toml")
+        floor = TOML.parsefile(path)["dependencies"]["earthsci-ast"]["version"]
+        @test VersionNumber(floor) >= v"0.23.2"
+    end
     for path in (joinpath(PACKAGE, "Project.toml"), joinpath(PACKAGE, "test", "Project.toml"))
         @testset "$path" begin
             compat = Pkg.Types.read_project(path).compat["EarthSciAST"].val
             @test v"0.23.0" ∉ compat
-            @test v"0.23.1" in compat
+            @test v"0.23.2" in compat
         end
     end
 end

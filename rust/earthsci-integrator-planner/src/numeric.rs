@@ -844,11 +844,15 @@ pub struct Program {
     /// clipped to the ranges it reads: what [`Program::eval_with_extra`]
     /// copies in. Equal to `map` when the program may read all of `u`.
     read_map: Vec<(usize, usize, usize)>,
+    /// The places of the scalar parameters the program may read
+    /// ([`RhsProgram::parameter_reads`]), when they are known.
+    parameter_reads: Option<Vec<usize>>,
     /// Each observed [`Program::observed`] reports: its flattened name and
     /// its probe state's block (program offset, length). `None` unless the
     /// program was built by [`Program::with_observed`].
     observed: Option<Vec<(String, usize, usize)>>,
-    pool: Mutex<Vec<Scratch>>,
+    /// Shared with the programs made by [`Program::standing_for`].
+    pool: Arc<Mutex<Vec<Scratch>>>,
     /// Per slot of the program's `u`, the canonical state index `read_map`
     /// copies into it, `u32::MAX` for none; built at the first cell
     /// evaluation that fills lane buffers.
@@ -981,6 +985,7 @@ impl Program {
         }
         let read_map = read_map(&map, prog.state_reads().as_deref());
         Ok(Program {
+            parameter_reads: prog.parameter_reads(),
             prog,
             p,
             forcing,
@@ -989,7 +994,7 @@ impl Program {
             map,
             read_map,
             observed: None,
-            pool: Mutex::new(Vec::new()),
+            pool: Arc::default(),
             read_of: OnceLock::new(),
             threads: DocumentThreads::default(),
         })
@@ -999,8 +1004,47 @@ impl Program {
     /// `threads` ([`DocumentThreads`]) in place of its own (serial) one.
     pub fn with_document_threads(mut self, threads: DocumentThreads) -> Program {
         self.threads = threads;
-        self.pool.get_mut().expect("workspace pool").clear();
+        self.pool = Arc::default();
         self
+    }
+
+    /// This program with its state `stand_in`, which `dofs` does not hold,
+    /// read from `state` (spec/plan.md §7.8). The two share the compiled
+    /// program and its workspaces.
+    pub fn standing_for(
+        &self,
+        stand_in: &str,
+        state: &str,
+        dofs: &Dofs,
+    ) -> Result<Program, String> {
+        let r = dofs
+            .dofs_of(state)
+            .ok_or_else(|| format!("{state} is not a state"))?;
+        let (off, len) = self
+            .block_range(stand_in)
+            .ok_or_else(|| format!("the program has no state {stand_in}"))?;
+        if len != r.len() {
+            return Err(format!(
+                "{stand_in} has {len} elements, the state {state} it stands for {}",
+                r.len()
+            ));
+        }
+        let mut map = self.map.clone();
+        map.push((r.start, off, len));
+        Ok(Program {
+            prog: self.prog.clone(),
+            threads: self.threads.clone(),
+            p: self.p.clone(),
+            parameter_reads: self.parameter_reads.clone(),
+            forcing: self.forcing.clone(),
+            sets: Mutex::new(ForcingSets::default()),
+            blocks: self.blocks.clone(),
+            read_map: read_map(&map, self.prog.state_reads().as_deref()),
+            map,
+            observed: None,
+            pool: Arc::clone(&self.pool),
+            read_of: OnceLock::new(),
+        })
     }
 
     /// The thread budget of this program's whole-domain evaluations.
@@ -1364,9 +1408,7 @@ impl Program {
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
         if let Some(plan) = self.lane_plan(s, cells) {
-            for (i, slot) in s.p.iter_mut().enumerate() {
-                *slot = p(i);
-            }
+            self.fill_parameters(&mut s.p, p);
             for b in &plan.batches {
                 s.cp.eval_batch_filled(
                     &cells[b.cells.clone()],
@@ -1588,8 +1630,15 @@ impl Program {
                 s.u[off..off + vals.len()].copy_from_slice(vals);
             }
         }
-        for (i, slot) in s.p.iter_mut().enumerate() {
-            *slot = p(i);
+        self.fill_parameters(&mut s.p, p);
+    }
+
+    /// Writes the parameters the program may read into `to`; what it does not
+    /// read stays as it is.
+    fn fill_parameters(&self, to: &mut [f64], p: impl Fn(usize) -> f64) {
+        match &self.parameter_reads {
+            Some(reads) => reads.iter().for_each(|&k| to[k] = p(k)),
+            None => (to.iter_mut().enumerate()).for_each(|(k, slot)| *slot = p(k)),
         }
     }
 

@@ -4199,7 +4199,7 @@ impl std::ops::Deref for ExecParams<'_> {
     }
 }
 
-fn has_array_parameters(names: &[String]) -> bool {
+pub(crate) fn has_array_parameters(names: &[String]) -> bool {
     // Planned array elements follow the scalar parameters in p.
     names.last().is_some_and(|n| n.ends_with(']'))
 }
@@ -4652,6 +4652,58 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 &s.id,
             )
         })
+    }
+
+    /// Whether the passes of solve `idx` over a whole column are made in
+    /// shared calls, one lane per cell: a relaxation's, on one thread, under
+    /// the direct driver. The value is the driver's `compact`.
+    fn solve_shares_calls(&self, idx: usize) -> Option<bool> {
+        let s = &self.sched.solves[idx];
+        let alone = self.sched.group_threads.load(Ordering::Relaxed) > 1
+            || self.adj.is_some()
+            || self.sample.is_some()
+            || self.replay.is_some();
+        if alone || s.method.relax.is_none() || s.info.relax_cells.is_none() {
+            return None;
+        }
+        let rounds = NodeRounds::from(self.sched.group_nodes.load(Ordering::Relaxed));
+        match rounds.lockstep()? {
+            lockstep::Lockstep::Direct { compact } => Some(compact),
+            _ => None,
+        }
+    }
+
+    /// Solve `idx` of a column that runs by itself, up to the end of its
+    /// passes ([`solves_of_columns`] for several columns). `None` where its
+    /// passes share no calls, and in a group, whose driver makes them.
+    fn solve_in_lanes(
+        &self,
+        idx: usize,
+        u: &mut [T],
+        t0: f64,
+        p: &[f64],
+    ) -> Result<Option<SolveStart>, Error> {
+        if crate::planned::in_cell_scope() {
+            return Ok(None);
+        }
+        let Some(compact) = self.solve_shares_calls(idx) else {
+            return Ok(None);
+        };
+        let mut started = self.start_solve(idx, u, t0, p);
+        if let Some(job) = started.job() {
+            let batch = (!compact).then(|| self.solve_cells(idx));
+            crate::algebraic::relax_lanes(&mut [&mut *job], batch);
+            if let Some(e) = job.broken() {
+                return Err(Error::Run(e.to_string()));
+            }
+        }
+        Ok(Some(started))
+    }
+
+    /// How many cells the passes of the relaxation `idx` go over.
+    fn solve_cells(&self, idx: usize) -> usize {
+        let cells = self.sched.solves[idx].info.relax_cells.as_ref();
+        cells.expect("checked by solve_shares_calls").0.n_cells()
     }
 
     fn path(&mut self, id: &str) -> String {
@@ -6515,7 +6567,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
                     }
                     None => {
-                        let started = self.started.take();
+                        let started = match self.started.take() {
+                            Some(started) => Some(started),
+                            None => self.solve_in_lanes(*idx, u, t0, params)?,
+                        };
                         // In a group the solve works on the model state
                         // itself, so that a cell's solve costs the same
                         // whatever the size of the domain.
@@ -8686,11 +8741,11 @@ impl<T: Scalar> RunSpec<T> {
             no_reuse: self.refresh_times.clone(),
             stop_states: Vec::new(),
             sample: None,
-            started: None,
             rhs_calls: 0,
             integral: 0.0,
             occ: HashMap::new(),
             invocation_failure: None,
+            started: None,
             tight_newton: false,
             every_last: every.cloned().unwrap_or_default(),
             t_start: self.tspan.0,
@@ -8866,17 +8921,7 @@ fn walk_columns<T: Scalar>(
 fn columns_together<T: Scalar>(node: &SNode, lanes: &[ColumnLane<'_, T>]) -> Option<bool> {
     let ex = &lanes.first().filter(|_| lanes.len() > 1)?.ex;
     let lockstep = match node {
-        SNode::Solve { idx, .. } => {
-            let s = &ex.sched.solves[*idx];
-            let alone = ex.sched.group_threads.load(Ordering::Relaxed) > 1
-                || ex.adj.is_some()
-                || ex.sample.is_some()
-                || ex.replay.is_some();
-            if alone || s.method.relax.is_none() || s.info.relax_cells.is_none() {
-                return None;
-            }
-            NodeRounds::from(ex.sched.group_nodes.load(Ordering::Relaxed)).lockstep()?
-        }
+        SNode::Solve { idx, .. } => return ex.solve_shares_calls(*idx),
         SNode::GroupedSubcycle {
             groups,
             limits,
@@ -8918,11 +8963,7 @@ fn solves_of_columns<T: Scalar>(
             ex.started = Some(ex.start_solve(idx, u, t0, params));
             Ok(())
         })?;
-        let cells = |ex: &Exec<'_, '_, T>| {
-            let cells = ex.sched.solves[idx].info.relax_cells.as_ref();
-            cells.expect("checked by columns_together").0.n_cells()
-        };
-        let batch = (!compact).then(|| lanes.iter().map(|lane| cells(&lane.ex)).sum());
+        let batch = (!compact).then(|| lanes.iter().map(|lane| lane.ex.solve_cells(idx)).sum());
         let _params = enter_all(lanes);
         let mut jobs: Vec<_> = (lanes.iter_mut())
             .filter_map(|lane| lane.ex.started.as_mut()?.job())

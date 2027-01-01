@@ -5,7 +5,7 @@
 
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::planned::{invariant_evaluations, load_plan_with};
-use earthsci_integrator::schedule::{ForwardRun, RunSpec};
+use earthsci_integrator::schedule::{ForwardRun, NodeRounds, RunSpec};
 use earthsci_integrator::tape::TapeRecord;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::plan::{plan, Options};
@@ -105,6 +105,18 @@ fn run_case(
     op: &str,
     on: bool,
 ) -> (Value, ForwardRun<f64>, usize) {
+    run_case_by(name, model, config, data, op, on, NodeRounds::default())
+}
+
+fn run_case_by(
+    name: &str,
+    model: &Value,
+    config: &Value,
+    data: &DataOptions,
+    op: &str,
+    on: bool,
+    rounds: NodeRounds,
+) -> (Value, ForwardRun<f64>, usize) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("solve_invariants_runtime")
         .join(format!("{name}_{on}"));
@@ -131,6 +143,7 @@ fn run_case(
     let lp =
         load_plan_with::<f64>(&dir.join("plan"), &data).unwrap_or_else(|e| panic!("load: {e}"));
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    spec.set_node_rounds(rounds);
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
         .unwrap_or_else(|e| panic!("{name}: forward: {e}"));
@@ -489,7 +502,8 @@ fn a_plan_with_the_former_invariant_source_is_refused() {
 /// gives the residual (D245) and reads an invariant observed: the cut
 /// program of the frozen observeds writes the invariant states, so its
 /// evaluation at cells takes them (D269), and the bits are the plan's
-/// without the pass. `box_relax`, its saturation amount `Kt = K (1 + t/1000)`.
+/// without the pass, both where every solve is evaluated by itself and where
+/// its cells are lanes of shared calls. `box_relax`, its saturation amount `Kt = K (1 + t/1000)`.
 #[test]
 fn relax_at_cells_reads_invariant_observeds() {
     use earthsci_integrator::profile;
@@ -527,23 +541,37 @@ fn relax_at_cells_reads_invariant_observeds() {
         json!({"type": "unknown", "shape": ["cell"]});
     by_relax["schedule"]["method"]["relax"]["capacity"]["Salt.E"] = json!("Salt.capacity");
     late_snap["models"]["Salt"]["variables"]["E0"]["default"] = json!([6.0, 0.011, 0.0]);
-    for (name, rc, m) in [
-        ("relax_cells", by_relax, &late_snap),
-        ("relax_grouped", grouped, &m),
+    for (name, rc, m, rounds, at) in [
+        (
+            "relax_cells",
+            &by_relax,
+            &late_snap,
+            NodeRounds::Off,
+            "cells",
+        ),
+        (
+            "relax_lanes",
+            &by_relax,
+            &late_snap,
+            NodeRounds::Direct,
+            "lanes",
+        ),
+        ("relax_grouped", &grouped, &m, NodeRounds::Off, ""),
+        ("relax_grouped_lanes", &grouped, &m, NodeRounds::Direct, ""),
     ] {
         let data = DataOptions::default();
         profile::reset();
         profile::set_enabled(true);
-        let on = run_case(name, m, &rc, &data, "salt", true);
+        let on = run_case_by(name, m, rc, &data, "salt", true, rounds);
         profile::set_enabled(false);
-        if name == "relax_cells" {
+        if !at.is_empty() {
             assert!(profile::report()["documents"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|d| d["document"] == "salt.frozen_residual" && d["at"] == "cells"));
+                .any(|d| d["document"] == "salt.frozen_residual" && d["at"] == at));
         }
-        let runs = [on, run_case(name, m, &rc, &data, "salt", false)];
+        let runs = [on, run_case_by(name, m, rc, &data, "salt", false, rounds)];
         assert_eq!(runs[0].0["invariant"], json!(["Salt.Kt"]), "{name}");
         assert_eq!(runs[0].0["frozen_gives_residual"], json!(true), "{name}");
         assert!(runs[0].2 > 0, "{name}");
