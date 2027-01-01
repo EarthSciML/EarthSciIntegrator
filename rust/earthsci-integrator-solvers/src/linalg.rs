@@ -1329,6 +1329,8 @@ pub struct DenseLu<T> {
     /// The row scales (D194).
     rs: Vec<T>,
     original: Vec<T>,
+    /// What the row scales are found from.
+    ranges: Vec<RowRange>,
     solve_buffer: SolveBuffer<T>,
     /// Row interchanges: row `k` was swapped with row `piv[k] ≥ k`.
     piv: Vec<usize>,
@@ -1344,10 +1346,25 @@ impl<T: Scalar> DenseLu<T> {
             lu: vec![T::zero(); n * n],
             rs: vec![T::from_f64(1.0); n],
             original: Vec::new(),
+            ranges: Vec::new(),
             solve_buffer: SolveBuffer::default(),
             piv: (0..n).collect(),
             ok: false,
         }
+    }
+
+    /// Makes this an empty factorization for `n × n` matrices, in the memory
+    /// it has when that is enough.
+    pub fn reset(&mut self, n: usize) {
+        self.n = n;
+        self.lu.clear();
+        self.lu.resize(n * n, T::zero());
+        self.rs.clear();
+        self.rs.resize(n, T::from_f64(1.0));
+        self.original.clear();
+        self.piv.clear();
+        self.piv.extend(0..n);
+        self.ok = false;
     }
 
     /// Factors the column-major `n × n` matrix `a`. Returns `false` (and the
@@ -1372,13 +1389,15 @@ impl<T: Scalar> DenseLu<T> {
         // Row equilibration (D194).
         self.rs.fill(T::from_f64(1.0));
         if equilibrate {
-            let mut amax = vec![RowRange::default(); n];
+            let amax = &mut self.ranges;
+            amax.clear();
+            amax.resize(n, RowRange::default());
             for j in 0..n {
                 for i in 0..n {
                     amax[i].add(m[j * n + i]);
                 }
             }
-            for (r, &x) in self.rs.iter_mut().zip(&amax) {
+            for (r, &x) in self.rs.iter_mut().zip(&*amax) {
                 *r = row_scale(x);
             }
             for j in 0..n {
@@ -2853,7 +2872,7 @@ impl<T: Scalar> LinearSolver<T> {
             std::mem::size_of_val(v)
         }
         fn dense<T>(lu: &DenseLu<T>) -> usize {
-            of(&lu.lu) + of(&lu.rs) + of(&lu.original) + of(&lu.piv)
+            of(&lu.lu) + of(&lu.rs) + of(&lu.original) + of(&lu.piv) + of(&lu.ranges)
         }
         match self {
             Self::Dense(lu) => dense(lu),
