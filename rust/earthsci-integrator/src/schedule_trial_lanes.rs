@@ -25,7 +25,7 @@
 
 use super::*;
 use crate::lanes::LeafFaultScope;
-use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
+use crate::leaf::lanes::{HostLanes, KeptFactors, LaneLeaf, LaneNext, Stages};
 use crate::planned::wide::{WidePoint, WideResults, WideScope, WideState};
 use crate::planned::{invariant_docs, CellScope, InvariantScope, PlannedFrozen, PlannedMap};
 use crate::trials::Phase;
@@ -486,7 +486,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         let LeafMethod::Ros(method, _) = &seed.sched.leaves[of[0].idx].method else {
             unreachable!("checked by lockstep_trials")
         };
-        let mut factors = earthsci_integrator_solvers::ros_lanes::StaticLanes::default();
+        let mut factors = KeptFactors::take();
         let stages = Stages::default();
         loop {
             let mut attempting = Vec::with_capacity(places.len());
@@ -505,7 +505,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             while !trying.is_empty() {
                 let host = &mut HostLanes {
                     lanes: &mut runs,
-                    factors: &mut factors,
+                    factors: factors.get(),
                     scope: &scope,
                     stages: &stages,
                     group: &|n| (gs[n], &groups[gs[n]].cells),
