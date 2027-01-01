@@ -62,10 +62,14 @@ pub trait RosLanes {
 /// factorization, and every lane's stage solve, as one pass over the pattern
 /// with the lanes innermost ([`StaticBlockLanes`]). Each lane's result is that
 /// of [`Rosenbrock::factor_formed`] and [`Rosenbrock::stage_solve`] bit for
-/// bit. Keep one for the batch's whole run: its buffers are used again.
+/// bit. Keep one from batch to batch: its buffers, one set for each pattern it
+/// has met, are used again.
 #[derive(Debug)]
 pub struct StaticLanes<T> {
-    lu: Option<StaticBlockLanes<T>>,
+    /// The factors' storage, by pattern.
+    lu: Vec<StaticBlockLanes<T>>,
+    /// The place in `lu` of the last factorization.
+    at: usize,
     /// The lanes of the last factorization, ascending.
     lanes: Vec<usize>,
     /// Whether that factorization served its lanes.
@@ -75,7 +79,8 @@ pub struct StaticLanes<T> {
 impl<T> Default for StaticLanes<T> {
     fn default() -> Self {
         StaticLanes {
-            lu: None,
+            lu: Vec::new(),
+            at: 0,
             lanes: Vec::new(),
             serves: false,
         }
@@ -120,14 +125,12 @@ impl<T: Scalar> StaticLanes<T> {
             self.lanes.push(l);
         }
         let pattern = pattern?;
-        if !self
-            .lu
-            .as_ref()
-            .is_some_and(|lu| Arc::ptr_eq(lu.pattern(), pattern))
-        {
-            self.lu = Some(StaticBlockLanes::new(pattern.clone()));
-        }
-        let lu = self.lu.as_mut().expect("just set");
+        let met = |lu: &StaticBlockLanes<T>| Arc::ptr_eq(lu.pattern(), pattern);
+        self.at = self.lu.iter().position(met).unwrap_or_else(|| {
+            self.lu.push(StaticBlockLanes::new(pattern.clone()));
+            self.lu.len() - 1
+        });
+        let lu = &mut self.lu[self.at];
         lu.factor_iter(
             self.lanes.len(),
             works.map(|(_, w, h)| {
@@ -140,6 +143,13 @@ impl<T: Scalar> StaticLanes<T> {
         Some(lu.ok())
     }
 
+    /// Drops the storage of patterns that nothing else holds: those of runs
+    /// that have ended.
+    pub fn drop_ended(&mut self) {
+        self.lu.retain(|lu| Arc::strong_count(lu.pattern()) > 1);
+        self.serves = false;
+    }
+
     /// Stage `i`'s solve ([`Rosenbrock::stage_solve`]) of lanes the last
     /// [`StaticLanes::factor`] served and found regular: `works` gives each
     /// lane's index, workspace, `h` and whether it formed `f_t`, the indices
@@ -150,7 +160,7 @@ impl<T: Scalar> StaticLanes<T> {
         i: usize,
         works: impl Iterator<Item = (usize, &'w mut RosWork<T>, f64, bool)>,
     ) -> bool {
-        let (true, Some(lu)) = (self.serves, self.lu.as_mut()) else {
+        let (true, Some(lu)) = (self.serves, self.lu.get_mut(self.at)) else {
             return false;
         };
         // By place in the factorization; a lane that has left has none.
@@ -377,5 +387,38 @@ mod tests {
                 "a lane outside the set is not touched"
             );
         }
+    }
+
+    /// Batches over two patterns by turns keep the storage of both, and a
+    /// pattern that nothing else holds is dropped.
+    #[test]
+    fn each_pattern_keeps_its_storage() {
+        let t = all_tableaus().find(|t| t.family == Family::Rosenbrock);
+        let m = Rosenbrock::from_tableau(t.unwrap()).unwrap();
+        let pattern = |edges: &[(usize, usize)]| {
+            Arc::new(StaticBlockPattern::new(2, &[0, 1], edges.iter().copied()).unwrap())
+        };
+        let works = |p: &Arc<StaticBlockPattern>, n: usize| -> Vec<RosWork<f64>> {
+            (0..n)
+                .map(|_| m.static_block_workspace(2, 1, p.clone()))
+                .collect()
+        };
+        let (a, b) = (pattern(&[(0, 1)]), pattern(&[(1, 0)]));
+        let (wa, wb) = (works(&a, 20), works(&b, 3));
+        let mut lanes = StaticLanes::default();
+        let of = |w: &'_ [RosWork<f64>], lanes: &mut StaticLanes<f64>| {
+            let works = w.iter().enumerate().map(|(l, w)| (l, w, 0.1));
+            assert_eq!(lanes.factor(&m, works).unwrap(), vec![true; w.len()]);
+            lanes.lu[lanes.at].storage()
+        };
+        let (first, other) = (of(&wa, &mut lanes), of(&wb, &mut lanes));
+        assert_ne!(first, other);
+        assert_eq!(of(&wa[..17], &mut lanes), first);
+        assert_eq!(of(&wb, &mut lanes), other);
+        assert_eq!(of(&wa, &mut lanes), first);
+        drop((a, wa));
+        lanes.drop_ended();
+        assert_eq!(lanes.lu.len(), 1);
+        assert_eq!(of(&wb, &mut lanes), other);
     }
 }
