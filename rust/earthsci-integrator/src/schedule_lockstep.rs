@@ -18,6 +18,7 @@
 //! one of the groups run one after another, bit for bit.
 
 use super::*;
+use crate::lanes::LeafFaultScope;
 use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -169,13 +170,11 @@ pub(super) fn batch<'m, T: Scalar>(
         .map(|(pp, &g)| seed.exec(std::slice::from_mut(pp), Some((first_failed, g))))
         .collect();
     let mut runs: Vec<Option<LaneLeaf<'_, T>>> = (0..nl).map(|_| None).collect();
-    let faults: Vec<_> = (0..nl)
-        .map(|_| crate::lanes::LeafFaults::default())
-        .collect();
+    LeafFaultScope::begin();
     let scope = |l: usize| {
         (
             crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone()),
-            faults[l].enter(),
+            LeafFaultScope::enter(l),
         )
     };
     let stages = Stages::new(
@@ -263,7 +262,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     let (out, persist) = run.end(&mut owns[l]);
                     ex.persist[0] = persist;
                     let path = std::mem::take(&mut lane.path);
-                    let _faults = faults[l].enter();
+                    let _faults = LeafFaultScope::enter(l);
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
                             lane.a = lane.b;

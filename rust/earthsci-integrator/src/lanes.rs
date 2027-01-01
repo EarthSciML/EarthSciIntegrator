@@ -2954,34 +2954,47 @@ pub(crate) fn profile_update(update: impl Fn() + 'static) {
     }
 }
 
-// Lock-step leaves share operators across lanes and workers. Keep each
-// lane's first fault per operator until its leaf result is recorded.
-#[derive(Default)]
-pub(crate) struct LeafFaults(std::cell::Cell<Vec<PendingFault>>);
+/// The first fault of each operator in each lane of the lock-step batch the
+/// calling thread runs. The lanes share the operators, and a fault kept with
+/// one would be any lane's.
+struct LeafFaults {
+    /// The lane whose code runs.
+    lane: Option<usize>,
+    of: Vec<(usize, PendingFault)>,
+}
 
 thread_local! {
-    static LEAF_FAULTS: std::cell::RefCell<Option<Vec<PendingFault>>> =
-        const { std::cell::RefCell::new(None) };
+    static LEAF_FAULTS: std::cell::RefCell<LeafFaults> =
+        const { std::cell::RefCell::new(LeafFaults { lane: None, of: Vec::new() }) };
 }
 
-pub(crate) struct LeafFaultScope<'a> {
-    lane: &'a LeafFaults,
-    prev: Option<Vec<PendingFault>>,
-}
+/// While alive, the faults of the calling thread's evaluations are kept as
+/// those of one lane of its lock-step batch. The scopes do not nest.
+pub(crate) struct LeafFaultScope(());
 
-impl LeafFaults {
-    pub(crate) fn enter(&self) -> LeafFaultScope<'_> {
-        LeafFaultScope {
-            lane: self,
-            prev: LEAF_FAULTS.with(|f| f.replace(Some(self.0.take()))),
-        }
+impl LeafFaultScope {
+    /// A batch begins on the calling thread: no lane has a fault.
+    pub(crate) fn begin() {
+        LEAF_FAULTS.with(|f| f.borrow_mut().of.clear());
+    }
+
+    pub(crate) fn enter(lane: usize) -> LeafFaultScope {
+        let was = LEAF_FAULTS.with(|f| f.borrow_mut().lane.replace(lane));
+        debug_assert!(was.is_none(), "a lane's fault scope inside another");
+        LeafFaultScope(())
     }
 }
 
-impl Drop for LeafFaultScope<'_> {
+impl Drop for LeafFaultScope {
     fn drop(&mut self) {
-        let faults = LEAF_FAULTS.with(|f| f.replace(self.prev.take()));
-        self.lane.0.set(faults.expect("active leaf lane"));
+        LEAF_FAULTS.with(|f| f.borrow_mut().lane = None);
+    }
+}
+
+impl LeafFaults {
+    fn first(&self, lane: usize, slot: &Arc<Mutex<Option<String>>>) -> Option<&str> {
+        let own = |(l, p): &&(usize, PendingFault)| *l == lane && Arc::ptr_eq(&p.slot, slot);
+        self.of.iter().find(own).map(|(_, p)| p.message.as_str())
     }
 }
 
@@ -2999,15 +3012,15 @@ pub(crate) fn record_fault(slot: &Arc<Mutex<Option<String>>>, fault: impl FnOnce
             }
         }
         None => LEAF_FAULTS.with(|f| {
-            if let Some(faults) = f.borrow_mut().as_mut() {
-                if !faults.iter().any(|p| Arc::ptr_eq(&p.slot, slot)) {
-                    faults.push(PendingFault {
-                        slot: Arc::clone(slot),
-                        message: fault(),
-                    });
-                }
-            } else {
+            let mut f = f.borrow_mut();
+            let Some(lane) = f.lane else {
                 slot.lock().expect("fault").get_or_insert_with(fault);
+                return;
+            };
+            if f.first(lane, slot).is_none() {
+                let slot = Arc::clone(slot);
+                let message = fault();
+                f.of.push((lane, PendingFault { slot, message }));
             }
         }),
     });
@@ -3022,17 +3035,12 @@ fn pending_fault<'a>(lane: &'a NodeLane, slot: &Arc<Mutex<Option<String>>>) -> O
 
 /// A retained fault, or the current run's first fault for its error message.
 pub(crate) fn fault(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
-    if let Some(local) = LEAF_FAULTS.with(|f| {
-        let faults = f.borrow();
-        Some(
-            faults
-                .as_ref()?
-                .iter()
-                .find(|p| Arc::ptr_eq(&p.slot, slot))
-                .map(|p| p.message.clone()),
-        )
-    }) {
-        return local;
+    let of_lane = LEAF_FAULTS.with(|f| {
+        let f = f.borrow();
+        Some(f.first(f.lane?, slot).map(str::to_owned))
+    });
+    if let Some(own) = of_lane {
+        return own;
     }
     slot.lock().expect("fault").clone().or_else(|| {
         NODE_RUN.with(|r| {

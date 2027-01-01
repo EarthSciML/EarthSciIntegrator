@@ -1457,6 +1457,77 @@ fn lockstep_reports_the_first_rhs_document_failure() {
     }
 }
 
+/// The run's error is the one of the first failing group in their order, with
+/// why that group's own evaluation failed, also where a later group of the
+/// batch, or of another thread's, failed earlier in time
+/// (spec/partitioning.md §3.5).
+#[test]
+fn lockstep_reports_the_first_groups_own_fault() {
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let test = "lockstep_own_fault";
+    let control = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "dt_scope": "global"});
+    let path = lockstep_inputs(
+        test,
+        &lockstep_rates(12),
+        "KPP_Rodas3",
+        control,
+        json!({"max": 4}),
+    );
+    let file = path.with_file_name("model.esm");
+    let mut model: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+    let vars = &mut model["models"]["Box"]["variables"];
+    vars["table"] = json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
+    // Cell 8 looks up the index 4 from its first stage on, and cell 3 the
+    // index 3 once the time is past 2.
+    let at = |v: [f64; 2], other: f64| -> Vec<f64> {
+        (1..=12)
+            .map(|i| {
+                if i == 3 {
+                    v[0]
+                } else if i == 8 {
+                    v[1]
+                } else {
+                    other
+                }
+            })
+            .collect()
+    };
+    vars["selector"] =
+        json!({"type": "parameter", "shape": ["cell"], "default": at([3.0, 4.0], 1.0)});
+    vars["from"] = json!({"type": "parameter", "shape": ["cell"], "default": at([2.0, 0.0], 0.0)});
+    let rhs = &mut model["models"]["Box"]["equations"][0]["rhs"]["expr"];
+    let rate = rhs.take();
+    let cell = |v: &str| json!({"op": "index", "args": [v, "i"]});
+    *rhs = json!({"op": "+", "args": [rate, {"op": "index", "args": ["table",
+        {"op": "floor", "args": [{"op": "ifelse", "args": [
+            {"op": ">", "args": ["t", cell("from")]}, cell("selector"), 1
+        ]}]}
+    ]}]});
+    std::fs::write(file, serde_json::to_vec(&model).unwrap()).unwrap();
+    let failure = |threads, lanes| {
+        let dir = scratch(&[test, &format!("{lanes}x{threads}")]);
+        try_run_lockstep(&path, &dir, threads, Some(lanes), false, Some(2))
+            .0
+            .expect_err("the table lookup must fail")
+    };
+    let alone = failure(1, 1);
+    assert!(
+        alone.to_string().contains("its right-hand-side document"),
+        "{alone}"
+    );
+    for threads in [1, 3] {
+        for lanes in [2, 5, 12] {
+            assert_eq!(
+                failure(threads, lanes),
+                alone,
+                "{lanes} lanes, {threads} threads"
+            );
+        }
+    }
+}
+
 /// D232, spec/partitioning.md §3.5: a shared call for the right-hand sides or
 /// Jacobians of a lock-step batch that fails where every group's own
 /// evaluation succeeds (the test hook refuses every call over more than one

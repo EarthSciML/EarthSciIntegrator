@@ -665,12 +665,12 @@ impl<'a> Stages<'a> {
 /// together in lane-program calls. The algebra is each lane's own, but for the
 /// factorizations and solves of `static_block_lu`, which run over all lanes
 /// together ([`StaticLanes`]) with each lane's bits.
-pub(crate) struct HostLanes<'l, 'f, 'a, T: Scalar> {
+pub(crate) struct HostLanes<'l, 'a, T: Scalar> {
     pub lanes: &'l mut [Option<LaneLeaf<'a, T>>],
     /// The lanes' factors when `static_block_lu` serves them together.
     pub factors: &'l mut StaticLanes<T>,
     /// Enters lane `l`'s cell and fault scopes for the duration of its evaluations.
-    pub scope: &'l dyn Fn(usize) -> (crate::planned::CellScope, crate::lanes::LeafFaultScope<'f>),
+    pub scope: &'l dyn Fn(usize) -> (crate::planned::CellScope, crate::lanes::LeafFaultScope),
     pub stages: &'l Stages<'l>,
     /// Each lane's group and its cells.
     pub group: &'l dyn Fn(usize) -> (usize, &'l [i32]),
@@ -678,7 +678,7 @@ pub(crate) struct HostLanes<'l, 'f, 'a, T: Scalar> {
     pub broken: Option<(usize, String)>,
 }
 
-impl<'a, T: Scalar> HostLanes<'_, '_, 'a, T> {
+impl<'a, T: Scalar> HostLanes<'_, 'a, T> {
     fn lane(&mut self, l: usize) -> &mut LaneLeaf<'a, T> {
         self.lanes[l].as_mut().expect("an active lane")
     }
@@ -767,7 +767,7 @@ impl<'a, T: Scalar> HostLanes<'_, '_, 'a, T> {
     }
 }
 
-impl<T: Scalar> RosLanes for HostLanes<'_, '_, '_, T> {
+impl<T: Scalar> RosLanes for HostLanes<'_, '_, T> {
     fn begin(&mut self, ls: &[usize]) {
         // A lane whose operators hold no inputs evaluates nothing here.
         let mut freezes = Vec::new();
