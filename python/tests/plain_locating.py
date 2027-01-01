@@ -12,7 +12,14 @@ import numpy as np
 from earthsci_integrator.schedule import LeafNode, SequenceNode
 from earthsci_integrator.tableau import tableau
 from plain_control import plain_norm
-from plain_schedule import PlainFailure, PlainSchedule, PlainUnstable, _walk, lands_on
+from plain_schedule import (
+    PlainFailure,
+    PlainSchedule,
+    PlainUnstable,
+    _copied_rows,
+    _walk,
+    lands_on,
+)
 
 SHARE = 1e-8
 
@@ -235,6 +242,8 @@ class _Invocation:
             most = self.t1 - a
             if node.limits:
                 most = min(most, run.limit(node.limits, node.resolution, a)[0])
+            # What the nodes at the end of the last trial formed is handed on with the rest.
+            run.hand_on()
             self.start = run._saved()
             is_first = a == t0
             if proposal is None:
@@ -266,6 +275,11 @@ class _Invocation:
         self.back()
         if self.changes(self.regimes, entered):
             self.regimes = entered
+            self.give_up()
+
+    def give_up(self):
+        """Let each solve form its own Jacobian: the equations have switched."""
+        self.all.start_rows, self.all.latest_rows = {}, {}
 
     def trial(self, b, rejected_end):
         """Return the error of a trial to `b`, its middle and the regimes there, and what the
@@ -322,10 +336,11 @@ class _Invocation:
             except PlainUnstable as failure:
                 unstable, error = failure, math.nan
             if error <= 1:
-                after = run._saved()
+                after, formed = run._saved(), _copied_rows(run.latest_rows)
                 self.lead(b)
                 end = self.regimes_at(b)
                 run._restored(after)
+                run.latest_rows = formed
                 both = self.changes(self.regimes, middle) | self.changes(self.regimes, end)
                 if event is not None:
                     self.leave_out_repeats(event, self.regimes, end)
@@ -352,6 +367,7 @@ class _Invocation:
                     error = 0.0 if np.all(np.isfinite(halves)) else math.nan
                     if error == 0.0:
                         run.events.append((a, b, self.regimes, entered))
+                        self.give_up()
                         return m, b, self.crossed_size, (self.regimes, entered)
             self.back()
             run.trial, self.unstable = None, unstable

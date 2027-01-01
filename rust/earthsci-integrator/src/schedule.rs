@@ -5811,7 +5811,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> Result<usize, Error> {
         let sched = self.sched;
         let spec = limits.map(|k| &sched.limits[k]);
-        let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
+        let _scope = crate::planned::GroupScope::enter(sets.clone(), gr.cells.clone());
         match (tolerance, spec) {
             (Some(tol), _) => self.group_doubling(gr, after, spec, g, tol, u, t0, t1),
             (None, Some(spec)) => self.group_limited(gr, after, spec, g, u, t0, t1),

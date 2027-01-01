@@ -37,6 +37,7 @@ from ..time_arithmetic import midpoint, stop_rule
 from .carry import Carry, Interval, Local, SegmentInputs, TrialHolds, make_interval
 from .context import BuildContext
 from .doubling import Pair, StepDoubling, restored
+from .kept_jacobians import given_up
 from .status import ReturnCode, Status, no_fault
 
 if TYPE_CHECKING:
@@ -180,6 +181,8 @@ class _Search(NamedTuple):
     one_p: jax.Array
     failure: Status
     """The fault that ended the last trial, if a leaf could not take its step."""
+    entered: jax.Array
+    """bool: whether the trials start in regimes entered from a threshold."""
     middle_regimes: Regimes
     """Those at the middle of the last trial."""
     crossed_end: jax.Array
@@ -425,6 +428,7 @@ class _Pairs:
             one_u=start.u,
             one_p=start.p,
             failure=no_fault(),
+            entered=jnp.bool_(False),
             middle_regimes=nothing,
             crossed_end=zero,
             crossed=nothing,
@@ -485,7 +489,8 @@ class _Pairs:
 
     def _run(self, search: _Search) -> _Done:
         """Make the next run of a search."""
-        start, run, t, staged = self.start, search.run, self.t, self.doubling.staged
+        run, t, staged = search.run, self.t, self.doubling.staged
+        start = given_up(self.start, search.entered)
         middle, end = search.middle, search.end
         times = jnp.stack([t, midpoint(jnp, t, middle), middle, midpoint(jnp, middle, end), end])
         carry = restored(search.carry, start, ~_is(run, _Run.END, _Run.EVENT_END))
@@ -559,6 +564,7 @@ class _Pairs:
         search = search._replace(
             carry=done.carry,
             begin=begin._replace(regimes=_either(enters, regimes, begin.regimes)),
+            entered=enters,
         )
         return self._next(search, _Run.TRIAL, end)
 
@@ -798,6 +804,7 @@ class _Pairs:
         def accepted(search: _Search) -> _Search:
             search, begin = self._recorded(search), search.begin
             return search._replace(
+                carry=given_up(search.carry, jnp.bool_(True)),
                 begin=begin._replace(
                     # A solve can find another regime this close to the switch.
                     regimes=search.switched,

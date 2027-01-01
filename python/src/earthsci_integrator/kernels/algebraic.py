@@ -204,6 +204,14 @@ def same_bits(a: jax.Array, b: jax.Array) -> jax.Array:
     return jnp.all(equal | (jnp.isnan(a) & jnp.isnan(b)))
 
 
+class KeptRows(NamedTuple):
+    """The last Jacobian that each block of a solve formed, without the scale of its rows."""
+
+    jacobian: jax.Array
+    has: jax.Array
+    """bool[blocks]: those that have formed one. The rows of another mean nothing."""
+
+
 class Start(NamedTuple):
     """Where an attempt begins, and what it takes as given."""
 
@@ -223,6 +231,8 @@ class Start(NamedTuple):
     frozen_factors: Mapping[str, jax.Array]
     """The factor of `underrelax_frozen` for each observed it names in any attempt, which is 1
     in the others."""
+    kept: KeptRows | None = None
+    """What a method that keeps its Jacobian starts with, if there is anything."""
 
 
 class Attempt(NamedTuple):
@@ -238,6 +248,9 @@ class Attempt(NamedTuple):
     """The observeds that a `relax` method reports, from where its last passes began."""
     work: SolveWork
     fault: DocumentFault
+    formed: KeptRows | tuple[()] = ()
+    """The Jacobian that a method which keeps one ended with, and the blocks that formed theirs
+    in this attempt. Empty for another method."""
 
 
 class ActiveSet(NamedTuple):

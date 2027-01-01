@@ -1844,6 +1844,39 @@ fn plan_named(
             .or_default()
             .insert("vjp_forcing".into(), io);
     }
+    // §6.6: the state product of an operator whose reverse step takes
+    // `J(u)ᵀ w` where it forms no Jacobian, when the run config has `adjoint`.
+    if planned.run_config.at("/adjoint").is_some() {
+        for name in planned.state_product_operators() {
+            let Some(doc) = rhs_docs.get(&name) else {
+                continue;
+            };
+            if planned.operators[&name].is_algebraic() {
+                continue;
+            }
+            let failed = |m: String| {
+                refuse(
+                    codes::BAND_MODEL_FAILED,
+                    "/model",
+                    format!("EarthSciASTDiff refused operator {name}'s vjp_u product: {m}"),
+                )
+            };
+            let view = astdiff::FlatView::of_document(doc.clone()).map_err(failed)?;
+            let sv = view
+                .sysview()
+                .map_err(|e| failed(astdiff::astdiff_message(e)))?;
+            let (d, io) = derived::state_product(&sv).map_err(|e| failed(e.to_string()))?;
+            frozen_docs
+                .entry(name.clone())
+                .or_default()
+                .push(("vjp_u", derived::to_bytes(&d)));
+            planned
+                .products
+                .entry(name.clone())
+                .or_default()
+                .insert("vjp_u".into(), io);
+        }
+    }
     // §6.6 (M4): the second-order products of an operator a Rosenbrock leaf
     // or a linearized implicit step advances, when the run config has
     // `adjoint`.
@@ -3016,6 +3049,51 @@ impl Planned {
     /// largest count.
     pub fn second_order_stages(&self) -> BTreeMap<String, usize> {
         self.stage_counts(true)
+    }
+
+    /// The operators that get a state product `vjp_u` (§6.6): those whose
+    /// Jacobian no reverse step forms, though it takes `Jᵀw`.
+    pub fn state_product_operators(&self) -> BTreeSet<String> {
+        fn walk(n: &Value, out: &mut BTreeSet<String>) {
+            for k in ["leaf", "coupled"] {
+                let Some(ops) = n.get(k) else { continue };
+                let Some(alg) = n.get("alg").and_then(Value::as_str) else {
+                    continue;
+                };
+                let names = match ops {
+                    Value::String(s) => vec![s.as_str()],
+                    Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+                    _ => vec![],
+                };
+                let implicit: Vec<&str> = n
+                    .pointer("/imex/implicit")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let explicit = |o: &str| match strategy::family(alg) {
+                    Some(Family::ExplicitRk) => true,
+                    Some(Family::Imex) => !implicit.contains(&o),
+                    Some(Family::Theta) => n["theta"].as_f64() == Some(0.0),
+                    _ => false,
+                };
+                out.extend((names.into_iter().filter(|o| explicit(o))).map(str::to_string));
+            }
+            for k in ["sequence", "strang"] {
+                for c in n.get(k).and_then(Value::as_array).into_iter().flatten() {
+                    walk(c, out);
+                }
+            }
+            for k in ["subcycle", "every"] {
+                if let Some(c) = n.get(k) {
+                    walk(c, out);
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(&self.resolved_schedule, &mut out);
+        out
     }
 
     fn stage_counts(&self, include_linearized: bool) -> BTreeMap<String, usize> {
