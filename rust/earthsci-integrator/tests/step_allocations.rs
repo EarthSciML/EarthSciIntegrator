@@ -26,7 +26,7 @@ use std::path::Path;
 /// The most calls of a step after the first: with substeps of a given size and
 /// with substeps found by trials, each with one column at a time and with all
 /// of them together.
-const STILL_MADE: [[usize; 2]; 2] = [[12870, 12866], [54348, 54344]];
+const STILL_MADE: [[usize; 2]; 2] = [[20678, 20674], [94124, 94120]];
 
 struct Counting;
 
@@ -130,9 +130,10 @@ fn plain(name: &str) -> String {
 }
 
 /// The column: a salt that relaxes to its equilibrium with a bounded solid in
-/// each of its levels; an unknown found by Newton's method, and one whose three
-/// elements in a level all end at their bound; and three quantities that read
-/// the salt's `q`, which the plan hands on from the first to the second.
+/// each of its levels; an unknown found by Newton's method, and one whose
+/// `PARTS` elements in a level all end at their bound; and three quantities
+/// that read the same `HANDED` values, which the plan hands on from the first
+/// to the second.
 fn column() -> Value {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures/box_relax/model.esm");
@@ -143,7 +144,7 @@ fn column() -> Value {
                "ranges": {"i": {"from": "cell"}}, "expr": e})
     };
     m["index_sets"]["cell"]["size"] = json!(LEVELS);
-    m["index_sets"]["part"] = json!({"kind": "interval", "size": 3});
+    m["index_sets"]["part"] = json!({"kind": "interval", "size": PARTS});
     let salt = &mut m["models"]["Salt"];
     for v in salt["variables"].as_object_mut().unwrap().values_mut() {
         if let Some(Value::Array(a)) = v.get_mut("default") {
@@ -154,14 +155,22 @@ fn column() -> Value {
     for (x, start) in [("X", 1.0), ("Y", 2.0), ("C", 0.0)] {
         salt["variables"][x] = json!({"type": "unknown", "shape": ["cell"], "default": start});
     }
-    salt["variables"]["q"] = json!({"type": "unknown", "shape": ["cell"]});
+    let shared: Vec<String> = (0..HANDED).map(|n| format!("q{n}")).collect();
+    for q in &shared {
+        salt["variables"][q] = json!({"type": "unknown", "shape": ["cell"]});
+    }
     let equations = salt["equations"].as_array_mut().unwrap();
-    equations.push(json!({"lhs": "q", "rhs": cell(json!({"op": "*", "args": [
-        ix("K"), {"op": "+", "args": [1.0, ix("C")]}]}))}));
+    for (n, q) in shared.iter().enumerate() {
+        // Each another value, and their sum is K (1 + C).
+        let share = (2 * n + 1) as f64 / (HANDED * HANDED) as f64;
+        equations.push(json!({"lhs": q, "rhs": cell(json!({"op": "*", "args": [
+            share, ix("K"), {"op": "+", "args": [1.0, ix("C")]}]}))}));
+    }
+    let q = json!({"op": "+", "args": shared.iter().map(|q| ix(q)).collect::<Vec<_>>()});
     let rates = [
-        ("X", json!({"op": "*", "args": [-0.5, ix("q"), ix("X")]})),
-        ("Y", json!({"op": "*", "args": [-0.25, ix("q"), ix("Y")]})),
-        ("C", json!({"op": "*", "args": ["supply", ix("q")]})),
+        ("X", json!({"op": "*", "args": [-0.5, q, ix("X")]})),
+        ("Y", json!({"op": "*", "args": [-0.25, q, ix("Y")]})),
+        ("C", json!({"op": "*", "args": ["supply", q]})),
     ];
     for (x, rate) in rates {
         equations.push(
@@ -191,6 +200,10 @@ fn column() -> Value {
 
 /// Enough that the levels' substeps are taken together, as in a real column.
 const LEVELS: usize = 8;
+/// The elements of a level that end at their bound.
+const PARTS: usize = 40;
+/// The values that the quantities of a level share.
+const HANDED: usize = 16;
 const COLUMNS: usize = 2;
 const STEPS: usize = 2;
 
@@ -289,7 +302,7 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
             "esm": "2.6.0", "metadata": {"name": "Host"},
             "index_sets": {
                 "cell": {"kind": "interval", "size": LEVELS},
-                "part": {"kind": "interval", "size": 3},
+                "part": {"kind": "interval", "size": PARTS},
                 "x": {"kind": "interval", "size": COLUMNS}
             },
             "models": {"Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]}}
