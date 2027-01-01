@@ -45,5 +45,7 @@
       }
     }
   },
+  "if": {"properties": {"producer": {"const": "reference"}}},
+  "then": {"not": {"required": ["device_stepper"]}},
   "dependentRequired": {"functional": ["gradient"], "gradient": ["functional"]}
 }
