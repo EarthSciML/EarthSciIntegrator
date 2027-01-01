@@ -17,13 +17,13 @@ const INVARIANT_READERS = ("residual", "frozen_residual")
 
 """
 Whether the pass runs for the run config `config`: its switch
-`passes.solve_invariants` is `true` (spec/run-config.md §7.6), and it
+`passes.solve_invariants` is not `false` (spec/run-config.md §7.6), and it
 has no `adjoint`.
 """
 function invariant_enabled(config::AbstractDict)
     passes = get(config, "passes", nothing)
-    switch = passes isa AbstractDict ? get(passes, "solve_invariants", false) : false
-    return switch === true && !haskey(config, "adjoint")
+    switch = passes isa AbstractDict ? get(passes, "solve_invariants", true) : true
+    return switch !== false && !haskey(config, "adjoint")
 end
 
 """
