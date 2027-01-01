@@ -338,6 +338,9 @@ def test_a_product_with_one_long_row_has_linear_workspace():
     made = jax.make_jaxpr(lambda matrix, x: product(layout, matrix, x))(entries, np.ones(size))
     largest = max(variable.aval.size for line in made.eqns for variable in line.outvars)
     assert largest <= 8 * (size + len(entries))
+    # Bound all reduction tables together, including those for later tree levels.
+    cumulative = sum(table.size for table in made.consts if table.ndim == 2)
+    assert cumulative <= 8 * (size + len(entries))
 
 
 def test_unknowns_of_zero_after_the_last_do_not_change_a_solve(rng):

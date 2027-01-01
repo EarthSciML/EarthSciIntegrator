@@ -132,18 +132,37 @@ def _sum_rows(rows: np.ndarray, terms: jax.Array, count: int) -> jax.Array:
     `_GROUP` is a power of 2, this adds the pairs that `total` does, and the tables stay in
     proportion to the terms and the rows also where one row is much longer than the others.
     """
+    active = np.arange(count)
+    counts = np.bincount(rows, minlength=count)
+    levels = []
+    result = np.empty(count, dtype=int)
+    offset = 0
     while True:
-        counts = np.bincount(rows, minlength=count)
         groups = np.maximum(-(-counts // _GROUP), 1)
         number = np.arange(rows.size) - (np.cumsum(counts) - counts)[rows]
-        group = (np.cumsum(groups) - groups)[rows] + number // _GROUP
+        starts = np.cumsum(groups) - groups
+        group = starts[rows] + number // _GROUP
         most = min(int(counts.max(initial=0)), _GROUP)
         table = np.full((most, int(groups.sum())), rows.size)
         table[number % _GROUP, group] = np.arange(rows.size)
         terms = total(terms.at[table].get(mode="fill", fill_value=0.0))
-        rows = np.repeat(np.arange(count), groups)
-        if rows.size == count:
+
+        # Remember each finished row's position in the concatenated levels.
+        done = groups == 1
+        if done.all() and not levels:
             return terms
+        if done.any():
+            levels.append(terms)
+            result[active[done]] = offset + starts[done]
+            if done.all():
+                return jnp.concatenate(levels)[result]
+
+            offset += len(terms)
+            terms = terms[np.repeat(~done, groups)]
+            active = active[~done]
+            groups = groups[~done]
+        counts = groups
+        rows = np.repeat(np.arange(active.size), counts)
 
 
 def by_position(layout: BlockLayout, usable: jax.Array) -> jax.Array:
