@@ -412,7 +412,9 @@ mod tests {
             Arc::new(StaticBlockPattern::new(2, &[0, 1], edges.iter().copied()).unwrap())
         };
         let works = |p: &Arc<StaticBlockPattern>, n: usize| -> Vec<RosWork<f64>> {
-            (0..n).map(|_| m.static_block_workspace(2, 1, p.clone())).collect()
+            (0..n)
+                .map(|_| m.static_block_workspace(2, 1, p.clone()))
+                .collect()
         };
         let (a, b) = (pattern(&[(0, 1)]), pattern(&[(1, 0)]));
         let (wa, wb) = (works(&a, 20), works(&b, 3));
