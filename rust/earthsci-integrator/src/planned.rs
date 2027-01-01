@@ -8915,6 +8915,9 @@ pub(crate) struct PlannedFrozen {
     /// Per cell sets, each frozen observed's elements by cell, built once
     /// ([`PlannedFrozen::cell_elements`]).
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
+    /// Per cell sets and list of cells, the observeds' elements there
+    /// ([`PlannedFrozen::group_elements`]).
+    groups: Mutex<Vec<(Vec<String>, GroupsElements)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
 }
@@ -8926,6 +8929,10 @@ struct CellElements {
     by_cell: HashMap<Vec<i32>, Vec<(usize, usize)>>,
     whole: Vec<usize>,
 }
+
+/// By list of cells, the observeds' elements there; `None` where an observed
+/// is not over the cells.
+type GroupsElements = HashMap<Vec<i32>, Option<Arc<crate::handed::GroupElements>>>;
 
 /// Per frozen observed, the cell of each element; `None` for one that lacks
 /// one of the sets.
@@ -8972,29 +8979,9 @@ impl PlannedFrozen {
 
         let at_cells = crate::algebraic::FrozenEval::at_cells(self);
         let at = if at_cells { cell_scope() } else { None };
-        let by = at
-            .as_ref()
-            .map(|(sets, _)| self.cell_elements(sets))
-            .filter(|by| by.whole.is_empty());
-        self.eval_by(x, p, t, |du| match (&at, &by) {
-            (Some((sets, cells)), Some(by)) => {
-                if !matches!(vals, Buffers::Cells(_)) {
-                    *vals = Buffers::Cells(Vec::new());
-                }
-                let Buffers::Cells(active) = vals else {
-                    unreachable!()
-                };
-                active.resize_with(self.fslots.len(), Vec::new);
-                for v in active.iter_mut() {
-                    v.clear();
-                }
-                for cell in cells.chunks_exact(sets.len().max(1)) {
-                    for &(m, e) in by.by_cell.get(cell).map_or(&[][..], Vec::as_slice) {
-                        active[m].push((e, du[self.fslots[m][e]]));
-                    }
-                }
-            }
-            _ => {
+        let at = at.and_then(|(sets, cells)| self.group_elements(&sets, &cells));
+        let Some(at) = at else {
+            self.eval_by(x, p, t, |du| {
                 if !matches!(vals, Buffers::Whole(_)) {
                     *vals = Buffers::Whole(Vec::new());
                 }
@@ -9006,8 +8993,28 @@ impl PlannedFrozen {
                     v.clear();
                     v.extend(s.iter().map(|&k| du[k]));
                 }
-            }
-        })?;
+            })?;
+            return Ok(at_cells);
+        };
+        let mut values = match std::mem::take(vals) {
+            Buffers::Cells(_, values) => values,
+            Buffers::Whole(_) => Vec::new(),
+        };
+        values.clear();
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let served = cell_scope()
+            .is_some_and(|(_, cells)| wide::served_elements(doc, &cells, &at, &mut values));
+        // The group's own evaluation has the same bits ([`Document::eval_by`]
+        // checks them where the shared call's are not taken here).
+        if !served || cfg!(debug_assertions) {
+            let taken = std::mem::take(&mut values);
+            self.eval_by(x, p, t, |du| {
+                values.extend(at.slots.iter().map(|&k| du[k]));
+            })?;
+            let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
+            assert!(!served || taken.iter().zip(&values).all(same));
+        }
+        *vals = Buffers::Cells(at, values);
         Ok(at_cells)
     }
 
@@ -9254,9 +9261,44 @@ impl PlannedFrozen {
             layout: lf,
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
+            groups: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
             read_slots_by_dof: Default::default(),
         })
+    }
+
+    /// The elements of the observeds at `cells` of `sets`, found once per
+    /// list; `None` when an observed lacks a set.
+    fn group_elements(
+        &self,
+        sets: &[String],
+        cells: &[i32],
+    ) -> Option<Arc<crate::handed::GroupElements>> {
+        let mut found = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        let of = match found.iter().position(|(s, _)| s[..] == *sets) {
+            Some(k) => &mut found[k].1,
+            None => {
+                found.push((sets.to_vec(), HashMap::new()));
+                &mut found.last_mut().expect("just pushed").1
+            }
+        };
+        if let Some(at) = of.get(cells) {
+            return at.clone();
+        }
+        let by = self.cell_elements(sets);
+        let at = by.whole.is_empty().then(|| {
+            let mut at = crate::handed::GroupElements::default();
+            at.of.resize_with(self.fslots.len(), Vec::new);
+            for cell in cells.chunks_exact(sets.len().max(1)) {
+                for &(m, e) in by.by_cell.get(cell).into_iter().flatten() {
+                    at.of[m].push((e, at.slots.len()));
+                    at.slots.push(self.fslots[m][e]);
+                }
+            }
+            Arc::new(at)
+        });
+        of.insert(cells.to_vec(), at.clone());
+        at
     }
 
     /// Each frozen observed's elements by cell of `sets`, built once.
@@ -9540,9 +9582,69 @@ struct DocCells {
     /// (D252), built on first use and shared with the other groups' solves
     /// (the source document's slot); `None` inside when it has none.
     lanes: LaneSlot,
+    /// Per list of cells, where each cell's request takes the values of the
+    /// handed and invariant states from ([`DocCells::handed_at`]).
+    handed_at: Mutex<HashMap<Vec<i32>, HandedAt>>,
 }
 
+/// Where the requests of some cells take their handed values from.
+struct HandedAt {
+    /// Per source state of the document, the layout of its values.
+    of: Vec<Arc<crate::handed::GroupElements>>,
+    at: Arc<CellPlaces>,
+}
+
+/// Per cell and handed state, `(position in the column, place of the value)`.
+type CellPlaces = Vec<Vec<Vec<(usize, usize)>>>;
+
 impl DocCells {
+    /// Per cell of `cells` and handed state, the positions in the column of
+    /// the elements it holds and the places of their values in `keep`, found
+    /// once; `None` where the values are not a group's or lack one.
+    fn handed_at(
+        &self,
+        lanes: &crate::lanes::CellLanes,
+        cells: &[i32],
+        keep: &[Arc<crate::handed::Values>],
+    ) -> Option<Arc<CellPlaces>> {
+        use crate::handed::Buffers;
+
+        let of = |v: &Arc<crate::handed::Values>| match &v.vals {
+            Buffers::Cells(at, _) => Some(Arc::clone(at)),
+            Buffers::Whole(_) => None,
+        };
+        let mut found = self.handed_at.lock().expect("handed places");
+        if let Some(h) = found.get(cells) {
+            let same = |(a, v): (&_, &Arc<crate::handed::Values>)| matches!(&v.vals, Buffers::Cells(b, _) if Arc::ptr_eq(a, b));
+            if h.of.iter().zip(keep).all(same) {
+                return Some(Arc::clone(&h.at));
+            }
+        }
+        let of: Vec<_> = keep.iter().map(of).collect::<Option<_>>()?;
+        let mut at = Vec::new();
+        for cell in cells.chunks_exact(self.sets.len()) {
+            let (held, _) = lanes.positions(cell);
+            let mut states = Vec::new();
+            for (&(_, m, off, len), of) in self.doc.handed.slots.iter().zip(&of) {
+                let places: HashMap<usize, usize> = of.of[m].iter().copied().collect();
+                let in_state = held.iter().filter(|(s, _)| (off..off + len).contains(s));
+                let mut places: Vec<(usize, usize)> = in_state
+                    .map(|(s, &k)| Some((k, *places.get(&(s - off))?)))
+                    .collect::<Option<_>>()?;
+                places.sort_unstable();
+                states.push(places);
+            }
+            at.push(states);
+        }
+        let at = Arc::new(at);
+        let h = HandedAt {
+            of,
+            at: Arc::clone(&at),
+        };
+        found.insert(cells.to_vec(), h);
+        Some(at)
+    }
+
     /// The document's lane programs over the cell sets (D252), built on
     /// first use, when every cell of `cells` lies in their range.
     fn lane_programs(&self, cells: &[i32]) -> Option<Arc<crate::lanes::CellLanes>> {
@@ -9575,8 +9677,13 @@ impl DocCells {
         let extra = d.handed.extra(&[], &keep);
         let popped = self.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
-        d.handed.fill_cells(&keep, &mut s);
-        let mut out = Vec::new();
+        // The handed values go straight into the requests where their places
+        // are known, and by the document's whole state elsewhere.
+        let handed = self.handed_at(lanes, cells, &keep);
+        if handed.is_none() {
+            d.handed.fill_cells(&keep, &mut s);
+        }
+        let mut out = Vec::with_capacity(cells.len() / self.sets.len());
         let r = d.prog.eval_cells_by(
             &mut s,
             read,
@@ -9595,7 +9702,16 @@ impl DocCells {
             |_| (),
         );
         self.pool.lock().expect("cell pool").push(s);
-        r.map(|()| out)
+        r?;
+        for (r, states) in out.iter_mut().zip(handed.iter().flat_map(|h| h.iter())) {
+            for (v, at) in keep.iter().zip(states) {
+                let crate::handed::Buffers::Cells(_, vals) = &v.vals else {
+                    unreachable!("a group's values")
+                };
+                at.iter().for_each(|&(k, place)| r.set(k, vals[place]));
+            }
+        }
+        Ok(out)
     }
 
     /// Evaluates at `cells` (`[D, n]`, 1-based), taking canonical state
@@ -9753,6 +9869,7 @@ impl Document {
                 pool: Mutex::new(Vec::new()),
                 sets: sets.to_vec(),
                 lanes: self.relax_lane_slot(sets),
+                handed_at: Mutex::default(),
             }))
         });
         built.push((sets.to_vec(), c.clone()));
@@ -11578,15 +11695,15 @@ mod tests {
         assert_eq!(full[0].len(), 2);
         let expected = full[0][1].to_bits();
         // Reuse a buffer from a different cell, as successive lanes do.
-        let mut active = Buffers::Cells(vec![vec![(0, f64::NAN)]]);
+        let mut active = Buffers::Cells(Default::default(), vec![f64::NAN]);
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
         assert!(values(&mut active), "cell-scoped values");
-        let Buffers::Cells(active) = active else {
+        let Buffers::Cells(at, active) = active else {
             panic!("expected compact cell buffers");
         };
+        assert_eq!(at.of, [[(1, 0)]]);
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].len(), 1);
-        assert_eq!((active[0][0].0, active[0][0].1.to_bits()), (1, expected));
+        assert_eq!(active[0].to_bits(), expected);
     }
 
     #[cfg(target_os = "linux")]

@@ -147,11 +147,26 @@ impl std::fmt::Debug for HandedRun {
     }
 }
 
-/// Per observed, either the whole field or the group's (element, value) pairs.
+/// The elements of a handed document's observeds at a group's cells, found
+/// once per group: where the group's values of them lie.
+#[derive(Debug, Default)]
+pub(crate) struct GroupElements {
+    /// Per observed, `(element, its place among the values)`.
+    pub(crate) of: Vec<Vec<(usize, usize)>>,
+    /// Per place, the element of the document's result.
+    pub(crate) slots: Vec<usize>,
+    /// The lane programs that evaluated the document at the group, and per
+    /// place its place among a lane's results; `None` where a lane does not
+    /// give them all.
+    pub(crate) lane:
+        std::sync::OnceLock<(std::sync::Weak<crate::lanes::CellLanes>, Option<Vec<usize>>)>,
+}
+
+/// Either each observed's whole field, or the values of a group's elements.
 #[derive(Debug)]
 pub(crate) enum Buffers {
     Whole(Vec<Vec<f64>>),
-    Cells(Vec<Vec<(usize, f64)>>),
+    Cells(Arc<GroupElements>, Vec<f64>),
 }
 
 impl Default for Buffers {
@@ -350,9 +365,9 @@ impl Binding {
         scratch: &mut earthsci_integrator_planner::numeric::CellScratch,
     ) {
         for (&(_, idx, off, _), v) in self.slots.iter().zip(keep) {
-            if let Buffers::Cells(vals) = &v.vals {
-                for &(i, x) in &vals[idx] {
-                    scratch.set_extra_element(off + i, x);
+            if let Buffers::Cells(at, vals) = &v.vals {
+                for &(i, k) in &at.of[idx] {
+                    scratch.set_extra_element(off + i, vals[k]);
                 }
             }
         }
