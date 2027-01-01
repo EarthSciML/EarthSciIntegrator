@@ -2418,7 +2418,7 @@ impl CellLanes {
                 at += n;
                 let served = (lanes.iter().enumerate()).filter_map(|(l, e)| Some((l, (*e)?)));
                 if d == 0 {
-                    count_cells_together(lanes.iter().flatten().count());
+                    count_cells_together(n);
                 }
                 match &done {
                     Ok(()) => {
