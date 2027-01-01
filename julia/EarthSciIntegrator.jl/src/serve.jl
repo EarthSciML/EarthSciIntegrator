@@ -148,13 +148,16 @@ end
 
 function _flatten_numbers!(out, x::AbstractVector, offset, stride)::Bool
     for (i, y) in enumerate(x)
+        index = offset + (i - 1) * stride + 1
+        # Store in each branch so Julia 1.10 at -O0 avoids boxing converted integers.
         if y isa Int
-            y = Float64(y)
-        elseif !(y isa Float64)
+            out[index] = Float64(y)
+        elseif y isa Float64
+            out[index] = y
+        else
             (y isa Real && !(y isa Bool)) || return false
-            y = Float64(y)::Float64
+            out[index] = Float64(y)::Float64
         end
-        out[offset + (i - 1) * stride + 1] = y
     end
     return true
 end
