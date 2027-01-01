@@ -154,6 +154,7 @@ class StepStart:
         last: Lasting,
         *,
         extent: jax.Array | None = None,
+        needed: jax.Array | None = None,
     ) -> tuple["Equations", Lasting, DocumentFault]:
         """Return the leaf's equations in a step of size `h` from the state `u` at `t`.
 
@@ -218,35 +219,42 @@ class StepStart:
                 fault,
             )
 
-        added = jnp.zeros_like(u)
-        kept = iter(last.tendencies)
-        now: list[jax.Array] = []
-        for entry, operator, part in self.frozen:
+        def tendencies(
+            holds: TrialHolds, fault: DocumentFault
+        ) -> tuple[jax.Array, Lasting, DocumentFault]:
+            added = jnp.zeros_like(u)
+            kept = iter(last.tendencies)
+            now: list[jax.Array] = []
+            for entry, operator, part in self.frozen:
 
-            def evaluated(
-                holds: TrialHolds, fault: DocumentFault, operator: Operator = operator
-            ) -> tuple[jax.Array, TrialHolds, DocumentFault]:
-                bound, holds, fault = ready(operator, holds, fault, frozen=True)
-                made = call_operator(bound.rhs, model, p, t, forcing)
-                return made.value, holds, first_failed(fault, made.fault)
+                def evaluated(
+                    holds: TrialHolds, fault: DocumentFault, operator: Operator = operator
+                ) -> tuple[jax.Array, TrialHolds, DocumentFault]:
+                    bound, holds, fault = ready(operator, holds, fault, frozen=True)
+                    made = call_operator(bound.rhs, model, p, t, forcing)
+                    return made.value, holds, first_failed(fault, made.fault)
 
-            if entry.period is None:
-                value, holds, fault = evaluated(holds, fault)
-            else:
-                before = next(kept)
-                fires = jnp.any(jnp.isnan(before)) | fires_in(
-                    jnp, entry.period, entry.phase, t, end
-                )
-                value, holds, fault = lax.cond(
-                    fires, evaluated, lambda h, f, before=before: (before, h, f), holds, fault
-                )
-                now.append(value)
-            added = added.at[part].add(value)
-        return (
-            replace(equations, operators=operators, given=given, added=added),
-            Lasting(tuple(now), holds),
-            fault,
-        )
+                if entry.period is None:
+                    value, holds, fault = evaluated(holds, fault)
+                else:
+                    before = next(kept)
+                    fires = jnp.any(jnp.isnan(before)) | fires_in(
+                        jnp, entry.period, entry.phase, t, end
+                    )
+                    value, holds, fault = lax.cond(
+                        fires, evaluated, lambda h, f, before=before: (before, h, f), holds, fault
+                    )
+                    now.append(value)
+                added = added.at[part].add(value)
+            return added, Lasting(tuple(now), holds), fault
+
+        if needed is None:
+            added, lasting, fault = tendencies(holds, fault)
+        else:
+            added, lasting, fault = lax.cond(
+                needed, tendencies, lambda h, f: (jnp.zeros_like(u), last, f), holds, fault
+            )
+        return replace(equations, operators=operators, given=given, added=added), lasting, fault
 
 
 def _replaced(

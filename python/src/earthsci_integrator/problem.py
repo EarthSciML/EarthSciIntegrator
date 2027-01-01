@@ -18,6 +18,7 @@ from .operators.interface import (
     MapOperator,
     Operator,
     StepLimitValue,
+    SwitchingValues,
 )
 from .output_checks import check_output, check_restart
 from .schedule import RunConfig
@@ -94,6 +95,8 @@ class Problem:
     maps: Mapping[str, MapOperator] = field(default_factory=dict)
     limits: Mapping[str, StepLimitValue] = field(default_factory=dict)
     """The step limits that `limits` entries name, by observed or by the entry's own name."""
+    switching: Mapping[str, SwitchingValues] = field(default_factory=dict)
+    """What each `subcycle` node with `tolerance.locate` compares, by its id."""
     invariants: tuple[np.ndarray, ...] | Callable[[np.ndarray], np.ndarray] = ()
     """Weight vectors or a function evaluating conserved quantities along the last axis."""
     documents: tuple[str, ...] = ()
