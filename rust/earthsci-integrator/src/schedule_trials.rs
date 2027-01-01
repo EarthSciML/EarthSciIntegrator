@@ -174,7 +174,7 @@ struct Start<'p, T> {
     records: std::ops::Range<usize>,
     mark: usize,
     persist: Vec<LeafPersist>,
-    occ: HashMap<String, usize>,
+    occ: Occurrences,
     p: ExecParams<'p>,
     regime: Option<Regime>,
     /// D212: every leaf holds the located regimes at their values here.
@@ -256,7 +256,7 @@ pub(super) struct TrialLane<'t, 'p: 't, T: Scalar> {
     r0: usize,
     /// The counts and the parameters before the leading nodes at a trial's
     /// end.
-    before_end: (HashMap<String, usize>, Option<ExecParams<'p>>),
+    before_end: (Occurrences, Option<ExecParams<'p>>),
     /// Counts before the quarters, which leave none.
     counts: (u64, f64, usize),
     // The thread's scopes while the group runs, innermost first.
@@ -409,23 +409,9 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
             let at = k - ex.persist_start;
             ex.persist[at] = p.clone();
         }
-        set_counts(&mut ex.occ, &s.occ);
+        ex.occ.clone_from(&s.occ);
         ex.p = s.p.clone();
         self.chords.discard();
-    }
-}
-
-/// Makes `to` the counts `from`. A trial begins and ends with the same nodes
-/// counted, whose names stay.
-fn set_counts(to: &mut HashMap<String, usize>, from: &HashMap<String, usize>) {
-    to.retain(|id, _| from.contains_key(id));
-    for (id, &n) in from {
-        match to.get_mut(id) {
-            Some(count) => *count = n,
-            None => {
-                to.insert(id.clone(), n);
-            }
-        }
     }
 }
 
@@ -530,7 +516,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             Phase::End => {
                 // What the leading nodes at b change besides the state, to
                 // drop their run when no trial follows.
-                set_counts(&mut lane.before_end.0, &self.occ);
+                lane.before_end.0.clone_from(&self.occ);
                 lane.before_end.1 = Some(self.p.clone());
                 lane.r0 = self.tape_out.len();
                 put_own(u, &lane.set.writes, &lane.y2);
@@ -568,7 +554,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 ..
             }) if leaves.iter().any(|&k| {
                 let leaf = &self.sched.leaves[k];
-                leaf.dt_mode != crate::leaf::DtMode::Adaptive && names_leaf(path, &leaf.id)
+                leaf.dt_mode != crate::leaf::DtMode::Adaptive && path.node().is_some_and(|id| **id == *leaf.id)
             })
         )
     }
@@ -851,7 +837,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             records: 0..0,
             mark: 0,
             persist: Vec::new(),
-            occ: HashMap::new(),
+            occ: Occurrences::default(),
             p: self.p.clone(),
             regime: None,
             preset: Arc::default(),
@@ -876,7 +862,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         };
         lane.set.own(u, &mut start.y);
         lane.set.preset(&regime, &mut start.preset);
-        set_counts(&mut start.occ, &self.occ);
+        start.occ.clone_from(&self.occ);
         start.persist.clear();
         let persist = |&k: &usize| self.persist[k - self.persist_start].clone();
         (start.persist).extend(lane.set.gr.leaves.iter().map(persist));
@@ -1032,7 +1018,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             // nodes there is dropped (the next invocation runs them at its
             // own start).
             self.tape_out.truncate(r0);
-            set_counts(&mut self.occ, &lane.before_end.0);
+            self.occ.clone_from(&lane.before_end.0);
             self.p = p_b;
             put_own(u, &lane.set.writes, &lane.y2);
         } else {

@@ -11,8 +11,9 @@
 //! takes the kept results in place of its evaluation ([`WideScope`]).
 
 use super::*;
-use crate::handed::{Buffers, Source, Store};
-use crate::lanes::{CellLanes, Inputs, Request};
+use crate::algebraic::{refill, Lent, Spare};
+use crate::handed::{Buffers, GroupElements, Source, Store, Values};
+use crate::lanes::{emptied, CellLanes, Inputs, Request};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -75,10 +76,32 @@ pub(crate) struct WidePoint<'a, T> {
 
 impl<T> WidePoint<'_, T> {
     /// The values the point's evaluation takes from `source`.
-    fn values(&self, source: Source) -> Option<Arc<crate::handed::Values>> {
+    fn values(&self, source: Source) -> Option<Arc<Values>> {
+        #[cfg(test)]
+        VALUE_LOOKUPS.set(VALUE_LOOKUPS.get() + 1);
         match source {
             Source::Span(key) => self.store.values(key),
             Source::Invariant(id, f64_state) => self.invariants?.values(id, f64_state).cloned(),
+        }
+    }
+}
+
+/// The inputs of a group's column that one source hands it.
+struct HandedInputs {
+    source: Source,
+    /// The group's elements the places are in; `None` for whole fields.
+    of: Option<Arc<GroupElements>>,
+    /// `(position in the column, observed, element or place in `of`)`.
+    at: Vec<(usize, usize, usize)>,
+}
+
+impl HandedInputs {
+    /// Whether the values are laid out as they were when this was found.
+    fn fits(&self, vals: &Buffers) -> bool {
+        match (&self.of, vals) {
+            (None, Buffers::Whole(_)) => true,
+            (Some(of), Buffers::Cells(at, _)) => Arc::ptr_eq(of, at),
+            _ => false,
         }
     }
 }
@@ -94,9 +117,7 @@ struct GroupInputs {
     own: Vec<(usize, usize)>,
     /// `(position in the column, element of the model state)` of the others.
     model: Vec<(usize, usize)>,
-    /// `(position in the column, source, observed, element, its place among
-    /// the group's elements of the observed)`.
-    handed: Vec<(usize, Source, usize, usize, usize)>,
+    handed: Vec<HandedInputs>,
     /// `(position in the column, place among the lane's results of the
     /// held-input document)`.
     held: Vec<(usize, usize)>,
@@ -111,6 +132,28 @@ pub(super) struct WideInputs {
     /// The parameters and forcing of each column's last evaluation, kept while
     /// they are the same, as what the lanes find for them is.
     of_column: HashMap<usize, Arc<Inputs>>,
+    lists: Lists,
+    /// The buffers of results that no driver holds any more.
+    cells: Arc<Spare<Vec<i32>>>,
+    values: Arc<Spare<Vec<f64>>>,
+    failed: Arc<Spare<Vec<Option<String>>>>,
+}
+
+/// What an evaluation lists anew each time, kept for the memory it has.
+#[derive(Default)]
+struct Lists {
+    bases: Vec<Base<'static>>,
+    /// Per point, its base and its request.
+    base_of: Vec<usize>,
+    requests: Vec<Option<Request>>,
+    /// A lane's own parameters.
+    own: Vec<f64>,
+    /// The values handed to a lane, in its sources' order; none outlive it.
+    handed: Vec<Option<Arc<Values>>>,
+    /// The points of each shared call, in the first lists of `groups`, and
+    /// the memory for the references to the requests of one call.
+    groups: Vec<Vec<usize>>,
+    calls: Vec<usize>,
 }
 
 /// A document that a node's lanes evaluate.
@@ -147,12 +190,10 @@ impl<'a> Base<'a> {
             ParamSource::Fixed(x) => x,
         };
         let fs = doc.array_inputs.forcing_set(&doc.prog, forcing, p);
-        let inputs = fs.map(|fs| {
-            let new = Inputs::new(doc.p_index.len(), value, lanes.parameter_reads(), &fs);
-            match kept.filter(|i| i.same(&new)) {
-                Some(kept) => Arc::clone(kept),
-                None => Arc::new(new),
-            }
+        let (n, reads) = (doc.p_index.len(), lanes.parameter_reads());
+        let inputs = fs.map(|fs| match kept.filter(|i| i.are(n, value, reads, &fs)) {
+            Some(kept) => Arc::clone(kept),
+            None => Arc::new(Inputs::new(n, value, reads, &fs)),
         });
         Base { p, forcing, inputs }
     }
@@ -174,10 +215,10 @@ pub(crate) struct WideResults {
     lanes: Arc<CellLanes>,
     width: usize,
     /// The lanes' cells, one after another.
-    cells: Vec<i32>,
-    values: Vec<f64>,
+    cells: Lent<Vec<i32>>,
+    values: Lent<Vec<f64>>,
     /// Per lane, why it has no result.
-    failed: Vec<Option<String>>,
+    failed: Lent<Vec<Option<String>>>,
 }
 
 /// One bit per document in the consumption mask below.
@@ -261,6 +302,50 @@ pub(super) fn served(doc: &Document, cells: &[i32]) -> Option<Served> {
     })
 }
 
+/// Writes the values of a group's elements `at` that the calling node run's
+/// shared call of `doc` at `cells` has into `values`, and whether it has them
+/// all. They count as the evaluation [`served`] gives once; a build that
+/// checks them leaves that one to the caller.
+pub(super) fn served_elements(
+    doc: &Document,
+    cells: &[i32],
+    at: &crate::handed::GroupElements,
+    values: &mut Vec<f64>,
+) -> bool {
+    WIDE.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some((results, lane, taken)) = w.as_mut() else {
+            return false;
+        };
+        let prog = Arc::as_ptr(&doc.prog);
+        let Some(k) = results.iter().position(|r| std::ptr::eq(r.prog, prog)) else {
+            return false;
+        };
+        let (r, lane) = (&results[k], *lane);
+        if *taken >> k & 1 == 1 || r.cell(lane) != cells || r.failed[lane].is_some() {
+            return false;
+        }
+        let (of, places) = at.lane.get_or_init(|| {
+            let written = r.lanes.written(cells);
+            let places = at.slots.iter().map(|s| written.get(s).copied()).collect();
+            (Arc::downgrade(&r.lanes), places)
+        });
+        let Some(places) = places
+            .as_ref()
+            .filter(|_| std::ptr::eq(of.as_ptr(), &*r.lanes))
+        else {
+            return false;
+        };
+        let of_lane = &r.values[lane * r.width..(lane + 1) * r.width];
+        values.extend(places.iter().map(|&p| of_lane[p]));
+        if !cfg!(debug_assertions) {
+            *taken |= 1 << k;
+            TAKEN.with(|t| t.set(t.get() + 1));
+        }
+        true
+    })
+}
+
 impl WideResults {
     fn cell(&self, lane: usize) -> &[i32] {
         let d = self.cells.len() / self.failed.len().max(1);
@@ -304,6 +389,7 @@ pub(crate) fn broken(label: &str, cells: &[i32], wide: &str) {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static VALUE_LOOKUPS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SOURCE_VISITS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -427,6 +513,7 @@ impl WideDoc<'_> {
         lanes: &CellLanes,
         point: &WidePoint<'_, T>,
         held: Option<&WideResults>,
+        values: &mut Vec<Option<Arc<Values>>>,
     ) -> Option<GroupInputs> {
         let doc = self.doc;
         // Expand the document's read blocks once across all sets and groups.
@@ -449,22 +536,36 @@ impl WideDoc<'_> {
         });
         let (at, _) = lanes.positions(point.cell);
         let mut model = Vec::new();
-        let mut handed = Vec::new();
+        let mut handed: Vec<HandedInputs> = Vec::new();
         for (&slot, &k) in &at {
             if let Some(&i) = sources.model.get(&slot) {
                 model.push((k, i));
             }
             if let Some(&(source, m, e)) = sources.handed.get(&slot) {
-                let v = point.values(source)?;
-                let place = match &v.vals {
-                    Buffers::Whole(_) => e,
-                    Buffers::Cells(vals) => vals[m].iter().position(|&(i, _)| i == e)?,
+                let k_of = match handed.iter().position(|h| h.source == source) {
+                    Some(k) => k,
+                    None => {
+                        let v = point.values(source)?;
+                        let of = match &v.vals {
+                            Buffers::Whole(_) => None,
+                            Buffers::Cells(of, _) => Some(Arc::clone(of)),
+                        };
+                        let at = Vec::new();
+                        values.push(Some(v));
+                        handed.push(HandedInputs { source, of, at });
+                        handed.len() - 1
+                    }
                 };
-                handed.push((k, source, m, e, place));
+                let h = &mut handed[k_of];
+                let place = match &h.of {
+                    None => e,
+                    Some(of) => of.of[m].iter().find(|x| x.0 == e)?.1,
+                };
+                h.at.push((k, m, place));
             }
         }
         model.sort_unstable();
-        handed.sort_unstable_by_key(|h| h.0);
+        handed.iter_mut().for_each(|h| h.at.sort_unstable());
         // The held inputs, of which a group's document reads the elements at
         // its cell: the held-input document writes each there.
         let mut inputs = Vec::new();
@@ -551,33 +652,51 @@ impl WideDoc<'_> {
     ) -> Option<WideResults> {
         let doc = self.doc;
         let width = lanes.n_scattered();
-        let mut failed: Vec<Option<String>> = vec![None; points.len()];
-        let mut requests: Vec<Option<Request>> = Vec::with_capacity(points.len());
         // While another thread evaluates its lanes, these find the places of
         // their inputs again rather than wait.
-        let mut found = WideInputs::default();
+        let mut found;
         let mut kept = scope.wide.try_lock().ok();
-        let kept = kept.as_deref_mut().unwrap_or(&mut found);
-        for q in points {
-            if (kept.groups.get(&q.group))
-                .is_none_or(|g| g.cell != q.cell || g.owner != q.u.owner())
-            {
-                let inputs = self.group_inputs(&lanes, q, held)?;
-                kept.groups.insert(q.group, inputs);
+        let kept = match kept.as_deref_mut() {
+            Some(kept) => kept,
+            None => {
+                found = WideInputs::default();
+                &mut found
             }
-        }
+        };
+        let mut failed = Lent::of(Some(&kept.failed));
+        refill(&mut failed, points.iter().map(|_| None));
+        let mut lists = std::mem::take(&mut kept.lists);
         // The lanes read few parameter vectors and forcings, most often one:
         // each is prepared once.
-        let mut bases: Vec<Base<'_>> = Vec::new();
-        let mut base_of = vec![0; points.len()];
-        let mut own: Vec<f64> = Vec::with_capacity(own_places.len());
+        let mut bases: Vec<Base<'_>> = emptied(lists.bases);
+        let (base_of, requests, own) = (&mut lists.base_of, &mut lists.requests, &mut lists.own);
+        let values = &mut lists.handed;
+        base_of.clear();
+        requests.clear();
         for (l, q) in points.iter().enumerate() {
+            // Keep the values in handed source order for fill.
+            values.clear();
+            let fits = |g: &GroupInputs| {
+                g.cell == q.cell
+                    && g.owner == q.u.owner()
+                    && g.handed.iter().all(|h| {
+                        let v = q.values(h.source);
+                        let fits = v.as_ref().is_none_or(|v| h.fits(&v.vals));
+                        values.push(v);
+                        fits
+                    })
+            };
+            if !kept.groups.get(&q.group).is_some_and(fits) {
+                values.clear();
+                let inputs = self.group_inputs(&lanes, q, held, values)?;
+                kept.groups.insert(q.group, inputs);
+            }
             let forcing = match q.step {
                 Some(step) => doc.timeline.select(Some(step), q.t),
                 None => doc.timeline.at(q.t),
             };
             let same = |b: &Base<'_>| std::ptr::eq(b.p, q.p) && std::ptr::eq(b.forcing, forcing);
-            base_of[l] = match bases.iter().position(same) {
+            let b = match bases.iter().position(same) {
                 Some(b) => b,
                 None => {
                     let last = kept.of_column.get(&q.column);
@@ -589,16 +708,16 @@ impl WideDoc<'_> {
                     bases.len() - 1
                 }
             };
+            base_of.push(b);
             let inputs = &kept.groups[&q.group];
             let request = kept.requests.remove(&(q.column, q.group));
             let request = request.filter(|r| r.serves(&lanes, q.cell));
-            own.clear();
-            own.extend(own_places.iter().map(|&(_, at)| q.own[at].1));
+            refill(own, own_places.iter().map(|&(_, at)| q.own[at].1));
             let from = held.map(|h| (h, l));
             let filled = match from.and_then(|(h, l)| h.failure(l)) {
                 // The node run evaluates its held inputs again, for the error.
                 Some(e) => Err(e.to_string()),
-                None => Self::fill(&bases[base_of[l]], &lanes, inputs, request, q, from, &own),
+                None => Self::fill(&bases[b], &lanes, inputs, request, q, from, own, values),
             };
             requests.push(match filled {
                 Ok(r) => Some(r),
@@ -608,24 +727,30 @@ impl WideDoc<'_> {
                 }
             });
         }
-        let mut values = vec![0.0; width * points.len()];
+        values.clear();
+        let mut values = Lent::of(Some(&kept.values));
+        values.clear();
+        values.resize(width * points.len(), 0.0);
         // The lanes that can share a call.
-        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let (groups, mut n_groups) = (&mut lists.groups, 0);
         for (l, r) in requests.iter().enumerate() {
             let Some(r) = r else { continue };
-            let same = |g: &&mut Vec<usize>| {
+            let same = |g: &Vec<usize>| {
                 base_of[g[0]] == base_of[l]
                     || lanes.share(requests[g[0]].as_ref().expect("filled"), r)
             };
-            match groups.iter_mut().find(same) {
-                Some(g) => g.push(l),
-                None => groups.push(vec![l]),
+            let g = groups[..n_groups].iter().position(same).unwrap_or(n_groups);
+            if g == n_groups {
+                n_groups += 1;
+                groups.resize_with(n_groups.max(groups.len()), Vec::new);
+                groups[g].clear();
             }
+            groups[g].push(l);
         }
-        for g in &groups {
-            let mut calls: Vec<&Request> = (g.iter())
-                .map(|&l| requests[l].as_ref().expect("filled"))
-                .collect();
+        let mut calls: Vec<&Request> = emptied(lists.calls);
+        for g in &groups[..n_groups] {
+            let of_group = g.iter().map(|&l| requests[l].as_ref().expect("filled"));
+            refill(&mut calls, of_group);
             // The batch's width with the lanes not at this node masked: each
             // repeats a lane that is, and its results are not read.
             if let Some(n) = batch {
@@ -646,14 +771,19 @@ impl WideDoc<'_> {
                 })
             });
         }
-        for (q, r) in points.iter().zip(requests) {
+        lists.calls = emptied(calls);
+        lists.bases = emptied(bases);
+        for (q, r) in points.iter().zip(lists.requests.drain(..)) {
             kept.requests.extend(r.map(|r| ((q.column, q.group), r)));
         }
+        kept.lists = lists;
+        let mut cells = Lent::of(Some(&kept.cells));
+        refill(&mut cells, points.iter().flat_map(|q| q.cell).copied());
         Some(WideResults {
             prog: Arc::as_ptr(&doc.prog),
             lanes,
             width,
-            cells: points.iter().flat_map(|q| q.cell).copied().collect(),
+            cells,
             values,
             failed,
         })
@@ -661,6 +791,7 @@ impl WideDoc<'_> {
 
     /// The request of `q`'s evaluation: what [`Document::eval_by`] evaluates
     /// there.
+    #[allow(clippy::too_many_arguments)]
     fn fill<T: Scalar>(
         base: &Base<'_>,
         lanes: &Arc<CellLanes>,
@@ -669,6 +800,7 @@ impl WideDoc<'_> {
         q: &WidePoint<'_, T>,
         held: Option<(&WideResults, usize)>,
         own: &[f64],
+        values: &[Option<Arc<Values>>],
     ) -> Result<Request, String> {
         let of = base.inputs.as_ref().map_err(String::clone)?;
         let mut r = request.unwrap_or_else(|| lanes.empty_request(of, q.cell));
@@ -681,22 +813,18 @@ impl WideDoc<'_> {
         for &(k, j) in &inputs.own {
             r.set(k, own[j].to_f64());
         }
-        let mut span: Option<(Source, Arc<crate::handed::Values>)> = None;
-        for &(k, key, m, e, place) in &inputs.handed {
-            if span.as_ref().is_none_or(|(of, _)| *of != key) {
-                let v = q.values(key).ok_or(
-                    "the values it is handed were not evaluated at the entry of their span (spec/plan.md §6.14) or solve (§6.13)",
-                )?;
-                span = Some((key, v));
+        for (h, v) in inputs.handed.iter().zip(values) {
+            let v = v.as_ref().ok_or(
+                "the values it is handed were not evaluated at the entry of their span (spec/plan.md §6.14) or solve (§6.13)",
+            )?;
+            match &v.vals {
+                Buffers::Whole(vals) => {
+                    h.at.iter().for_each(|&(k, m, e)| r.set(k, vals[m][e]));
+                }
+                Buffers::Cells(_, vals) => {
+                    h.at.iter().for_each(|&(k, _, e)| r.set(k, vals[e]));
+                }
             }
-            let v = match &span.as_ref().expect("set above").1.vals {
-                Buffers::Whole(vals) => vals[m][e],
-                Buffers::Cells(vals) => match vals[m].get(place) {
-                    Some(&(i, v)) if i == e => v,
-                    _ => return Err("its handed-on values are of other elements".to_string()),
-                },
-            };
-            r.set(k, v);
         }
         if let Some((results, lane)) = held {
             for &(k, at) in &inputs.held {

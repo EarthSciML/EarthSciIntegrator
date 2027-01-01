@@ -12,11 +12,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// A block's rows of `G_z`, unscaled.
-pub(crate) type Rows = Rc<Vec<((usize, usize), f64)>>;
+type Rows = Vec<((usize, usize), f64)>;
 
 /// Per block of the node's step (one without a convergence per block), the
 /// matrix kept for it.
-type Kept = Vec<Option<Rows>>;
+type Kept = Vec<Option<Rc<Rows>>>;
 
 #[derive(Default)]
 pub(crate) struct Node {
@@ -24,17 +24,56 @@ pub(crate) struct Node {
     next: Kept,
 }
 
+type Nodes = HashMap<String, Node>;
+
 thread_local! {
-    static KEPT: RefCell<Option<HashMap<String, Node>>> = const { RefCell::new(None) };
+    static KEPT: RefCell<Option<Nodes>> = const { RefCell::new(None) };
+    /// What the scopes that ended leave to the next: their nodes, which hold
+    /// no matrix, and the memory of the matrices.
+    static SPARE: RefCell<(Vec<Nodes>, Vec<Rc<Rows>>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Puts `new` in the place of a matrix, whose memory is kept if no one else
+/// holds it.
+fn put(place: &mut Option<Rc<Rows>>, new: Option<Rc<Rows>>) {
+    if let Some(mut old) = std::mem::replace(place, new) {
+        if Rc::get_mut(&mut old).is_some() {
+            SPARE.with(|s| s.borrow_mut().1.push(old));
+        }
+    }
+}
+
+/// Makes `to` hold the matrices of `from`.
+fn hand_on(to: &mut Kept, from: &Kept) {
+    if to.len() != from.len() {
+        empty(to);
+        to.resize(from.len(), None);
+    }
+    for (to, from) in to.iter_mut().zip(from) {
+        put(to, from.clone());
+    }
+}
+
+fn empty(kept: &mut Kept) {
+    kept.iter_mut().for_each(|place| put(place, None));
+}
+
+fn empty_all(nodes: &mut Nodes) {
+    for node in nodes.values_mut() {
+        empty(&mut node.at);
+        empty(&mut node.next);
+    }
 }
 
 /// One invocation of a subcycle, or of one group of it. A subcycle inside
 /// another has its own; the outer one's is back when it ends.
-pub(crate) struct KeptChordScope(Option<HashMap<String, Node>>);
+pub(crate) struct KeptChordScope(Option<Nodes>);
 
 impl KeptChordScope {
     pub(crate) fn enter() -> Self {
-        KeptChordScope(KEPT.with(|k| k.replace(Some(HashMap::new()))))
+        let nodes = SPARE.with(|s| s.borrow_mut().0.pop()).unwrap_or_default();
+        KeptChordScope(KEPT.with(|k| k.replace(Some(nodes))))
     }
 
     fn each(&self, f: impl FnMut(&mut Node)) {
@@ -48,12 +87,12 @@ impl KeptChordScope {
     /// A substep or a trial was taken: the next one starts with the
     /// matrices its runs left.
     pub(crate) fn accept(&self) {
-        self.each(|n| n.at.clone_from(&n.next));
+        self.each(|n| hand_on(&mut n.at, &n.next));
     }
 
     /// A run was discarded: what it formed is given up.
     pub(crate) fn discard(&self) {
-        self.each(|n| n.next.clone_from(&n.at));
+        self.each(|n| hand_on(&mut n.next, &n.at));
     }
 
     /// The regime changed, and the solves' equations with it: every solve
@@ -61,7 +100,7 @@ impl KeptChordScope {
     pub(crate) fn clear(&self) {
         KEPT.with(|k| {
             if let Some(nodes) = k.borrow_mut().as_mut() {
-                nodes.clear();
+                empty_all(nodes);
             }
         });
     }
@@ -79,17 +118,28 @@ pub(crate) fn swap(parked: &mut Option<Invocation>) {
 impl Drop for KeptChordScope {
     fn drop(&mut self) {
         let outer = self.0.take();
-        KEPT.with(|k| *k.borrow_mut() = outer);
+        if let Some(mut ended) = KEPT.with(|k| k.replace(outer)) {
+            empty_all(&mut ended);
+            SPARE.with(|s| s.borrow_mut().0.push(ended));
+        }
     }
 }
 
-/// The matrices node `id`'s solve starts with, for its `ng` blocks; `None`
-/// outside a subcycle or where none is held.
-pub(crate) fn held(id: &str, ng: usize) -> Option<Kept> {
+/// Gives `each` the matrices node `id`'s solve starts with, for its `ng`
+/// blocks; none outside a subcycle or where none is held.
+pub(crate) fn held(id: &str, ng: usize, mut each: impl FnMut(usize, &[((usize, usize), f64)])) {
     KEPT.with(|k| {
         let k = k.borrow();
-        let at = &k.as_ref()?.get(id)?.at;
-        (at.len() == ng && at.iter().any(Option::is_some)).then(|| at.clone())
+        let Some(node) = k.as_ref().and_then(|k| k.get(id)) else {
+            return;
+        };
+        if node.at.len() == ng {
+            for (b, rows) in node.at.iter().enumerate() {
+                if let Some(rows) = rows {
+                    each(b, rows);
+                }
+            }
+        }
     })
 }
 
@@ -103,7 +153,7 @@ pub(crate) fn any(id: &str) -> bool {
 }
 
 /// Block `b` of node `id` formed `rows` in the run in progress.
-pub(crate) fn formed(id: &str, ng: usize, b: usize, rows: Rows) {
+pub(crate) fn formed(id: &str, ng: usize, b: usize, rows: &[((usize, usize), f64)]) {
     KEPT.with(|k| {
         if let Some(nodes) = k.borrow_mut().as_mut() {
             if !nodes.contains_key(id) {
@@ -112,10 +162,18 @@ pub(crate) fn formed(id: &str, ng: usize, b: usize, rows: Rows) {
             let node = nodes.get_mut(id).expect("inserted above");
             for v in [&mut node.at, &mut node.next] {
                 if v.len() != ng {
-                    *v = vec![None; ng];
+                    empty(v);
+                    v.resize(ng, None);
                 }
             }
-            node.next[b] = Some(rows);
+            // The rows of the run before, if it alone holds them.
+            put(&mut node.next[b], None);
+            let spare = SPARE.with(|s| s.borrow_mut().1.pop());
+            let mut kept = spare.unwrap_or_default();
+            let own = Rc::get_mut(&mut kept).expect("no one else holds spare rows");
+            own.clear();
+            own.extend_from_slice(rows);
+            node.next[b] = Some(kept);
         }
     });
 }
@@ -125,29 +183,35 @@ mod tests {
     use super::*;
 
     fn rows(v: f64) -> Rows {
-        Rc::new(vec![((0, 0), v)])
+        vec![((0, 0), v)]
     }
 
     fn first(id: &str) -> Option<f64> {
-        held(id, 2).and_then(|k| k[0].as_ref().map(|r| r[0].1))
+        let mut first = None;
+        held(id, 2, |b, rows| {
+            if b == 0 {
+                first = Some(rows[0].1);
+            }
+        });
+        first
     }
 
     #[test]
     fn a_trial_hands_on_only_what_it_accepts() {
-        formed("s", 2, 0, rows(1.0));
+        formed("s", 2, 0, &rows(1.0));
         assert!(first("s").is_none(), "outside a subcycle nothing is kept");
         let scope = KeptChordScope::enter();
-        formed("s", 2, 0, rows(1.0));
+        formed("s", 2, 0, &rows(1.0));
         assert!(first("s").is_none(), "a trial starts with its start's");
         scope.accept();
         assert_eq!(first("s"), Some(1.0));
-        formed("s", 2, 0, rows(2.0));
+        formed("s", 2, 0, &rows(2.0));
         scope.discard();
         scope.accept();
         assert_eq!(first("s"), Some(1.0));
         {
             let inner = KeptChordScope::enter();
-            formed("s", 2, 0, rows(3.0));
+            formed("s", 2, 0, &rows(3.0));
             inner.accept();
             assert_eq!(first("s"), Some(3.0));
         }
@@ -156,5 +220,27 @@ mod tests {
         assert!(first("s").is_none());
         drop(scope);
         assert!(first("s").is_none());
+    }
+
+    #[test]
+    fn a_scope_leaves_its_memory_and_no_matrix_to_the_next() {
+        let spare = || SPARE.with(|s| (s.borrow().0.len(), s.borrow().1.len()));
+        let step = || {
+            let scope = KeptChordScope::enter();
+            assert!(!any("s") && first("s").is_none());
+            for v in [1.0, 2.0] {
+                formed("s", 2, 0, &rows(v));
+                formed("s", 2, 1, &rows(v));
+                scope.accept();
+            }
+            formed("s", 2, 0, &rows(3.0));
+            scope.discard();
+            assert_eq!(first("s"), Some(2.0));
+        };
+        step();
+        let after_one = spare();
+        step();
+        assert_eq!(spare(), after_one);
+        assert_eq!(after_one.0, 1);
     }
 }

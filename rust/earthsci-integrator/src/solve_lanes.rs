@@ -3,7 +3,7 @@
 //! for share calls ([`run_lanes`]). What a method does with a result is its
 //! own code ([`LaneRun`]), the code that makes the solve of one lane.
 
-use crate::lanes::{shared_call_fault, CellLanes, LaneColumn, Request};
+use crate::lanes::{emptied, shared_call_fault, CellLanes, LaneColumn, Request};
 use std::sync::Arc;
 
 /// A solve's evaluations of one of its documents: per cell of the solve, the
@@ -103,6 +103,7 @@ pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], batch: Option<usize>) {
     // the cell.
     let mut posted: Vec<(usize, usize)> = Vec::new();
     let mut waiting: Vec<usize> = Vec::new();
+    let mut memory: Vec<usize> = Vec::new();
     loop {
         let mut ended = true;
         for (doc, groups) in docs.iter_mut().enumerate() {
@@ -120,8 +121,8 @@ pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], batch: Option<usize>) {
                 }
                 ended = false;
                 crate::profile::round(waiting.len());
-                let mut calls: Vec<&Request> =
-                    (posted.iter().map(|&(n, c)| &g.requests[n][c])).collect();
+                let mut calls: Vec<&Request> = emptied(memory);
+                calls.extend(posted.iter().map(|&(n, c)| &g.requests[n][c]));
                 if let (Some(width), Some(&first)) = (batch, calls.first()) {
                     debug_assert!(posted.len() <= width);
                     calls.resize(width, first);
@@ -134,6 +135,7 @@ pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], batch: Option<usize>) {
                         Err(f) => run.fail((!f.alone).then(|| shared_call_fault(R::WHAT, &f.text))),
                     }
                 });
+                memory = emptied(calls);
                 for &j in &waiting {
                     // One that has failed waits for nothing.
                     if runs[j].waits_for() == Some(doc) {

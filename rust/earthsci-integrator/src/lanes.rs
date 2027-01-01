@@ -60,6 +60,8 @@ struct Scratch {
     du: Vec<f64>,
     p: Vec<f64>,
     cells: Vec<i32>,
+    /// The times of a call's lanes.
+    ts: Vec<f64>,
 }
 
 /// The lanes' `u` and `aux`, and per lane whose unchanged elements they hold
@@ -184,6 +186,7 @@ impl LaneDoc {
             du: vec![0.0; self.u_len],
             p: vec![0.0; self.p_of.len()],
             cells: vec![1; d.max(1) * self.lanes.capacity()],
+            ts: Vec::new(),
         })
     }
 
@@ -727,6 +730,24 @@ impl Inputs {
                 && (self.p.iter().zip(&other.p)).all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
+    /// Whether these are, in the sense of [`Self::same`], the [`Inputs::new`]
+    /// of the same arguments.
+    pub(crate) fn are(
+        &self,
+        n: usize,
+        p: impl Fn(usize) -> f64,
+        reads: Option<&Arc<[usize]>>,
+        fs: &earthsci_ast::ForcingSet,
+    ) -> bool {
+        let same = |(k, x): (usize, &f64)| p(k).to_bits() == x.to_bits();
+        self.fs.epoch() == fs.epoch()
+            && self.p.len() == reads.map_or(n, |r| r.len())
+            && match reads {
+                Some(reads) => reads.iter().copied().zip(&self.p).all(same),
+                None => self.p.iter().enumerate().all(same),
+            }
+    }
+
     /// Writes the values into a program's parameters `to`, whose other places
     /// the document does not read and which stay as they are.
     fn write(&self, to: &mut [f64]) {
@@ -803,6 +824,17 @@ enum Target {
         /// The cell's 1-based index on each of the lane sets.
         cell: Vec<i32>,
     },
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        if let Target::Cells { lanes, cell } = &mut self.target {
+            let col = (std::mem::take(&mut self.u), std::mem::take(cell));
+            if let Ok(mut spare) = lanes.spare.lock() {
+                spare.push(col);
+            }
+        }
+    }
 }
 
 impl Target {
@@ -1098,14 +1130,15 @@ impl LaneDoc {
         }
         let cap = self.lanes.capacity();
         let nb = chunk.len();
-        let mut ts = Vec::with_capacity(nb);
         let Scratch {
             ws,
             states,
             du,
             p,
             cells,
+            ts,
         } = s;
+        ts.clear();
         let (states, own) = match kept {
             Some(OwnBuffers { states, own }) => (states, own.as_ref().map(|own| &own.values)),
             None => (states, None),
@@ -1134,10 +1167,10 @@ impl LaneDoc {
         crate::profile::lane_document(&self.label, read, || match own {
             None => {
                 let fs = &chunk[0].inputs.fs;
-                (self.lanes).eval_times_into(u, aux, p, &ts, fs, cells, nb, du, ws)
+                (self.lanes).eval_times_into(u, aux, p, ts, fs, cells, nb, du, ws)
             }
             Some(own) => {
-                (self.lanes).eval_gathered_times_into(u, aux, own, p, &ts, cells, nb, du, ws)
+                (self.lanes).eval_gathered_times_into(u, aux, own, p, ts, cells, nb, du, ws)
             }
         })
         .map_err(|e| ChunkFault {
@@ -1682,6 +1715,9 @@ pub(crate) struct CellLanes {
     /// Per lane block, the whole-domain stride and storage origin of each
     /// lane set's axis.
     axes: Vec<Vec<(usize, i64)>>,
+    /// The columns and cells of the requests that have ended, which later ones
+    /// fill again.
+    spare: Mutex<Vec<(Vec<f64>, Vec<i32>)>>,
     /// The cell's index range on each lane set.
     extents: Vec<(i64, i64)>,
     /// Set once a program has refused lanes at different times.
@@ -2271,6 +2307,7 @@ impl CellLanes {
             gather,
             scatter,
             axes,
+            spare: Mutex::default(),
             extents,
             one_time: std::sync::atomic::AtomicBool::new(false),
             columns: Mutex::default(),
@@ -2303,6 +2340,7 @@ impl CellLanes {
                 gather: self.gather.clone(),
                 scatter: self.scatter.clone(),
                 axes: self.axes.clone(),
+                spare: Mutex::default(),
                 extents: self.extents.clone(),
                 one_time: std::sync::atomic::AtomicBool::new(false),
                 columns: Mutex::default(),
@@ -2402,6 +2440,29 @@ impl CellLanes {
             .sum()
     }
 
+    /// The whole-domain element of `cell` for a slot at the cell origin and its
+    /// lane block. A block's elements follow each other, so its offset is found
+    /// once.
+    fn slots<'a>(&'a self, cell: &'a [i32]) -> impl FnMut(usize, usize) -> usize + 'a {
+        let mut last = (usize::MAX, 0);
+        move |slot, k| {
+            if last.0 != k {
+                last = (k, self.offset(k, cell));
+            }
+            slot + last.1
+        }
+    }
+
+    /// An empty column and a copy of `cell`, for a request.
+    fn column(&self, cell: &[i32]) -> (Vec<f64>, Vec<i32>) {
+        let spare = self.spare.lock().expect("spare columns").pop();
+        let (mut col, mut at) = spare.unwrap_or_default();
+        col.clear();
+        at.clear();
+        at.extend_from_slice(cell);
+        (col, at)
+    }
+
     /// Whether `cell` lies inside every lane set's range.
     pub(crate) fn holds(&self, cell: &[i32]) -> bool {
         cell.len() == self.extents.len()
@@ -2433,16 +2494,13 @@ impl CellLanes {
         t: f64,
         cell: &[i32],
     ) -> Request {
-        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
-        let col: Vec<f64> = self
-            .gather
-            .iter()
-            .map(|&(slot, k)| u[slot + offs[k]])
-            .collect();
+        let mut at = self.slots(cell);
+        let (mut col, cell) = self.column(cell);
+        col.extend(self.gather.iter().map(|&(slot, k)| u[at(slot, k)]));
         Request {
             target: Target::Cells {
                 lanes: Arc::clone(self),
-                cell: cell.to_vec(),
+                cell,
             },
             u: col,
             aux: Vec::new(),
@@ -2457,9 +2515,9 @@ impl CellLanes {
     /// (whole-domain layout): the cell's rows of every written state;
     /// every other element of `du` is left as it was.
     fn scatter(&self, out: &[f64], cell: &[i32], du: &mut [f64]) {
-        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        let mut at = self.slots(cell);
         for &(o, slot, k) in &self.scatter {
-            du[slot + offs[k]] = out[o];
+            du[at(slot, k)] = out[o];
         }
     }
 
@@ -2488,12 +2546,14 @@ impl CellLanes {
 
     /// A request at `cell` whose column is zero.
     pub(crate) fn empty_request(self: &Arc<Self>, inputs: &Arc<Inputs>, cell: &[i32]) -> Request {
+        let (mut col, cell) = self.column(cell);
+        col.resize(self.gather.len(), 0.0);
         Request {
             target: Target::Cells {
                 lanes: Arc::clone(self),
-                cell: cell.to_vec(),
+                cell,
             },
-            u: vec![0.0; self.gather.len()],
+            u: col,
             aux: Vec::new(),
             t: 0.0,
             inputs: Arc::clone(inputs),
@@ -2518,9 +2578,9 @@ impl CellLanes {
     /// Writes `values` ([`Self::scattered`]) of the evaluation at `cell` into
     /// `du` (whole-domain layout).
     pub(crate) fn scatter_values(&self, values: &[f64], cell: &[i32], du: &mut [f64]) {
-        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        let mut at = self.slots(cell);
         for (&v, &(_, slot, k)) in values.iter().zip(&self.scatter) {
-            du[slot + offs[k]] = v;
+            du[at(slot, k)] = v;
         }
     }
 
@@ -2661,19 +2721,23 @@ impl CellLanes {
             while at < end {
                 let n = doc.lanes.capacity().min(end - at);
                 let mut s = doc.scratch(d);
-                // Per lane of the call its request.
+                let first = at;
+                // Per lane of the call its request, where it is not the next.
                 let (done, lanes) = match &mut placing {
                     Some(placing) => {
                         let lanes = placing.call(doc, n);
-                        (placing.run(doc, &mut s, &lanes, d), lanes)
+                        (placing.run(doc, &mut s, &lanes, d), Some(lanes))
                     }
                     None => {
                         let done = doc.call_chunk(&mut s, &reqs[at..at + n], None, n, d);
-                        (done, (at..at + n).map(Some).collect())
+                        (done, None)
                     }
                 };
                 at += n;
-                let served = (lanes.iter().enumerate()).filter_map(|(l, e)| Some((l, (*e)?)));
+                let served = (0..lanes.as_ref().map_or(n, Vec::len)).filter_map(|l| {
+                    let e = lanes.as_ref().map_or(Some(first + l), |lanes| lanes[l]);
+                    Some((l, e?))
+                });
                 match &done {
                     Ok(()) => {
                         served.for_each(|(l, e)| sink(e, Ok((&s.du, doc.lanes.capacity(), l))))
@@ -3571,7 +3635,13 @@ fn serve_kernels(lanes: &mut [&mut NodeLane]) {
     if jobs.is_empty() {
         return;
     }
-    crate::algebraic::relax_lanes(&mut jobs, None);
+    crate::algebraic::relax_lanes(
+        &mut jobs
+            .iter_mut()
+            .map(|j: &mut Box<_>| &mut **j)
+            .collect::<Vec<_>>(),
+        None,
+    );
     for ((l, id, effects), job) in at.into_iter().zip(jobs) {
         let broken = job.broken().map(str::to_string);
         match job.saved() {

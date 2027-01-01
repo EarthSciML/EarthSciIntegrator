@@ -17,7 +17,10 @@ use crate::leaf::{
 };
 use crate::operator::{Call, ColumnVariables, MapOperator, Operator, Structure};
 use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
-use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
+use crate::tape::{
+    Checkpoint, FileCheckpoints, Invocation, LeafPersist, NodeId, Occurrences, Retcode, Tape,
+    TapeRecord,
+};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
@@ -110,31 +113,31 @@ pub fn lockstep_batch(lanes: usize, groups: usize, threads: usize, min: usize) -
 #[derive(Debug, Clone)]
 pub enum SNode {
     Leaf {
-        id: String,
+        id: NodeId,
         idx: usize,
     },
     Map {
-        id: String,
+        id: NodeId,
         idx: usize,
     },
     Sequence {
-        id: String,
+        id: NodeId,
         children: Vec<SNode>,
         increments: Option<SequenceIncrements>,
     },
     Strang {
-        id: String,
+        id: NodeId,
         children: Vec<SNode>,
     },
     Subcycle {
-        id: String,
+        id: NodeId,
         child: Box<SNode>,
         n: usize,
     },
     /// A `subcycle` under `limits` (spec/run-config.md §4.8, D132): the
     /// limits are `Schedule::limits[limits]`.
     AdaptiveSubcycle {
-        id: String,
+        id: NodeId,
         child: Box<SNode>,
         limits: usize,
         /// The number of leading children of its sequence run at each
@@ -149,7 +152,7 @@ pub enum SNode {
     /// against `tolerance`. Without `group` there is one group, the whole
     /// model state, and `sets` is empty.
     GroupedSubcycle {
-        id: String,
+        id: NodeId,
         sets: Arc<[String]>,
         groups: Vec<GroupRun>,
         limits: Option<usize>,
@@ -162,20 +165,20 @@ pub enum SNode {
     /// invocation that contains some `phase + k·period`, over the time since
     /// the end of its previous firing.
     Every {
-        id: String,
+        id: NodeId,
         child: Box<SNode>,
         period: f64,
         phase: f64,
     },
     /// A `solve` node (spec/run-config.md §4.10).
     Solve {
-        id: String,
+        id: NodeId,
         idx: usize,
     },
     /// A `split_explicit` node (spec/run-config.md §4.11, D175): the spec
     /// is `Schedule::splits[idx]`.
     SplitExplicit {
-        id: String,
+        id: NodeId,
         idx: usize,
     },
 }
@@ -1233,7 +1236,7 @@ impl<T: Scalar> Schedule<T> {
     ) -> Result<Self, Error> {
         let mut s = Schedule {
             root: SNode::Map {
-                id: String::new(),
+                id: "".into(),
                 idx: 0,
             },
             leaves: Vec::new(),
@@ -1269,8 +1272,7 @@ impl<T: Scalar> Schedule<T> {
         s.static_patterns.clear();
         s.restrictions.clear();
         s.scale_inputs = ScaleInputs::default();
-        let mut ids = std::collections::HashSet::new();
-        check_ids(&s.root, &mut ids)?;
+        number_nodes(&mut s.root, &mut HashMap::new(), false)?;
         // §6.14 (D262): the spans, by the ids of their sequences' children.
         if !pb.handed.is_empty() {
             let root = &s.root;
@@ -1320,7 +1322,7 @@ impl<T: Scalar> Schedule<T> {
                 )));
             }
         }
-        let id_or = |id: &Option<String>| id.clone().unwrap_or_else(|| path.to_string());
+        let id_or = |id: &Option<String>| NodeId::from(id.as_deref().unwrap_or(path));
         Ok(match node {
             Node::Leaf(l) => {
                 let id = id_or(&l.id);
@@ -1457,7 +1459,7 @@ impl<T: Scalar> Schedule<T> {
                     .then(|| crate::algebraic::SolveTeam::of(&ops, &info.dofs))
                     .flatten();
                 self.solves.push(SolveSpec {
-                    id: id.clone(),
+                    id: id.to_string(),
                     ops,
                     initial,
                     pnames: Arc::clone(&self.pnames),
@@ -1507,7 +1509,7 @@ impl<T: Scalar> Schedule<T> {
                     _ => m.writes(),
                 };
                 self.maps.push(MapSpec {
-                    id: id.clone(),
+                    id: id.to_string(),
                     writes,
                     op: m,
                     bind: BindKind::Node,
@@ -1918,7 +1920,7 @@ impl<T: Scalar> Schedule<T> {
             },
         );
         Ok(SNode::GroupedSubcycle {
-            id: id.to_string(),
+            id: id.into(),
             sets: Arc::from(sets),
             groups,
             limits,
@@ -2155,6 +2157,10 @@ impl SNode {
 
     /// The node's id.
     pub fn id(&self) -> &str {
+        self.node_id()
+    }
+
+    fn node_id(&self) -> &NodeId {
         match self {
             SNode::Leaf { id, .. }
             | SNode::Map { id, .. }
@@ -2170,28 +2176,38 @@ impl SNode {
     }
 }
 
-fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<(), Error> {
-    let (id, kids): (&String, Vec<&SNode>) = match n {
+/// Gives each node its number, and refuses an id that two nodes have. The
+/// copies of one child that a grouped subcycle runs (`copy`: a second one or
+/// later) have its ids and its numbers.
+fn number_nodes(n: &mut SNode, ids: &mut HashMap<String, NodeId>, copy: bool) -> Result<(), Error> {
+    let (id, kids): (&mut NodeId, Vec<(&mut SNode, bool)>) = match n {
         SNode::Leaf { id, .. }
         | SNode::Map { id, .. }
         | SNode::Solve { id, .. }
         | SNode::SplitExplicit { id, .. } => (id, vec![]),
         SNode::Sequence { id, children, .. } | SNode::Strang { id, children } => {
-            (id, children.iter().collect())
+            (id, children.iter_mut().map(|c| (c, copy)).collect())
         }
         SNode::Subcycle { id, child, .. }
         | SNode::AdaptiveSubcycle { id, child, .. }
-        | SNode::Every { id, child, .. } => (id, vec![child.as_ref()]),
-        // The groups' children are copies of one child, with its ids.
+        | SNode::Every { id, child, .. } => (id, vec![(child.as_mut(), copy)]),
         SNode::GroupedSubcycle { id, groups, .. } => {
-            (id, groups.iter().take(1).map(|g| &g.child).collect())
+            let children = groups.iter_mut().map(|g| &mut g.child);
+            let kids = children.enumerate().map(|(k, c)| (c, copy || k > 0));
+            (id, kids.collect())
         }
     };
-    if !seen.insert(id.clone()) {
-        return Err(Error::Config(format!("duplicate node id {id:?}")));
-    }
-    for k in kids {
-        check_ids(k, seen)?;
+    *id = match ids.get(&**id) {
+        Some(of) if copy => of.clone(),
+        Some(_) => return Err(Error::Config(format!("duplicate node id {:?}", &**id))),
+        None => {
+            let id = id.numbered(ids.len());
+            ids.insert(id.to_string(), id.clone());
+            id
+        }
+    };
+    for (kid, copy) in kids {
+        number_nodes(kid, ids, copy)?;
     }
     Ok(())
 }
@@ -4162,7 +4178,7 @@ struct GroupDone<T> {
     /// The persistent state of the group's leaves in [`GroupRun::leaves`] order.
     persist: Vec<LeafPersist>,
     tape: Vec<TapeRecord>,
-    occ: HashMap<String, usize>,
+    occ: Occurrences,
     rhs_calls: u64,
     integral: f64,
     invocation_failure: Option<InvocationFailure>,
@@ -4274,7 +4290,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             sample: None,
             rhs_calls: 0,
             integral: 0.0,
-            occ: HashMap::new(),
+            occ: Occurrences::new(),
             tight_newton: self.tight_newton,
             every_last: self.every_last.clone(),
             t_start: self.t_start,
@@ -4337,7 +4353,7 @@ struct Exec<'a, 's, T: Scalar> {
     persist: &'a mut [LeafPersist],
     /// The schedule index of the first entry when a node lane holds a group slice.
     persist_start: usize,
-    replay: Option<&'a HashMap<&'a str, &'a TapeRecord>>,
+    replay: Option<&'a HashMap<&'a Invocation, &'a TapeRecord>>,
     tape_out: Vec<TapeRecord>,
     adj: Option<Vec<CompactAdjRecord<T>>>,
     /// Output times strictly inside this macro step, for a root leaf.
@@ -4351,7 +4367,7 @@ struct Exec<'a, 's, T: Scalar> {
     rhs_calls: u64,
     /// The integral term's increment over this macro step (D26).
     integral: f64,
-    occ: HashMap<String, usize>,
+    occ: Occurrences,
     invocation_failure: Option<InvocationFailure>,
     /// Converge implicit stages to roundoff (spec/adjoint.md §7.2).
     tight_newton: bool,
@@ -4367,43 +4383,32 @@ struct Exec<'a, 's, T: Scalar> {
     stop: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
 }
 
-/// A run error's invocation path and local group occurrence. Its byte range
+/// A run error's invocation, as its group counts it. Its byte range
 /// identifies the path without touching other paths in the diagnostics.
 struct InvocationFailure {
-    id: String,
-    occurrence: usize,
+    of: Invocation,
     path: std::ops::Range<usize>,
 }
 
 impl InvocationFailure {
-    fn new(
-        id: &str,
-        occurrence: usize,
-        path: &str,
-        mut before: String,
-        after: &str,
-    ) -> (Error, Self) {
+    fn new(of: &Invocation, mut before: String, after: &str) -> (Error, Self) {
         let start = before.len();
-        before.push_str(path);
+        before.push_str(&of.to_string());
         let end = before.len();
         before.push_str(after);
         (
             Error::Run(before),
             Self {
-                id: id.to_owned(),
-                occurrence,
+                of: of.clone(),
                 path: start..end,
             },
         )
     }
 
-    fn renumber(self, error: &mut Error, macro_index: usize, base: &HashMap<String, usize>) {
+    fn renumber(mut self, error: &mut Error, before: &Occurrences) {
         if let Error::Run(message) = error {
-            let occurrence = self.occurrence + base.get(&self.id).copied().unwrap_or_default();
-            message.replace_range(
-                self.path,
-                &invocation_path(macro_index, &self.id, occurrence),
-            );
+            self.of.after(before);
+            message.replace_range(self.path, &self.of.to_string());
         }
     }
 }
@@ -4530,56 +4535,6 @@ pub fn first_pair_size(a: f64, h: f64, hmax: f64) -> f64 {
     }
 }
 
-/// A record a group made with occurrence numbers from 0 (`local`, its
-/// counts) gets the occurrence it has when the groups run one after
-/// another: the count `base` the groups before it reached, plus its own.
-fn renumber_path(
-    r: &mut TapeRecord,
-    macro_index: usize,
-    local: &HashMap<String, usize>,
-    base: &HashMap<String, usize>,
-) {
-    let path = match r {
-        TapeRecord::Leaf { path, .. }
-        | TapeRecord::Subcycle { path, .. }
-        | TapeRecord::Map { path, .. }
-        | TapeRecord::Macro { path, .. }
-        | TapeRecord::Solve { path, .. } => path,
-    };
-    let prefix = format!("{macro_index}/");
-    let Some(rest) = path.strip_prefix(&prefix) else {
-        return;
-    };
-    let (id, k) = if local.contains_key(rest) {
-        (rest.to_string(), 0)
-    } else {
-        match rest.rsplit_once('#') {
-            Some((id, k)) if local.contains_key(id) => match k.parse::<usize>() {
-                Ok(k) => (id.to_string(), k),
-                Err(_) => return,
-            },
-            _ => return,
-        }
-    };
-    let b = base.get(&id).copied().unwrap_or(0);
-    *path = invocation_path(macro_index, &id, b + k);
-}
-
-/// Whether `path` is an [`invocation_path`] of the node `id`.
-fn names_leaf(path: &str, id: &str) -> bool {
-    path.split_once('/')
-        .and_then(|(_, rest)| rest.strip_prefix(id))
-        .is_some_and(|k| k.is_empty() || k.starts_with('#'))
-}
-
-fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
-    if occurrence == 0 {
-        format!("{macro_index}/{id}")
-    } else {
-        format!("{macro_index}/{id}#{occurrence}")
-    }
-}
-
 impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn group_done(
         self,
@@ -4612,16 +4567,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> R {
         let s = &self.sched.solves[idx];
         let initial = self.solve_initial(&s.info.dofs, &s.initial);
+        let warm_start;
         let warm = if s.warm_initial {
             Cow::Borrowed(initial.as_ref())
         } else {
-            Cow::Owned(
-                s.info
-                    .dofs
-                    .iter()
-                    .map(|&j| u[j].to_f64())
-                    .collect::<Vec<_>>(),
-            )
+            warm_start = s
+                .entries
+                .start_values(s.info.dofs.iter().map(|&j| u[j].to_f64()));
+            Cow::Borrowed(&warm_start[..])
         };
         // D217: on the run's threads, outside any cell
         // scope of a subcycle's group.
@@ -4719,7 +4672,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let mut started = self.start_solve(idx, u, t0, p);
         if let Some(job) = started.job() {
             let batch = (!compact).then(|| self.solve_cells(idx));
-            crate::algebraic::relax_lanes(&mut [&mut *job], batch);
+            crate::algebraic::relax_lanes(&mut [job], batch);
             if let Some(e) = job.broken() {
                 return Err(Error::Run(e.to_string()));
             }
@@ -4733,25 +4686,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         cells.expect("checked by solve_shares_calls").0.n_cells()
     }
 
-    fn path(&mut self, id: &str) -> String {
-        let occurrence = self.occ.entry(id.to_string()).or_insert(0);
-        let path = invocation_path(self.macro_index, id, *occurrence);
-        *occurrence += 1;
-        path
+    /// A new invocation of the node.
+    fn path(&mut self, id: &NodeId) -> Invocation {
+        Invocation::of_node(self.macro_index, id, self.occ.count(id))
     }
 
-    fn invocation_error(&mut self, id: &str, path: &str, before: String, after: &str) -> Error {
-        let occurrence = self.occ[id] - 1;
-        let (error, invocation_failure) =
-            InvocationFailure::new(id, occurrence, path, before, after);
+    fn invocation_error(&mut self, path: &Invocation, before: String, after: &str) -> Error {
+        let (error, invocation_failure) = InvocationFailure::new(path, before, after);
         if self.stop.is_some() {
             self.invocation_failure = Some(invocation_failure);
         }
         error
     }
 
-    fn recorded(&self, path: &str) -> Result<Option<&'a TapeRecord>, Error> {
-        let replay: Option<&'a HashMap<&'a str, &'a TapeRecord>> = self.replay;
+    fn recorded(&self, path: &Invocation) -> Result<Option<&'a TapeRecord>, Error> {
+        let replay: Option<&'a HashMap<&'a Invocation, &'a TapeRecord>> = self.replay;
         match replay {
             None => Ok(None),
             Some(ix) => ix
@@ -4766,7 +4715,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// invocation's, with the same number of substeps `n` (spec/tape.md §3).
     fn check_subcycle(
         &self,
-        path: &str,
+        path: &Invocation,
         t0: f64,
         delta: f64,
         n: usize,
@@ -5495,16 +5444,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // The group's invocation paths continue each id's occurrences
             // from the groups before it (spec/tape.md §1).
             for mut r in d.tape {
-                renumber_path(&mut r, self.macro_index, &d.occ, &self.occ);
+                r.path_mut().after(&self.occ);
                 self.tape_out.push(r);
             }
             let mut n = d.n;
             if let (Some(failure), Err(error)) = (d.invocation_failure, &mut n) {
-                failure.renumber(error, self.macro_index, &self.occ);
+                failure.renumber(error, &self.occ);
             }
-            for (id, k) in d.occ {
-                *self.occ.entry(id).or_insert(0) += k;
-            }
+            self.occ.add(&d.occ);
             self.rhs_calls += d.rhs_calls;
             debug_assert!(d.integral == 0.0, "no group has an integrand");
             counts.push(n?);
@@ -5526,7 +5473,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn leaf_record(
         &mut self,
         idx: usize,
-        path: String,
+        path: Invocation,
         t0: f64,
         delta: f64,
         out: &crate::leaf::LeafOutcome<T>,
@@ -5571,7 +5518,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .filter_map(|o| o.fault().map(|f| format!("; operator {}: {f}", o.name())))
                 .collect();
             return Err(self.invocation_error(
-                &leaf.id,
                 &path,
                 format!(
                     "leaf {} ({}) returned {:?} at ",
@@ -5858,6 +5804,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 let s = &self.sched.solves[*idx];
                 let params = increment_params.unwrap_or(&self.p);
+                let solved;
                 let (z, last_pass) = match self.recorded(&path)? {
                     // Replay: the recorded converged unknowns, bit for bit, on
                     // the replay for the reverse pass; at perturbed inputs the
@@ -5905,7 +5852,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         } else {
                             z.clone()
                         };
-                        (z, last_pass.clone())
+                        (Cow::Owned(z), last_pass.clone())
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
@@ -5933,16 +5880,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 started,
                             )
                         });
-                        let o = o?;
+                        solved = o?;
+                        let o = &*solved;
                         if !o.ok {
                             return Err(self.invocation_error(
-                                id,
                                 &path,
                                 format!("solve node {id} ("),
                                 &format!(") did not converge at t = {t0} (SolveFailure)"),
                             ));
                         }
-                        let active = crate::algebraic::active_sets(&s.info, &o);
+                        let active = crate::algebraic::active_sets(&s.info, o);
                         // Each target's values at the elements the node
                         // writes (spec/tape.md §2): its group's.
                         let mut last_pass = Vec::new();
@@ -5950,7 +5897,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             for &(e, _) in pairs {
                                 last_pass.push(o.last_pass_at(k, e).ok_or_else(|| {
                                     self.invocation_error(
-                                        id,
                                         &path,
                                         format!("solve node {id} ("),
                                         "): the relax last_pass values are shorter than its targets",
@@ -5968,7 +5914,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             active,
                             last_pass: last_pass.clone(),
                         });
-                        (o.z, last_pass)
+                        (Cow::Borrowed(&o.z[..]), last_pass)
                     }
                 };
                 if self.replay.is_some() {
@@ -5983,7 +5929,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             path: path.clone(),
                             t: t0,
                             dt: delta,
-                            z: z.clone(),
+                            z: z.to_vec(),
                             iterations: *iterations,
                             recover: recover.clone(),
                             active: active.clone(),
@@ -5991,7 +5937,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         });
                     }
                 }
-                for (&j, &v) in s.info.dofs.iter().zip(&z) {
+                for (&j, &v) in s.info.dofs.iter().zip(&*z) {
                     u[j] = T::from_f64(v);
                 }
                 // D221: each `last_pass` target from its observed at the
@@ -5999,7 +5945,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let targets = || s.last_pass.iter().flat_map(|(_, pairs)| pairs);
                 if last_pass.len() != targets().count() {
                     return Err(self.invocation_error(
-                        id,
                         &path,
                         format!("solve node {id} ("),
                         "): the relax last_pass values are not one per element of its targets",
@@ -6030,13 +5975,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 phase,
             } => {
                 if next_firing(*period, *phase, t0) < t1 {
-                    let a = self.every_last.get(id).copied().unwrap_or(self.t_start);
+                    let a = self
+                        .every_last
+                        .get(id.as_str())
+                        .copied()
+                        .unwrap_or(self.t_start);
                     let min_map_time = self.min_map_time;
                     self.min_map_time = min_map_time.max(t0);
                     let result = self.exec(child, u, a, t1, false);
                     self.min_map_time = min_map_time;
                     result?;
-                    self.every_last.insert(id.clone(), t1);
+                    self.every_last.insert(id.to_string(), t1);
                 }
             }
             SNode::AdaptiveSubcycle {
@@ -6085,12 +6034,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 // The next leading node, a solve or a map,
                                 // carries the exact boundary, including when
                                 // t + dt would round to another value.
-                                let id = children[0].id();
-                                let next = invocation_path(
-                                    self.macro_index,
-                                    id,
-                                    self.occ.get(id).copied().unwrap_or(0) + 1,
-                                );
+                                let id = children[0].node_id();
+                                let next =
+                                    Invocation::of_node(self.macro_index, id, self.occ.of(id) + 1);
                                 match self.recorded(&next)? {
                                     Some(TapeRecord::Solve { t, .. } | TapeRecord::Map { t, .. })
                                         if a < *t && *t < t1 =>
@@ -6926,7 +6872,7 @@ impl<T: Scalar> RunSpec<T> {
                         ));
                     }
                     if let Some(name) = &f.integrate_in {
-                        if name != id {
+                        if **name != **id {
                             return Err(Error::Config(format!(
                                 "integrate_in {name:?} is not a leaf of the schedule"
                             )));
@@ -7709,7 +7655,7 @@ impl<T: Scalar> RunSpec<T> {
             if let Some(ix) = &index {
                 // Replay is bitwise, so the recorded macro step must be this
                 // config's, bit for bit.
-                match ix.get(k.to_string().as_str()) {
+                match ix.get(&Invocation::macro_step(k)) {
                     Some(TapeRecord::Macro { t, dt, .. }) => {
                         if t.to_bits() != ta.to_bits() || dt.to_bits() != delta.to_bits() {
                             return Err(Error::Run(format!(
@@ -7782,7 +7728,7 @@ impl<T: Scalar> RunSpec<T> {
                     {
                         if !recover.is_empty() {
                             out.recoveries.push(SolveRecovery {
-                                path: path.clone(),
+                                path: path.to_string(),
                                 t: *t,
                                 iterations: *iterations,
                                 recover: recover.clone(),
@@ -7794,7 +7740,7 @@ impl<T: Scalar> RunSpec<T> {
             if history {
                 out.tape.records.extend(mo.records);
                 out.tape.records.push(TapeRecord::Macro {
-                    path: k.to_string(),
+                    path: Invocation::macro_step(k),
                     t: ta,
                     dt: delta,
                     reason: reason.expect("the macro step has a reason").into_owned(),
@@ -7901,7 +7847,7 @@ impl<T: Scalar> RunSpec<T> {
         t0: f64,
         t1: f64,
         delta: f64,
-        replay: Option<&HashMap<&str, &TapeRecord>>,
+        replay: Option<&HashMap<&Invocation, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
@@ -7937,7 +7883,7 @@ impl<T: Scalar> RunSpec<T> {
         t0: f64,
         t1: f64,
         delta: f64,
-        replay: Option<&HashMap<&str, &TapeRecord>>,
+        replay: Option<&HashMap<&Invocation, &TapeRecord>>,
         adj: Option<&mut Vec<CompactAdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
@@ -7967,7 +7913,7 @@ impl<T: Scalar> RunSpec<T> {
         persist: &mut [LeafPersist],
         p: &[f64],
         (t0, t1, delta): (f64, f64, f64),
-        replay: Option<&HashMap<&str, &TapeRecord>>,
+        replay: Option<&HashMap<&Invocation, &TapeRecord>>,
         adj: Option<&mut Vec<CompactAdjRecord<T>>>,
         tight_newton: bool,
         every: Option<&mut HashMap<String, f64>>,
@@ -8087,7 +8033,7 @@ impl<T: Scalar> RunSpec<T> {
             sample: None,
             rhs_calls: 0,
             integral: 0.0,
-            occ: HashMap::new(),
+            occ: Occurrences::new(),
             invocation_failure: None,
             started: None,
             tight_newton: false,
@@ -8144,7 +8090,7 @@ impl<T: Scalar> RunSpec<T> {
         initial: (&[u32], &[Vec<T>]),
         (t0, t1, delta): (f64, f64, f64),
         children: std::ops::Range<usize>,
-        seen: &mut [HashMap<String, usize>],
+        seen: &mut [Occurrences],
     ) -> Result<Vec<MacroOut<T>>, (usize, Error)> {
         assert_eq!(seen.len(), columns.len(), "occurrence counts per column");
         if children.start == 0 && crate::profile::active() {
@@ -8352,7 +8298,7 @@ fn groups_of_columns<T: Scalar>(
         unreachable!("columns_together takes grouped subcycles only");
     };
     let _node = crate::profile::node(id);
-    let paths: Vec<String> = lanes.iter_mut().map(|lane| lane.ex.path(id)).collect();
+    let paths: Vec<Invocation> = lanes.iter_mut().map(|lane| lane.ex.path(id)).collect();
     let _profile = crate::profile::group(id, groups.len());
     let _params = enter_all(lanes);
     // As for one column: the parameters a map has changed get a scope.
@@ -8685,7 +8631,7 @@ mod tests {
                     (&[], &vec![vec![]; size]),
                     (0., 2., 2.),
                     0..spec.schedule.root_children(),
-                    &mut vec![HashMap::new(); size],
+                    &mut vec![Occurrences::new(); size],
                 )
                 .unwrap();
             }
@@ -8851,13 +8797,15 @@ mod tests {
     #[test]
     fn invocation_failure_renumbers_only_its_path() {
         let (mut error, invocation) = InvocationFailure::new(
-            "é",
-            1,
-            "0/é#1",
+            &"0/é#1".parse().unwrap(),
             "0/é#1: failure at ".to_owned(),
             " while evaluating 0/é#10",
         );
-        invocation.renumber(&mut error, 0, &HashMap::from([("é".to_owned(), 4)]));
+        let mut before = Occurrences::new();
+        (0..4).for_each(|_| {
+            before.count(&"é".into());
+        });
+        invocation.renumber(&mut error, &before);
         assert_eq!(
             error,
             Error::Run("0/é#1: failure at 0/é#5 while evaluating 0/é#10".to_owned())

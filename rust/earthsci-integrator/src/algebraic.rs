@@ -240,6 +240,25 @@ pub trait FrozenEval: Send + Sync {
         let _ = (held, x, residual, p, t);
         Err("the frozen documents have no evaluation at a group's elements".into())
     }
+    /// [`values_held`](Self::values_held) into `vals`, whose lists are
+    /// reused whatever they hold, and with `G` into `g`: whether it was
+    /// given. Both contents are unspecified after an error.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    fn values_held_into(
+        &self,
+        held: &HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+        vals: &mut Vec<Vec<f64>>,
+        g: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        let (v, given) = self.values_held(held, x, residual, p, t)?;
+        *vals = v;
+        Ok(given.map(|v| *g = v).is_some())
+    }
     /// The evaluation of a `relax` node's residual (the operator `residual`,
     /// as [`crate::operator::Operator::as_any`] gives it) and of these
     /// frozen observeds at some of the cells of the index sets `sets`
@@ -525,16 +544,26 @@ impl AlgebraicInfo {
 
     /// [`values`](Self::values) with an observed's element read by `obs`.
     fn values_by(&self, p: &[f64], obs: &dyn Fn(&str, usize) -> f64) -> (Vec<f64>, Vec<f64>) {
+        let (mut l, mut h) = (Vec::new(), Vec::new());
+        self.values_into(p, obs, &mut l, &mut h);
+        (l, h)
+    }
+
+    fn values_into(
+        &self,
+        p: &[f64],
+        obs: &dyn Fn(&str, usize) -> f64,
+        l: &mut Vec<f64>,
+        h: &mut Vec<f64>,
+    ) {
         let v = |b: &Option<Bound>, inf: f64| match b {
             None => inf,
             Some(Bound::Const(x)) => *x,
             Some(Bound::Param(i)) => p[*i],
             Some(Bound::Obs(name, e)) => obs(name, *e),
         };
-        (
-            self.lower.iter().map(|b| v(b, f64::NEG_INFINITY)).collect(),
-            self.upper.iter().map(|b| v(b, f64::INFINITY)).collect(),
-        )
+        refill(l, self.lower.iter().map(|b| v(b, f64::NEG_INFINITY)));
+        refill(h, self.upper.iter().map(|b| v(b, f64::INFINITY)));
     }
 
     /// Each unknown's element index in its variable: [`AlgebraicInfo::elems`],
@@ -627,14 +656,16 @@ impl AlgebraicInfo {
     ) -> Result<Vec<f64>, Error> {
         let size = |name: &str| obs.get(name).map(Vec::len);
         let at = |name: &str, e: usize| obs[name][e];
-        self.scale_by(m, p, pnames, &size, &at, id, None)
+        let mut d = Vec::new();
+        self.scale_into(m, p, pnames, &size, &at, id, None, &mut d)?;
+        Ok(d)
     }
 
     /// [`scale`](Self::scale) with an observed's number of elements (`None`
     /// for a name that is no observed) and its elements read by `size` and
-    /// `at`.
+    /// `at`, into `d`.
     #[allow(clippy::too_many_arguments)]
-    fn scale_by(
+    fn scale_into(
         &self,
         m: &SolveMethod,
         p: &[f64],
@@ -643,18 +674,15 @@ impl AlgebraicInfo {
         at: &dyn Fn(&str, usize) -> f64,
         id: &str,
         sources: Option<&ResolvedScales>,
-    ) -> Result<Vec<f64>, Error> {
-        let mut d = vec![1.0; self.dofs.len()];
+        d: &mut Vec<f64>,
+    ) -> Result<(), Error> {
+        d.clear();
+        d.resize(self.dofs.len(), 1.0);
         if m.scale.is_empty() {
-            return Ok(d);
+            return Ok(());
         }
-        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
-        for (i, z) in self.names.iter().enumerate() {
-            first.entry(z.as_str()).or_insert(i);
-        }
-        let elems = self.elems();
         for (z, v) in &m.scale {
-            let Some(&f) = first.get(z.as_str()) else {
+            let Some(f) = self.names.iter().position(|x| x == z) else {
                 continue;
             };
             let count = self.names.iter().filter(|x| *x == z).count();
@@ -672,7 +700,7 @@ impl AlgebraicInfo {
                     )));
                 }
                 for i in f..f + count {
-                    d[i] = value(elems[i]);
+                    d[i] = value(self.elems.as_ref().map_or(i - f, |e| e[i]));
                 }
                 Ok(())
             };
@@ -712,11 +740,11 @@ impl AlgebraicInfo {
             let z = &self.names[bad];
             return Err(Error::Run(format!(
                 "solve node {id}: the scale of {z} element {} is {}, not positive and finite (spec/methods.md §15.1) (SolveFailure)",
-                elems[bad] + 1,
+                self.elems()[bad] + 1,
                 d[bad]
             )));
         }
-        Ok(d)
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     fn resolve_scale(
@@ -1137,9 +1165,14 @@ fn sig(sigma: &[f64], i: usize) -> f64 {
 /// The compressed rows of `M = σI − A`, the rows `held` the identity's
 /// (spec/methods.md §15.3, D136): per row, its pattern (the columns of its
 /// entries and its diagonal, ascending) and values.
-fn csr(a: &Entries, sigma: &[f64], held: &[bool], n: usize) -> (Vec<Vec<usize>>, Vec<Vec<f64>>) {
+fn csr(
+    a: &[((usize, usize), f64)],
+    sigma: &[f64],
+    held: &[bool],
+    n: usize,
+) -> (Vec<Vec<usize>>, Vec<Vec<f64>>) {
     let mut cols: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    for &(r, c) in a.keys() {
+    for &((r, c), _) in a {
         if !held[r] && c != r {
             cols[r].push(c);
         }
@@ -1148,7 +1181,7 @@ fn csr(a: &Entries, sigma: &[f64], held: &[bool], n: usize) -> (Vec<Vec<usize>>,
         c.sort_unstable();
     }
     let mut vals: Vec<Vec<f64>> = cols.iter().map(|c| vec![0.0; c.len()]).collect();
-    for (&(r, c), &v) in a {
+    for &((r, c), v) in a {
         if held[r] {
             continue;
         }
@@ -1238,7 +1271,7 @@ fn ilu0_solve(cols: &[Vec<usize>], vals: &[Vec<f64>], v: &[f64]) -> Vec<f64> {
 /// restarted right-preconditioned GMRES (spec/methods.md §15.3, D136), to
 /// `eta ‖original_rhs‖₂`. `None` when the ILU(0) preconditioner meets a zero pivot.
 fn gmres(
-    a: &Entries,
+    a: &[((usize, usize), f64)],
     sigma: &[f64],
     held: &[bool],
     b: &[f64],
@@ -1433,7 +1466,9 @@ fn shift_of(m: &Value) -> Result<Option<f64>, Error> {
 /// largest `|R̃_i| / (u_i − l_i)` over its DOFs with a finite, nonempty box,
 /// or its largest `|R̃_i|` when the relative maximum is zero or absent.
 /// With LU and a zero relative maximum, defer the absolute shift until
-/// factorization fails or backtracking rejects the unshifted step.
+/// factorization fails or backtracking rejects the unshifted step. The
+/// shift goes into `sigma`, the deferred one per block into `fallback`.
+#[allow(clippy::too_many_arguments)]
 fn shift_sigma(
     c: f64,
     rr: &[f64],
@@ -1441,9 +1476,12 @@ fn shift_sigma(
     h: &[f64],
     bl: &Blocks<'_>,
     direct: bool,
-) -> (Vec<f64>, Vec<f64>) {
-    let mut sigma = vec![0.0; rr.len()];
-    let mut fallback = Vec::new();
+    sigma: &mut Vec<f64>,
+    fallback: &mut Vec<f64>,
+) {
+    sigma.clear();
+    sigma.resize(rr.len(), 0.0);
+    fallback.clear();
     for (k, blk) in bl.blocks.iter().enumerate() {
         let mut rel = f64::NEG_INFINITY;
         let mut abs = 0.0f64;
@@ -1464,7 +1502,6 @@ fn shift_sigma(
             sigma[i] = mu;
         }
     }
-    (sigma, fallback)
 }
 
 impl SolveMethod {
@@ -1711,7 +1748,7 @@ fn count(k: usize) {
 }
 
 /// The outcome of a solve.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SolveOutcome {
     pub z: Vec<f64>,
     pub ok: bool,
@@ -1768,7 +1805,7 @@ pub(crate) struct InPlace<'a, T: Scalar> {
     /// Where the residual operators' output is taken from.
     outputs: &'a OutputPool<T>,
     dofs: &'a [usize],
-    start: Vec<T>,
+    start: std::cell::Cell<Vec<T>>,
     /// Trial positions for the frozen reader, built only if it needs them.
     trial_positions: std::cell::OnceCell<HashMap<usize, usize>>,
 }
@@ -1776,12 +1813,13 @@ pub(crate) struct InPlace<'a, T: Scalar> {
 impl<'a, T: Scalar> InPlace<'a, T> {
     /// The state `model`, whose elements `dofs` a solve will write.
     pub(crate) fn new(model: &'a mut [T], dofs: &'a [usize], outputs: &'a OutputPool<T>) -> Self {
-        let start = dofs.iter().map(|&d| model[d]).collect();
+        let mut start = outputs.starts.take();
+        refill(&mut start, dofs.iter().map(|&d| model[d]));
         InPlace {
             model: std::cell::RefCell::new(model),
             outputs,
             dofs,
-            start,
+            start: start.into(),
             trial_positions: std::cell::OnceCell::new(),
         }
     }
@@ -1789,9 +1827,11 @@ impl<'a, T: Scalar> InPlace<'a, T> {
     /// Writes the start values back at the unknowns.
     pub(crate) fn restore(&self) {
         let mut model = self.model.borrow_mut();
-        for (&d, &v) in self.dofs.iter().zip(&self.start) {
+        let start = self.start.take();
+        for (&d, &v) in self.dofs.iter().zip(&start) {
             model[d] = v;
         }
+        self.outputs.starts.give(start);
     }
 }
 
@@ -1856,7 +1896,236 @@ pub struct SolveEntries {
     parts: Mutex<HashMap<(usize, usize), PartEntries>>,
     /// The blocks of the node's `relax` method.
     relax_blocks: OnceLock<RelaxBlocks>,
+    /// Those of its method when it is another.
+    direct_blocks: OnceLock<DirectBlocks>,
     relax_slots: Mutex<Option<KeptRelaxSlots>>,
+    /// The Jacobians no solve holds, refilled by the next that forms one.
+    jacobians: Arc<Spare<JacobianEntries>>,
+    /// The frozen observeds' lists no solve holds ([`Values`]).
+    values: Arc<SpareLists>,
+    /// What the solves under way work in ([`Lent`]).
+    starts: Arc<Spare<Vec<f64>>>,
+    bounds: Arc<Spare<BoxScale>>,
+    evals: Arc<Spare<Evals>>,
+    runs: Arc<Spare<Box<RelaxRun>>>,
+    newton: Arc<Spare<Box<NewtonWork>>>,
+    outcomes: Arc<Spare<SolveOutcome>>,
+}
+
+/// Buffers a node's solves have let go of, which its next solves take: as
+/// many as were ever in use at once.
+pub(crate) struct Spare<B>(Mutex<Vec<B>>);
+
+impl<B> Default for Spare<B> {
+    fn default() -> Self {
+        Spare(Mutex::default())
+    }
+}
+
+impl<B: Default> Spare<B> {
+    fn take(&self) -> B {
+        let spare = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        spare.unwrap_or_default()
+    }
+
+    fn give(&self, buffer: B) {
+        let mut spare = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(buffer);
+    }
+}
+
+/// What a solve fills again each time and a node keeps between solves.
+pub(crate) trait Refilled: Default {
+    /// Lets go of what it shares with others, before it is kept.
+    fn let_go(&mut self) {}
+}
+
+impl<T> Refilled for Vec<T> {}
+impl Refilled for BoxScale {}
+impl Refilled for SolveOutcome {}
+
+/// A node's spare `B` while a solve has it, as the solve before left it. It
+/// goes back when it is dropped, so on every way out of a solve, a failure's
+/// too. Without a node it is a new one.
+pub(crate) struct Lent<B: Refilled> {
+    /// `None` only while it is dropped.
+    of: Option<B>,
+    home: Option<Arc<Spare<B>>>,
+}
+
+impl<B: Refilled> Lent<B> {
+    pub(crate) fn of(home: Option<&Arc<Spare<B>>>) -> Self {
+        Lent {
+            of: Some(home.map(|h| h.take()).unwrap_or_default()),
+            home: home.cloned(),
+        }
+    }
+
+    /// Takes it from the node for good.
+    fn keep(mut self) -> B {
+        self.of.take().expect("held until it is dropped")
+    }
+}
+
+impl<B: Refilled> std::ops::Deref for Lent<B> {
+    type Target = B;
+    fn deref(&self) -> &B {
+        self.of.as_ref().expect("held until it is dropped")
+    }
+}
+
+impl<B: Refilled> std::ops::DerefMut for Lent<B> {
+    fn deref_mut(&mut self) -> &mut B {
+        self.of.as_mut().expect("held until it is dropped")
+    }
+}
+
+impl<B: Refilled + Clone> Clone for Lent<B> {
+    fn clone(&self) -> Self {
+        Lent {
+            of: self.of.clone(),
+            home: self.home.clone(),
+        }
+    }
+}
+
+impl<B: Refilled> Drop for Lent<B> {
+    fn drop(&mut self) {
+        if let (Some(mut of), Some(home)) = (self.of.take(), self.home.take()) {
+            of.let_go();
+            home.give(of);
+        }
+    }
+}
+
+/// Fills `v` with `values`, in the memory it has when that is enough.
+pub(crate) fn refill<T>(v: &mut Vec<T>, values: impl IntoIterator<Item = T>) {
+    v.clear();
+    v.extend(values);
+}
+
+/// [`refill`] of several vectors, each in its own memory.
+fn refill_each<'a, T: Clone + 'a>(
+    v: &mut Vec<Vec<T>>,
+    values: impl ExactSizeIterator<Item = &'a Vec<T>>,
+) {
+    v.resize_with(values.len(), Vec::new);
+    for (kept, value) in v.iter_mut().zip(values) {
+        kept.clone_from(value);
+    }
+}
+
+/// A Jacobian's entries in the order of their keys, `(row, column)`, each
+/// key once.
+type EntryList = Vec<((usize, usize), f64)>;
+
+/// The buffers of a solve's Jacobian. An evaluation hands the entries over
+/// in the operators' order, one key several times where several terms or
+/// operators meet; where each belongs in the sorted list is kept, and found
+/// anew only when the keys handed over are others.
+#[derive(Default)]
+struct JacobianEntries {
+    /// The entries as handed over.
+    terms: EntryList,
+    /// The keys `slots` was found for.
+    keys: Vec<(usize, usize)>,
+    /// Each term's place among the sorted keys.
+    slots: Vec<usize>,
+    /// The terms by key, which finds `slots`.
+    order: Vec<usize>,
+    sorted: EntryList,
+}
+
+impl JacobianEntries {
+    /// Sums `terms` by key into `sorted`, each sum from zero in the order
+    /// handed over.
+    fn sum(&mut self) {
+        let JacobianEntries {
+            terms,
+            keys,
+            slots,
+            order,
+            sorted,
+        } = self;
+        let same = keys.len() == terms.len() && keys.iter().zip(&*terms).all(|(k, e)| *k == e.0);
+        if !same {
+            keys.clear();
+            keys.extend(terms.iter().map(|e| e.0));
+            order.clear();
+            order.extend(0..keys.len());
+            order.sort_unstable_by_key(|&i| keys[i]);
+            slots.clear();
+            slots.resize(keys.len(), 0);
+            let mut slot = 0;
+            for (n, &i) in order.iter().enumerate() {
+                if n > 0 && keys[order[n - 1]] != keys[i] {
+                    slot += 1;
+                }
+                slots[i] = slot;
+            }
+        }
+        // `order` still holds the kept keys' order.
+        sorted.clear();
+        for &i in &*order {
+            if sorted.len() == slots[i] {
+                sorted.push((keys[i], 0.0));
+            }
+        }
+        for (&slot, &(_, v)) in slots.iter().zip(&*terms) {
+            sorted[slot].1 += v;
+        }
+    }
+}
+
+/// A Jacobian's entries as a solve holds them: its buffers go back to the
+/// node's spare ones when it lets go.
+struct FormedEntries {
+    of: JacobianEntries,
+    home: Option<Arc<Spare<JacobianEntries>>>,
+}
+
+impl FormedEntries {
+    /// No entries, in spare buffers of `node`.
+    fn empty(node: Option<&SolveEntries>) -> Self {
+        let home = node.map(|e| Arc::clone(&e.jacobians));
+        let mut of = home.as_ref().map(|h| h.take()).unwrap_or_default();
+        of.sorted.clear();
+        FormedEntries { of, home }
+    }
+
+    fn listed(
+        node: Option<&SolveEntries>,
+        entries: impl IntoIterator<Item = ((usize, usize), f64)>,
+    ) -> Self {
+        let mut out = Self::empty(node);
+        out.extend(entries);
+        out
+    }
+
+    fn copy(&self, node: Option<&SolveEntries>) -> Self {
+        Self::listed(node, self.iter().copied())
+    }
+}
+
+impl std::ops::Deref for FormedEntries {
+    type Target = EntryList;
+    fn deref(&self) -> &EntryList {
+        &self.of.sorted
+    }
+}
+
+impl std::ops::DerefMut for FormedEntries {
+    fn deref_mut(&mut self) -> &mut EntryList {
+        &mut self.of.sorted
+    }
+}
+
+impl Drop for FormedEntries {
+    fn drop(&mut self) {
+        if let Some(home) = self.home.take() {
+            home.give(std::mem::take(&mut self.of));
+        }
+    }
 }
 
 /// The blocks of a `relax` method and where each unknown lies in them
@@ -1867,6 +2136,19 @@ struct RelaxBlocks {
     of: Vec<(usize, usize)>,
     elems: Vec<usize>,
     sizes: BTreeMap<String, usize>,
+}
+
+/// What [`RelaxBlocks`] is, of a method that solves linear systems: it
+/// depends on two of the method's options beside the plan.
+struct DirectBlocks {
+    /// The method's `block` and `per_block`.
+    options: (bool, bool),
+    /// The one block of every unknown, where the plan's are not used.
+    one: Option<[Vec<usize>; 1]>,
+    of: Vec<(usize, usize)>,
+    elems: Vec<usize>,
+    sizes: BTreeMap<String, usize>,
+    independent: bool,
 }
 
 /// The [`RelaxSlots`] of the last `relax` method, group cells and sizes of
@@ -1889,6 +2171,13 @@ struct CachedSliceBuckets {
 }
 
 impl SolveEntries {
+    /// `values` as a solve's initial guess, in the memory of one before.
+    pub(crate) fn start_values(&self, values: impl Iterator<Item = f64>) -> Lent<Vec<f64>> {
+        let mut out = Lent::of(Some(&self.starts));
+        refill(&mut out, values);
+        out
+    }
+
     /// Empty selections for `n` operators.
     pub fn new(n: usize) -> Self {
         SolveEntries {
@@ -1897,7 +2186,16 @@ impl SolveEntries {
             scales: None,
             group_slices: Mutex::default(),
             relax_blocks: OnceLock::new(),
+            direct_blocks: OnceLock::new(),
             relax_slots: Mutex::default(),
+            jacobians: Arc::default(),
+            values: Arc::default(),
+            starts: Arc::default(),
+            bounds: Arc::default(),
+            evals: Arc::default(),
+            runs: Arc::default(),
+            newton: Arc::default(),
+            outcomes: Arc::default(),
         }
     }
 
@@ -1975,7 +2273,7 @@ impl SolveEntries {
 }
 
 /// Each operator's entries among `dofs`, through the kept `selections` when
-/// there are, added into `a`.
+/// there are, handed to `add` in the operators' order.
 fn add_entries<T: Scalar>(
     ops: &[Arc<dyn Operator<T>>],
     selections: Option<&[crate::operator::EntrySelection]>,
@@ -1983,12 +2281,10 @@ fn add_entries<T: Scalar>(
     x: &[T],
     p: &[f64],
     t: f64,
-    a: &mut Entries,
+    mut add: impl FnMut((usize, usize), f64),
 ) {
     for (k, op) in ops.iter().enumerate() {
-        let mut add = |r, c, v: T| {
-            *a.entry((r, c)).or_insert(0.0) += v.to_f64();
-        };
+        let mut add = |r, c, v: T| add((r, c), v.to_f64());
         match selections.and_then(|e| e.get(k)) {
             Some(selection) => op.jac_entries_in(dofs, selection, x, p, t, &mut add),
             None => op.jac_entries(dofs, x, p, t, &mut add),
@@ -2186,11 +2482,17 @@ impl<T: Scalar> SolveResidual<'_, T> {
 
     /// `G(z)` (§15.1).
     pub fn g(&self, z: &[f64], p: &[f64]) -> Vec<f64> {
+        let mut g = Vec::new();
+        self.g_into(z, p, &mut g);
+        g
+    }
+
+    fn g_into(&self, z: &[f64], p: &[f64], g: &mut Vec<f64>) {
         if let (SolveState::InPlace(at), None) = (&self.u, self.team) {
             // The operators add into their rows, and only the unknowns' are
             // read: only those need start at zero.
             return self.at_state(z, |x| {
-                let mut out = at.outputs.take();
+                let mut out = at.outputs.outputs.take();
                 out.resize(x.len(), T::zero());
                 for &d in self.dofs {
                     out[d] = T::zero();
@@ -2198,16 +2500,16 @@ impl<T: Scalar> SolveResidual<'_, T> {
                 for op in self.ops {
                     op.rhs(&mut out, x, p, self.t);
                 }
-                let g = self.dofs.iter().map(|&d| out[d].to_f64()).collect();
-                at.outputs.give(out);
-                g
+                refill(g, self.dofs.iter().map(|&d| out[d].to_f64()));
+                at.outputs.outputs.give(out);
             });
         }
         let x = self.state(z);
         if let Some(team) = self.team {
             let (ops, t) = (self.ops, self.t);
             // D217: each part's elements from an evaluation at its cells.
-            let mut g = vec![0.0; z.len()];
+            g.clear();
+            g.resize(z.len(), 0.0);
             for (pos, vals) in team.run(|_, _, dofs| {
                 let mut out = vec![T::zero(); x.len()];
                 for op in ops {
@@ -2219,13 +2521,13 @@ impl<T: Scalar> SolveResidual<'_, T> {
                     g[i] = v;
                 }
             }
-            return g;
+            return;
         }
         let mut out = vec![T::zero(); x.len()];
         for op in self.ops {
             op.rhs(&mut out, &x, p, self.t);
         }
-        self.dofs.iter().map(|&d| out[d].to_f64()).collect()
+        refill(g, self.dofs.iter().map(|&d| out[d].to_f64()));
     }
 
     /// The residual at selected cells, with the same state and output
@@ -2341,16 +2643,27 @@ impl<T: Scalar> SolveResidual<'_, T> {
 
     /// `G_z` over the unknowns, by position (the unknowns' DOFs ascending).
     pub fn gz(&self, z: &[f64], p: &[f64]) -> Entries {
-        self.gz_with_entries(z, p, None)
+        let a = self.gz_with_entries(z, p, None);
+        a.iter().copied().collect()
     }
 
-    fn gz_with_entries(&self, z: &[f64], p: &[f64], entries: Option<&SolveEntries>) -> Entries {
+    fn gz_with_entries(
+        &self,
+        z: &[f64],
+        p: &[f64],
+        entries: Option<&SolveEntries>,
+    ) -> FormedEntries {
         if self.team.is_none() {
-            let mut a = Entries::new();
+            let mut a = FormedEntries::empty(entries);
             let kept = entries.map(|e| &e.whole[..]);
+            let terms = &mut a.of.terms;
+            terms.clear();
             self.at_state(z, |x| {
-                add_entries(self.ops, kept, self.dofs, x, p, self.t, &mut a)
+                add_entries(self.ops, kept, self.dofs, x, p, self.t, |at, v| {
+                    terms.push((at, v))
+                })
             });
+            a.of.sum();
             return a;
         }
         let x = self.state(z);
@@ -2362,12 +2675,14 @@ impl<T: Scalar> SolveResidual<'_, T> {
             for (pos, part) in team.run(|k, _, dofs| {
                 let mut a = Entries::new();
                 let kept = entries.map(|e| e.part(team.threads, k));
-                add_entries(ops, kept.as_deref(), dofs, &x, p, t, &mut a);
+                add_entries(ops, kept.as_deref(), dofs, &x, p, t, |at, v| {
+                    *a.entry(at).or_insert(0.0) += v
+                });
                 a
             }) {
                 a.extend(part.into_iter().map(|((r, c), v)| ((pos[r], pos[c]), v)));
             }
-            return a;
+            return FormedEntries::listed(entries, a);
         }
         unreachable!("evaluated above without a team")
     }
@@ -2411,19 +2726,127 @@ mod breakpoint_tests {
 /// The last whole-domain evaluation of a solve invocation (spec/methods.md
 /// §15.10, D245): the unknowns and parameters it was made at, and what it
 /// gave, `G`, the frozen observeds or both.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct LastEval {
     z: Vec<f64>,
     /// The parameters' version ([`Evals::version`]).
     version: u64,
-    g: Option<Vec<f64>>,
+    /// `G`, when `has_g`; `vals` may hold it instead.
+    g: Vec<f64>,
+    has_g: bool,
     vals: Option<Values>,
+}
+
+impl LastEval {
+    fn g(&self) -> Option<&[f64]> {
+        let of_vals = || self.vals.as_ref()?.g();
+        self.has_g.then_some(&self.g[..]).or_else(of_vals)
+    }
+
+    fn keep_g(&mut self, g: Option<&[f64]>) {
+        self.has_g = g.is_some();
+        refill(&mut self.g, g.into_iter().flatten().copied());
+    }
 }
 
 /// The frozen observeds of one evaluation, shared by all that hold them: a
 /// holder that writes some of them (an evaluation at cells) takes its own
-/// first, so no write reaches another holder.
-type Values = Arc<Vec<Vec<f64>>>;
+/// first, so no write reaches another holder. The lists go back to the
+/// node's spare ones when the last holder lets go.
+#[derive(Clone, Default)]
+struct Values {
+    /// `None` for no observeds.
+    at: Option<Arc<Lists>>,
+    home: Option<Arc<SpareLists>>,
+}
+
+/// What one evaluation gives.
+#[derive(Default)]
+struct Lists {
+    observeds: Vec<Vec<f64>>,
+    /// `G`, when `gives_g`.
+    g: Vec<f64>,
+    gives_g: bool,
+}
+
+type SpareLists = Spare<Arc<Lists>>;
+
+impl Values {
+    /// Values in spare lists of `home`, which `fill` gives their contents.
+    fn filled<E>(
+        home: Option<&Arc<SpareLists>>,
+        fill: impl FnOnce(&mut Lists) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut out = Values {
+            at: None,
+            home: home.cloned(),
+        };
+        let lists = out.own();
+        lists.gives_g = false;
+        fill(lists)?;
+        Ok(out)
+    }
+
+    /// The lists, in spare ones whose contents are unspecified unless this
+    /// is their only holder.
+    fn own(&mut self) -> &mut Lists {
+        if self.at.as_mut().and_then(Arc::get_mut).is_none() {
+            self.at = Some(self.home.as_ref().map(|h| h.take()).unwrap_or_default());
+        }
+        let lists = self.at.as_mut().and_then(Arc::get_mut);
+        lists.expect("no one else holds spare lists")
+    }
+
+    /// The values to write on: a copy of its own when another holds them.
+    fn writable(&mut self) -> &mut Vec<Vec<f64>> {
+        if self.at.as_mut().and_then(Arc::get_mut).is_some() {
+            return &mut self.own().observeds;
+        }
+        let shared = self.clone();
+        let lists = self.own();
+        lists.gives_g = false;
+        lists.observeds.clone_from(&shared);
+        &mut lists.observeds
+    }
+
+    /// `G`, when the evaluation gave it.
+    fn g(&self) -> Option<&[f64]> {
+        let lists = self.at.as_ref().filter(|l| l.gives_g)?;
+        Some(&lists.g)
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<Vec<f64>>> for Values {
+    fn from(observeds: Vec<Vec<f64>>) -> Self {
+        let lists = Lists {
+            observeds,
+            ..Lists::default()
+        };
+        Values {
+            at: Some(Arc::new(lists)),
+            home: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Values {
+    type Target = Vec<Vec<f64>>;
+    fn deref(&self) -> &Vec<Vec<f64>> {
+        static NONE: Vec<Vec<f64>> = Vec::new();
+        self.at.as_ref().map_or(&NONE, |lists| &lists.observeds)
+    }
+}
+
+impl Drop for Values {
+    fn drop(&mut self) {
+        if let (Some(mut lists), Some(home)) = (self.at.take(), self.home.take()) {
+            if Arc::get_mut(&mut lists).is_some() {
+                home.give(lists);
+            }
+        }
+    }
+}
 
 /// A solve invocation's whole-domain evaluations of `G` and of the frozen
 /// observeds (spec/methods.md §15.10, D245): an evaluation at the unknowns
@@ -2432,12 +2855,21 @@ type Values = Arc<Vec<Vec<f64>>>;
 #[derive(Default, Clone)]
 struct Evals {
     last: Option<LastEval>,
+    /// A former `last`, whose memory the next takes.
+    former: Option<LastEval>,
+    /// The memory of an attempt's iterate, of `G` at the solution and of the
+    /// `last_pass` observeds.
+    z: Vec<f64>,
+    g: Vec<f64>,
+    last_pass: Vec<Vec<f64>>,
     /// Counts the changes `recover` made to the invocation's parameters
     /// (§15.7), which nothing else changes while it runs: an evaluation is
     /// at the current parameters exactly when it was made at this version.
     version: u64,
     /// The elements the frozen observeds are held at, in a group.
     held: Option<Arc<HeldElements>>,
+    /// The node's spare lists, for the values of an evaluation.
+    spare: Option<Arc<SpareLists>>,
     slice_buckets: Option<Arc<SliceBuckets>>,
     slice_sums: Vec<(f64, f64)>,
     stage: Stage,
@@ -2449,8 +2881,8 @@ struct Evals {
 struct Stage {
     /// Stop at the attempt's first evaluation after the start's.
     pause: bool,
-    paused: Option<Box<RelaxJob>>,
-    made: Option<(Box<RelaxRun>, RelaxEnd)>,
+    paused: Option<RelaxJob>,
+    made: Option<(Lent<Box<RelaxRun>>, RelaxEnd)>,
 }
 
 impl Clone for Stage {
@@ -2462,22 +2894,24 @@ impl Clone for Stage {
 /// A solve up to the passes of its first attempt, `job`, which
 /// [`relax_lanes`] makes with those of other solves.
 pub(crate) struct SolvePause {
-    evals: Evals,
-    bounds: BoxScale,
+    evals: Lent<Evals>,
+    bounds: Lent<BoxScale>,
     /// Its invariant observeds' values, evaluated once for the invocation.
     invariants: Option<crate::planned::InvariantScope>,
-    job: Box<RelaxJob>,
+    job: RelaxJob,
 }
 
 /// A solve another call has begun ([`start_solve`]).
+// Moved a few times in a solve, where a box is an allocation in each.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SolveStart {
-    Paused(Box<SolvePause>),
+    Paused(SolvePause),
     /// It took no pass, or cannot hand its passes over, and ran to its end.
-    Ended(Box<Result<SolveOutcome, Error>>),
+    Ended(Result<Lent<SolveOutcome>, Error>),
 }
 
 impl SolveStart {
-    pub(crate) fn job(&mut self) -> Option<&mut Box<RelaxJob>> {
+    pub(crate) fn job(&mut self) -> Option<&mut RelaxJob> {
         match self {
             Self::Paused(p) => Some(&mut p.job),
             Self::Ended(_) => None,
@@ -2485,7 +2919,24 @@ impl SolveStart {
     }
 }
 
+impl Refilled for Evals {
+    fn let_go(&mut self) {
+        self.forget();
+        self.version = 0;
+        (self.held, self.spare, self.slice_buckets) = (None, None, None);
+        self.stage = Stage::default();
+    }
+}
+
 impl Evals {
+    /// Forgets the last evaluation.
+    fn forget(&mut self) {
+        if let Some(mut last) = self.last.take() {
+            last.vals = None;
+            self.former = Some(last);
+        }
+    }
+
     fn rel_met(
         &mut self,
         entries: Option<&SolveEntries>,
@@ -2531,35 +2982,41 @@ impl Evals {
 
     /// Records what an evaluation at `z` and the current parameters gave,
     /// beside what the last evaluation gave there.
-    fn keep(&mut self, z: &[f64], g: Option<Vec<f64>>, vals: Option<Values>) {
+    fn keep(&mut self, z: &[f64], g: Option<&[f64]>, vals: Option<Values>) {
         match self.at(z) {
             Some(e) => {
-                if e.g.is_none() {
-                    e.g = g;
+                if !e.has_g {
+                    e.keep_g(g);
                 }
                 if e.vals.is_none() {
                     e.vals = vals;
                 }
             }
             None => {
-                self.last = Some(LastEval {
-                    z: z.to_vec(),
-                    version: self.version,
-                    g,
-                    vals,
-                })
+                let mut e = (self.last.take().or_else(|| self.former.take())).unwrap_or_default();
+                refill(&mut e.z, z.iter().copied());
+                (e.version, e.vals) = (self.version, vals);
+                e.keep_g(g);
+                self.last = Some(e);
             }
         }
     }
 
-    /// `G(z)`.
-    fn g<T: Scalar>(&mut self, r: &SolveResidual<'_, T>, z: &[f64], p: &[f64]) -> Vec<f64> {
-        if let Some(g) = self.at(z).and_then(|e| e.g.clone()) {
-            return g;
+    /// `G(z)`, into `out`.
+    fn g_into<T: Scalar>(
+        &mut self,
+        r: &SolveResidual<'_, T>,
+        z: &[f64],
+        p: &[f64],
+        out: &mut Vec<f64>,
+    ) {
+        if let Some(e) = self.at(z) {
+            if let Some(g) = e.g() {
+                return refill(out, g.iter().copied());
+            }
         }
-        let g = r.g(z, p);
-        self.keep(z, Some(g.clone()), None);
-        g
+        r.g_into(z, p, out);
+        self.keep(z, Some(out), None);
     }
 
     /// The frozen observeds at `z`, with `G` when the frozen residual
@@ -2576,29 +3033,44 @@ impl Evals {
         }
         let (v, g) = if let Some(held) = &self.held {
             let residual = one_document(r, f).then_some(r.dofs);
-            r.read_state(z, |x| f.values_held(held, x, residual, p, r.t))?
-        } else if one_document(r, f) {
-            f.values_with_residual(&r.state_f64(z), p, r.t, r.dofs)?
+            let v = Values::filled(self.spare.as_ref(), |v| {
+                let (vals, g) = (&mut v.observeds, &mut v.g);
+                v.gives_g = r.read_state(z, |x| {
+                    f.values_held_into(held, x, residual, p, r.t, vals, g)
+                })?;
+                Ok::<_, String>(())
+            })?;
+            (v, None)
         } else {
-            (f.values(&r.state_f64(z), p, r.t)?, None)
+            let (vals, g) = if one_document(r, f) {
+                f.values_with_residual(&r.state_f64(z), p, r.t, r.dofs)?
+            } else {
+                (f.values(&r.state_f64(z), p, r.t)?, None)
+            };
+            let v = Values::filled(self.spare.as_ref(), |v| {
+                v.observeds.clone_from(&vals);
+                Ok::<_, String>(())
+            })?;
+            (v, g)
         };
-        let v = Arc::new(v);
-        self.keep(z, g, Some(Arc::clone(&v)));
+        self.keep(z, g.as_deref(), Some(v.clone()));
         Ok(v)
     }
 
-    /// The frozen observeds and `G` at `z`: one evaluation of the frozen
-    /// residual document when it gives the residual, else one of each
-    /// document.
+    /// The frozen observeds at `z`, and `G` there into `g`: one evaluation of
+    /// the frozen residual document when it gives the residual, else one of
+    /// each document.
     fn both<T: Scalar>(
         &mut self,
         r: &SolveResidual<'_, T>,
         f: &dyn FrozenEval,
         z: &[f64],
         p: &[f64],
-    ) -> Result<(Values, Vec<f64>), String> {
+        g: &mut Vec<f64>,
+    ) -> Result<Values, String> {
         let v = self.vals(r, f, z, p)?;
-        Ok((v, self.g(r, z, p)))
+        self.g_into(r, z, p, g);
+        Ok(v)
     }
 }
 
@@ -2614,28 +3086,42 @@ fn mid(l: f64, x: f64, h: f64) -> f64 {
     x.max(l).min(h)
 }
 
-fn proj(z: &[f64], l: &[f64], h: &[f64]) -> Vec<f64> {
+fn projected<'a>(z: &'a [f64], l: &'a [f64], h: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
     z.iter()
         .zip(l.iter().zip(h))
         .map(|(&x, (&a, &b))| mid(a, x, b))
-        .collect()
+}
+
+/// The residual of the bounded problem at `z`, whose `G` is `g`, one value
+/// per unknown.
+fn reformed<'a>(
+    z: &'a [f64],
+    g: impl Fn(usize) -> f64 + 'a,
+    l: &'a [f64],
+    h: &'a [f64],
+) -> impl Iterator<Item = f64> + 'a {
+    (0..z.len()).map(move |i| {
+        let g = g(i);
+        // min/max can hide a NaN rate by clamping it to a bound.
+        if g.is_nan() {
+            f64::INFINITY
+        } else {
+            z[i] - mid(l[i], z[i] + g, h[i])
+        }
+    })
 }
 
 fn reform(z: &[f64], g: &[f64], l: &[f64], h: &[f64]) -> Vec<f64> {
-    (0..z.len())
-        .map(|i| {
-            // min/max can hide a NaN rate by clamping it to a bound.
-            if g[i].is_nan() {
-                f64::INFINITY
-            } else {
-                z[i] - mid(l[i], z[i] + g[i], h[i])
-            }
-        })
-        .collect()
+    reformed(z, |i| g[i], l, h).collect()
 }
 
 fn ninf(v: &[f64]) -> f64 {
-    v.iter().fold(0.0f64, |m, x| m.max(x.abs()))
+    largest(v.iter().copied())
+}
+
+/// The largest magnitude in `v`.
+fn largest(v: impl Iterator<Item = f64>) -> f64 {
+    v.fold(0.0f64, |m, x| m.max(x.abs()))
 }
 
 /// The blocks of a solve's linear systems (spec/methods.md §15.3): with a
@@ -2662,8 +3148,8 @@ struct Blocks<'a> {
 }
 
 impl<'a> Blocks<'a> {
-    /// The blocks of the method `m`; with the node's `entries`, its relax
-    /// method's are built once.
+    /// The blocks of the method `m`; with the node's `entries`, they are
+    /// built once.
     fn new<T: Scalar>(
         info: &'a AlgebraicInfo,
         m: &SolveMethod,
@@ -2671,8 +3157,11 @@ impl<'a> Blocks<'a> {
         entries: Option<&'a SolveEntries>,
     ) -> Result<Blocks<'a>, Error> {
         use std::borrow::Cow;
-        let (Some(e), Some(rx)) = (entries, m.relax.as_ref()) else {
+        let Some(e) = entries else {
             return Blocks::build(info, m, ops);
+        };
+        let Some(rx) = m.relax.as_ref() else {
+            return Blocks::direct(info, m, ops, e);
         };
         if e.relax_blocks.get().is_none() {
             let b = Blocks::build(info, m, ops)?;
@@ -2699,6 +3188,65 @@ impl<'a> Blocks<'a> {
             }
             _ => Blocks::build(info, m, ops),
         }
+    }
+
+    /// The blocks of a method that is no `relax`, kept in `e`.
+    fn direct<T: Scalar>(
+        info: &'a AlgebraicInfo,
+        m: &SolveMethod,
+        ops: &[Arc<dyn Operator<T>>],
+        e: &'a SolveEntries,
+    ) -> Result<Blocks<'a>, Error> {
+        use std::borrow::Cow;
+        let options = (m.block, m.per_block);
+        if e.direct_blocks.get().is_none() {
+            let b = Blocks::build(info, m, ops)?;
+            let one = match b.blocks {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(all) => all.try_into().ok(),
+            };
+            let _ = e.direct_blocks.set(DirectBlocks {
+                options,
+                one,
+                of: b.of.into_owned(),
+                elems: b.elems.into_owned(),
+                sizes: b.sizes.into_owned(),
+                independent: b.independent,
+            });
+        }
+        let kept = e.direct_blocks.get().filter(|k| k.options == options);
+        let Some(k) = kept else {
+            return Blocks::build(info, m, ops);
+        };
+        let plans = || {
+            info.blocks
+                .as_deref()
+                .expect("the blocks it was built from")
+        };
+        Ok(Blocks {
+            blocks: Cow::Borrowed(k.one.as_ref().map_or_else(plans, |one| &one[..])),
+            of: Cow::Borrowed(&k.of),
+            names: &info.names,
+            elems: Cow::Borrowed(&k.elems),
+            sizes: Cow::Borrowed(&k.sizes),
+            cells: None,
+            block_cells: Blocks::block_cells(info, m),
+            independent: k.independent,
+        })
+    }
+
+    /// The cells of the plan's blocks, when the linear solves of `m` are by
+    /// those blocks and the operator evaluates at their cells.
+    fn block_cells(info: &'a AlgebraicInfo, m: &SolveMethod) -> Option<&'a BlockCells> {
+        info.block_cells.as_ref().filter(|c| {
+            c.evaluable
+                && m.kind != MethodKind::Relax
+                && m.block
+                && info
+                    .blocks
+                    .as_ref()
+                    .is_some_and(|b| b.len() == c.cells.len())
+        })
     }
 
     /// The node's evaluation at cells, when `m` is a relax method it serves.
@@ -2749,15 +3297,7 @@ impl<'a> Blocks<'a> {
             ));
         }
         let cells = Blocks::relax_cells(info, m);
-        let block_cells = info.block_cells.as_ref().filter(|c| {
-            c.evaluable
-                && m.kind != MethodKind::Relax
-                && m.block
-                && info
-                    .blocks
-                    .as_ref()
-                    .is_some_and(|b| b.len() == c.cells.len())
-        });
+        let block_cells = Blocks::block_cells(info, m);
         let independent = if let [op] = ops {
             m.per_block
                 && m.block
@@ -2783,15 +3323,13 @@ impl<'a> Blocks<'a> {
     }
 }
 
-type BlockEntries = Vec<((usize, usize), f64)>;
-
 enum BlockJacobian<'a> {
-    Entries(&'a Entries),
-    Chord(&'a [BlockEntries]),
+    Entries(&'a [((usize, usize), f64)]),
+    Chord(&'a [EntryList]),
 }
 
-impl<'a> From<&'a Entries> for BlockJacobian<'a> {
-    fn from(a: &'a Entries) -> Self {
+impl<'a> From<&'a [((usize, usize), f64)]> for BlockJacobian<'a> {
+    fn from(a: &'a [((usize, usize), f64)]) -> Self {
         Self::Entries(a)
     }
 }
@@ -2805,19 +3343,31 @@ fn block_matrices(
     bl: &Blocks<'_>,
     on: Option<&[bool]>,
 ) -> Result<Vec<Vec<f64>>, Error> {
+    let mut ms = Vec::new();
+    block_matrices_into(a, sigma, held, bl, on, &mut ms)?;
+    Ok(ms)
+}
+
+/// [`block_matrices`] into the first of `ms`, one per block; that of a block
+/// that is not `on` is empty.
+fn block_matrices_into(
+    a: BlockJacobian<'_>,
+    sigma: &[f64],
+    held: &[bool],
+    bl: &Blocks<'_>,
+    on: Option<&[bool]>,
+    ms: &mut Vec<Vec<f64>>,
+) -> Result<(), Error> {
     let is_on = |k: usize| on.is_none_or(|o| o[k]);
-    let mut ms: Vec<Vec<f64>> = bl
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(k, p)| {
-            if is_on(k) {
-                vec![0.0; p.len() * p.len()]
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
+    if ms.len() < bl.blocks.len() {
+        ms.resize_with(bl.blocks.len(), Vec::new);
+    }
+    for (k, (p, mm)) in bl.blocks.iter().zip(ms.iter_mut()).enumerate() {
+        mm.clear();
+        if is_on(k) {
+            mm.resize(p.len() * p.len(), 0.0);
+        }
+    }
     let mut add = |r: usize, c: usize, v: f64| {
         let ((kr, ir), (kc, ic)) = (bl.of[r], bl.of[c]);
         if kr != kc {
@@ -2833,7 +3383,7 @@ fn block_matrices(
     };
     match a {
         BlockJacobian::Entries(a) => {
-            for (&(r, c), &v) in a {
+            for &((r, c), v) in a {
                 add(r, c, v)?;
             }
         }
@@ -2862,7 +3412,7 @@ fn block_matrices(
             }
         }
     }
-    Ok(ms)
+    Ok(())
 }
 
 /// Solves `(σI − A) x = b` with the rows `held` replaced by the identity's,
@@ -2882,9 +3432,53 @@ fn linsolve<'a>(
     limit: &[f64],
     on: Option<&[bool]>,
 ) -> Result<Option<Vec<f64>>, Error> {
-    let mut ms = block_matrices(a.into(), sigma, held, bl, on)?;
-    let mut x = vec![0.0; b.len()];
-    for (k, (blk, mm)) in bl.blocks.iter().zip(&mut ms).enumerate() {
+    let (mut work, mut x) = (LinearWork::default(), Vec::new());
+    let (work, out) = (&mut work, &mut x);
+    let solved = linsolve_into(
+        a,
+        sigma,
+        held,
+        b,
+        bl,
+        skip_zero_rhs,
+        fallback,
+        limit,
+        on,
+        work,
+        out,
+    )?;
+    Ok(solved.then_some(x))
+}
+
+/// What a linear solve of blocks works in: a matrix per block, and a block's
+/// factors and right-hand side.
+#[derive(Default)]
+struct LinearWork {
+    ms: Vec<Vec<f64>>,
+    lu: Option<DenseLu<f64>>,
+    xb: Vec<f64>,
+}
+
+/// [`linsolve`] into `x`, and whether it solved.
+#[allow(clippy::too_many_arguments)]
+fn linsolve_into<'a>(
+    a: impl Into<BlockJacobian<'a>>,
+    sigma: &mut [f64],
+    held: &[bool],
+    b: &[f64],
+    bl: &Blocks<'_>,
+    skip_zero_rhs: bool,
+    fallback: &[f64],
+    limit: &[f64],
+    on: Option<&[bool]>,
+    work: &mut LinearWork,
+    x: &mut Vec<f64>,
+) -> Result<bool, Error> {
+    let LinearWork { ms, lu, xb } = work;
+    block_matrices_into(a.into(), sigma, held, bl, on, ms)?;
+    x.clear();
+    x.resize(b.len(), 0.0);
+    for (k, (blk, mm)) in bl.blocks.iter().zip(ms).enumerate() {
         // D256: a block that has converged takes no step.
         if on.is_some_and(|o| !o[k]) {
             continue;
@@ -2893,14 +3487,15 @@ fn linsolve<'a>(
             continue;
         }
         let n = blk.len();
-        let mut lu = DenseLu::<f64>::new(n);
+        let lu = lu.get_or_insert_with(|| DenseLu::new(n));
+        lu.reset(n);
         crate::profile::solve_count(crate::profile::Counter::Factorizations, 1);
         if !lu.factor(mm) {
             // A zero step triggers the flow fallback for the whole group.
             if !limit.is_empty() && mm.iter().all(|v| v.is_finite()) {
                 if limit.len() == 1 && limit[0] > 0.0 {
                     x.fill(0.0);
-                    return Ok(Some(x));
+                    return Ok(true);
                 }
                 if limit.len() > 1 && limit[k] > 0.0 {
                     continue;
@@ -2908,7 +3503,7 @@ fn linsolve<'a>(
             }
             let shift = fallback.get(k).copied().unwrap_or(0.0);
             if shift == 0.0 {
-                return Ok(None);
+                return Ok(false);
             }
             for (i, &q) in blk.iter().enumerate() {
                 sigma[q] = shift;
@@ -2918,16 +3513,16 @@ fn linsolve<'a>(
             }
             crate::profile::solve_count(crate::profile::Counter::Factorizations, 1);
             if !lu.factor(mm) {
-                return Ok(None);
+                return Ok(false);
             }
         }
-        let mut xb: Vec<f64> = blk.iter().map(|&q| b[q]).collect();
-        lu.solve(&mut xb);
-        for (&q, v) in blk.iter().zip(xb) {
+        refill(xb, blk.iter().map(|&q| b[q]));
+        lu.solve(xb);
+        for (&q, &v) in blk.iter().zip(&*xb) {
             x[q] = v;
         }
     }
-    Ok(Some(x))
+    Ok(true)
 }
 
 fn norm2(v: &[f64]) -> f64 {
@@ -2938,17 +3533,17 @@ fn norm2(v: &[f64]) -> f64 {
 /// and solve for a correction that is zero on the held rows. Keeping the
 /// identity rows while removing their columns from the free rows also
 /// decouples the held components in the preconditioner.
-fn held_krylov_rhs(a: &mut Entries, held: &[bool], b: &[f64]) -> Option<Vec<f64>> {
+fn held_krylov_rhs(a: &mut EntryList, held: &[bool], b: &[f64]) -> Option<Vec<f64>> {
     if !held.iter().any(|&is_held| is_held) {
         return None;
     }
     let mut rhs = b.to_vec();
-    a.retain(|&(r, c), v| {
+    a.retain(|&((r, c), v)| {
         if held[r] {
             false
         } else if held[c] {
             // D = -A on a free row, so b - D * s_held adds this entry.
-            rhs[r] += *v * b[c];
+            rhs[r] += v * b[c];
             false
         } else {
             true
@@ -2969,7 +3564,7 @@ fn held_krylov_rhs(a: &mut Entries, held: &[bool], b: &[f64]) -> Option<Vec<f64>
 /// `‖D s − b‖₂ ≤ tolerance`. `P` is the per-cell block LU with a block
 /// linsolve, else the diagonal of `D`. `None` when `P` is singular.
 fn krylov_step(
-    a: &Entries,
+    a: &[((usize, usize), f64)],
     held: &[bool],
     b: &[f64],
     bl: &Blocks<'_>,
@@ -2979,7 +3574,7 @@ fn krylov_step(
     let n = b.len();
     let dv = |v: &[f64]| -> Vec<f64> {
         let mut out = vec![0.0; n];
-        for (&(r, c), &x) in a {
+        for &((r, c), x) in a {
             out[r] -= x * v[c];
         }
         for i in 0..n {
@@ -3006,7 +3601,7 @@ fn krylov_step(
     };
     // Jacobi: the diagonal of D, −A_ii (1 on a held row; a zero taken as 1).
     let mut d = vec![0.0; n];
-    for (&(r, c), &x) in a {
+    for &((r, c), x) in a {
         if r == c {
             d[r] -= x;
         }
@@ -3354,13 +3949,13 @@ fn step_limit_singular_scalar_uses_flow_only_in_its_group() {
         block_cells: None,
         independent: true,
     };
-    let a = Entries::from([((0, 0), 2.0), ((1, 1), -2.0)]);
+    let a = [((0, 0), 2.0), ((1, 1), -2.0)];
     let mut c = StepLimit::new(0.5, &[0, 1], 2, &[0.0; 2], &[1.0; 2]);
     let g = [1.0; 2];
     let held = [false; 2];
     let limit = c.sigma(&g, &held);
     let mut s = linsolve(
-        &a,
+        &a[..],
         &mut limit.to_vec(),
         &held,
         &g,
@@ -3386,6 +3981,95 @@ fn step_limit_caps_coupled_motion_at_zero_rate() {
     let mut s = [0.25, 0.5];
     c.limit(&mut s, &g, &[1.0; 2], &held);
     assert_eq!(s, [0.1, 0.2]);
+}
+
+/// What an attempt of Newton's method or of pseudo-time works in. An attempt
+/// fills each again before it reads it; the names are those of its text.
+#[derive(Default)]
+struct NewtonWork {
+    /// The iterate, its scaled `G` and its residual; `next` holds the three
+    /// of the step being made.
+    z: Vec<f64>,
+    g: Vec<f64>,
+    rr: Vec<f64>,
+    next: [Vec<f64>; 3],
+    /// Each unknown's step group, and per group its pseudo-time step,
+    /// whether it iterates and whether it forms a Jacobian next.
+    grp: Vec<usize>,
+    delta: Vec<f64>,
+    on: Vec<bool>,
+    fresh_b: Vec<bool>,
+    /// The unscaled `G` at the iterate, and of an evaluation.
+    graw: Vec<f64>,
+    raw: Vec<f64>,
+    /// Per block, the Jacobian a chord keeps.
+    kept_blocks: Vec<EntryList>,
+    /// The cells of an evaluation at some blocks.
+    cells: ScopeCells,
+    /// Per block, its rows of a Jacobian formed for the subcycle's chord.
+    rows: Vec<EntryList>,
+    /// The linear system: the rows held, the right-hand side, the shifts,
+    /// and its solutions without and with the deferred shift.
+    fixed: Vec<bool>,
+    b: Vec<f64>,
+    sigma: Vec<f64>,
+    fallback: Vec<f64>,
+    s: Vec<f64>,
+    shifted: Vec<f64>,
+    linear: LinearWork,
+    /// The line search: each group's length, the retained trial's iterate
+    /// and its unscaled and scaled `G`, the merit at the iterate, a trial's
+    /// iterate, `G`, residual and merit, and the groups decided, asked and
+    /// taken from a trial.
+    alpha: Vec<f64>,
+    seen: [Vec<f64>; 3],
+    phi: Vec<f64>,
+    zt: Vec<f64>,
+    gt: Vec<f64>,
+    rt: Vec<f64>,
+    pt: Vec<f64>,
+    done: Vec<bool>,
+    asked: Vec<bool>,
+    taken: Vec<bool>,
+    breaks: Vec<Vec<f64>>,
+    /// Residual norms by group, now and before the step.
+    norms: Vec<f64>,
+    before: Vec<f64>,
+}
+
+impl Refilled for Box<NewtonWork> {}
+
+/// The cells of evaluations at some blocks, as a scope holds them: one list
+/// for each length met, filled again once no scope has it.
+#[derive(Default)]
+struct ScopeCells {
+    flat: Vec<i32>,
+    shared: Vec<Arc<[i32]>>,
+}
+
+impl ScopeCells {
+    fn of(&mut self, cells: impl Iterator<Item = i32>) -> Arc<[i32]> {
+        refill(&mut self.flat, cells);
+        let flat = &self.flat[..];
+        let at = self.shared.iter().position(|c| c.len() == flat.len());
+        let at = at.unwrap_or_else(|| {
+            self.shared.push(Arc::from(flat));
+            self.shared.len() - 1
+        });
+        let kept = &mut self.shared[at];
+        if kept[..] != *flat {
+            match Arc::get_mut(kept) {
+                Some(own) => own.copy_from_slice(flat),
+                None => *kept = Arc::from(flat),
+            }
+        }
+        Arc::clone(kept)
+    }
+}
+
+/// Puts a step that was found into `s`, and says whether one was.
+fn taken_into(s: &mut Vec<f64>, step: Option<Vec<f64>>) -> bool {
+    step.map(|found| *s = found).is_some()
 }
 
 /// One attempt from `z0` with under-relaxation `omega` (§15.2–§15.5). With
@@ -3421,13 +4105,51 @@ fn attempt<T: Scalar>(
     // The iteration works on the scaled residual D·G (§15.1, D125); the
     // convergence test on the unscaled one. An evaluation at the iterate of
     // the last one takes its values (D245).
-    let gs = |ev: &mut Evals, z: &[f64], p: &[f64]| -> Vec<f64> {
-        ev.g(r, z, p).iter().zip(d).map(|(a, b)| a * b).collect()
+    let gs = |ev: &mut Evals, z: &[f64], p: &[f64], out: &mut Vec<f64>| {
+        ev.g_into(r, z, p, out);
+        for (a, b) in out.iter_mut().zip(d) {
+            *a *= b;
+        }
     };
-    let conv = |z: &[f64], g: &[f64]| -> f64 {
-        let gu: Vec<f64> = g.iter().zip(d).map(|(a, b)| a / b).collect();
-        ninf(&reform(z, &gu, l, h))
-    };
+    let conv = |z: &[f64], g: &[f64]| -> f64 { largest(reformed(z, |i| g[i] / d[i], l, h)) };
+    let mut work = Lent::of(entries.map(|e| &e.newton));
+    let NewtonWork {
+        z,
+        g,
+        rr,
+        next,
+        grp,
+        delta,
+        on,
+        fresh_b,
+        graw,
+        raw,
+        kept_blocks,
+        cells,
+        rows,
+        fixed,
+        b,
+        sigma,
+        fallback,
+        s,
+        shifted,
+        linear,
+        alpha,
+        seen,
+        phi,
+        zt,
+        gt,
+        rt,
+        pt,
+        done,
+        asked,
+        taken,
+        breaks,
+        norms,
+        before,
+    } = &mut **work;
+    // The iterate for the caller, in exchange for the memory it gave back.
+    let handed = |ev: &mut Evals, z: &mut Vec<f64>| std::mem::replace(z, std::mem::take(&mut ev.z));
     let at_bound = |i: usize, z: &[f64], g: &[f64]| {
         let trial = z[i] + g[i];
         trial <= l[i] || trial >= h[i]
@@ -3459,41 +4181,37 @@ fn attempt<T: Scalar>(
         Ok(values)
     };
     let nz = z0.len();
-    let mut z = proj(z0, l, h);
-    let mut g = gs(ev, &z, p);
-    let mut rr = reform(&z, &g, l, h);
-    let mut n = ninf(&rr);
+    refill(z, projected(z0, l, h));
+    gs(ev, z, p, g);
+    refill(rr, reformed(z, |i| g[i], l, h));
+    let mut n = ninf(rr);
     if !n.is_finite() {
-        return Ok((z, false, 0));
+        return Ok((handed(ev, z), false, 0));
     }
-    if m.rel_change.is_none() && conv(&z, &g) <= m.tol {
-        return Ok((z, true, 0));
+    if m.rel_change.is_none() && conv(z, g) <= m.tol {
+        return Ok((handed(ev, z), true, 0));
     }
     if fz.is_some() && m.rel_change.is_some() {
-        ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z);
+        ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, z);
     }
-    let mut o = observed(ev, &z)?;
+    let mut o = observed(ev, z)?;
     // The step's groups (D172): the linsolve's blocks under `step_scope`
     // `block`, else one group of every unknown.
-    let grp: Vec<usize> = if m.per_block {
-        bl.of.iter().map(|x| x.0).collect()
-    } else {
-        vec![0; nz]
-    };
+    refill(grp, bl.of.iter().map(|x| if m.per_block { x.0 } else { 0 }));
+    let grp = &*grp;
     let ng = if m.per_block { bl.blocks.len() } else { 1 };
-    let gmax = |v: &[f64]| -> Vec<f64> {
-        let mut out = vec![0.0f64; ng];
-        for (i, x) in v.iter().enumerate() {
+    let gmax = |v: &mut dyn Iterator<Item = f64>, out: &mut Vec<f64>| {
+        refill(out, (0..ng).map(|_| 0.0));
+        for (i, x) in v.enumerate() {
             out[grp[i]] = out[grp[i]].max(x.abs());
         }
-        out
     };
-    let mut delta = vec![m.dt0; ng];
+    refill(delta, (0..ng).map(|_| m.dt0));
     let mut ew: Option<(f64, f64)> = None;
     // D220: under `newton.chord`, the Jacobian (scaled) the last formed,
     // and whether the next iteration forms a new one.
     let chord = m.chord && m.kind == MethodKind::Newton;
-    let mut kept: Option<Entries> = None;
+    let mut kept: Option<FormedEntries> = None;
     let mut fresh = true;
     // D256: under `step_scope` `block` each block converges on its own: it
     // stops when its own residual norm meets the test, keeps its iterate,
@@ -3503,53 +4221,42 @@ fn attempt<T: Scalar>(
     // residual must read only its own block, including in branch conditions,
     // so its iterates are those it takes solved alone.
     let blockwise = m.converges_per_block() && ng > 1 && bl.independent;
-    let gconv = |z: &[f64], g: &[f64]| -> Vec<f64> {
-        let gu: Vec<f64> = g.iter().zip(d).map(|(a, b)| a / b).collect();
-        gmax(&reform(z, &gu, l, h))
+    let gconv = |z: &[f64], g: &[f64], out: &mut Vec<f64>| {
+        gmax(&mut reformed(z, |i| g[i] / d[i], l, h), out);
     };
-    let mut on = vec![true; ng];
-    let mut fresh_b = vec![true; ng];
+    refill(on, (0..ng).map(|_| true));
+    refill(fresh_b, (0..ng).map(|_| true));
     let mut limiter = m
         .step_limit
         .filter(|_| m.kind == MethodKind::Ptc)
-        .map(|c| StepLimit::new(c, &grp, ng, l, h));
-    let mut ptc_sigma = Vec::new();
-    let mut kept_blocks = if blockwise && chord {
-        vec![BlockEntries::new(); ng]
-    } else {
-        Vec::new()
-    };
+        .map(|c| StepLimit::new(c, grp, ng, l, h));
+    if blockwise && chord {
+        if kept_blocks.len() < ng {
+            kept_blocks.resize_with(ng, EntryList::new);
+        }
+        kept_blocks.iter_mut().for_each(Vec::clear);
+    }
     // The unscaled G beside `g`, block by block (blockwise only).
-    let mut graw: Vec<f64> = Vec::new();
     if blockwise {
-        let c = gconv(&z, &g);
-        for (o, &cb) in on.iter_mut().zip(&c) {
+        gconv(z, g, norms);
+        for (o, &cb) in on.iter_mut().zip(&*norms) {
             *o = cb > m.tol;
         }
-        graw = ev.g(r, &z, p);
+        ev.g_into(r, z, p, graw);
     }
     // D310: the Jacobians the subcycle holds, scaled by this solve's `d`.
     let node = held_chord.node().filter(|_| chord);
     if let (true, HeldChord::Start(id)) = (chord, held_chord) {
-        let scaled = |rows: &crate::kept_chord::Rows| {
-            rows.iter()
-                .map(|&((r, c), v)| ((r, c), v * d[r]))
-                .collect::<Vec<_>>()
-        };
-        for (b, rows) in crate::kept_chord::held(id, ng)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let Some(rows) = rows else { continue };
+        let scaled = |&((r, c), v): &((usize, usize), f64)| ((r, c), v * d[r]);
+        crate::kept_chord::held(id, ng, |b, rows| {
             if !blockwise {
-                kept = Some(scaled(&rows).into_iter().collect());
+                kept = Some(FormedEntries::listed(entries, rows.iter().map(scaled)));
                 fresh = false;
             } else if on[b] {
-                kept_blocks[b] = scaled(&rows);
+                refill(&mut kept_blocks[b], rows.iter().map(scaled));
                 fresh_b[b] = false;
             }
-        }
+        });
     }
     // The evaluations at the cells of the blocks `mask` selects, when the
     // blocks have cells the operator evaluates at and some block is left
@@ -3558,7 +4265,9 @@ fn attempt<T: Scalar>(
     // cell is the whole evaluation's, bit for bit, so a backend that
     // evaluates every block and keeps the selected ones gives the same
     // iterates.
-    let scope = |mask: &dyn Fn(usize) -> bool| -> Option<crate::planned::CellScope> {
+    let scope = |mask: &dyn Fn(usize) -> bool,
+                 cells: &mut ScopeCells|
+     -> Option<crate::planned::CellScope> {
         let bc = bl.block_cells.filter(|_| blockwise)?;
         if r.team.is_some()
             || crate::lanes::node_stopped().is_some()
@@ -3567,27 +4276,23 @@ fn attempt<T: Scalar>(
         {
             return None;
         }
-        let flat: Vec<i32> = (0..ng)
-            .filter(|&b| mask(b))
-            .flat_map(|b| bc.cells[b].iter().copied())
-            .collect();
-        Some(crate::planned::CellScope::enter(
-            Arc::clone(&bc.sets),
-            Arc::from(flat),
-        ))
+        let of_blocks = (0..ng).filter(|&b| mask(b));
+        let flat = cells.of(of_blocks.flat_map(|b| bc.cells[b].iter().copied()));
+        Some(crate::planned::CellScope::enter(Arc::clone(&bc.sets), flat))
     };
     // The unscaled G at `zz` on the blocks `mask` selects; its other
     // entries are unspecified. An evaluation at some cells is not kept
     // (§15.10).
-    let g_at = |ev: &mut Evals, zz: &[f64], mask: &dyn Fn(usize) -> bool| -> Vec<f64> {
-        match scope(mask) {
-            Some(sc) => {
-                let v = r.g(zz, p);
-                drop(sc);
-                v
-            }
-            None => ev.g(r, zz, p),
+    let g_at = |ev: &mut Evals,
+                zz: &[f64],
+                mask: &dyn Fn(usize) -> bool,
+                cells: &mut ScopeCells,
+                out: &mut Vec<f64>| match scope(mask, cells) {
+        Some(sc) => {
+            r.g_into(zz, p, out);
+            drop(sc);
         }
+        None => ev.g_into(r, zz, p, out),
     };
     if m.kind != MethodKind::Ptc {
         count(0);
@@ -3618,50 +4323,53 @@ fn attempt<T: Scalar>(
         let mut shift: Option<Vec<f64>> = None;
         let mut a = match (m.kind, fz) {
             (MethodKind::Picard, Some(f)) => {
-                let mut form =
-                    |values: Vec<Vec<f64>>, jac: &JacobianAt| -> Result<Entries, String> {
-                        if frelax.is_empty() {
-                            crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                            return jac(&values);
-                        }
-                        let mut ob = values.clone();
-                        if let Some(prev) = &obar {
-                            for &(i, w) in frelax {
-                                for (e, (a, b)) in values[i].iter().zip(&prev[i]).enumerate() {
-                                    ob[i][e] = w * a + (1.0 - w) * b;
-                                }
+                let mut form = |values: &[Vec<f64>], jac: &JacobianAt| -> Result<Entries, String> {
+                    if frelax.is_empty() {
+                        crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
+                        return jac(values);
+                    }
+                    let mut ob = values.to_vec();
+                    if let Some(prev) = &obar {
+                        for &(i, w) in frelax {
+                            for (e, (a, b)) in values[i].iter().zip(&prev[i]).enumerate() {
+                                ob[i][e] = w * a + (1.0 - w) * b;
                             }
                         }
-                        let jo = jac(&values)?;
-                        let jb = jac(&ob)?;
-                        crate::profile::solve_count(crate::profile::Counter::Jacobians, 2);
-                        let mut sh = vec![0.0; nz];
-                        for (&(row, col), v) in &jb {
-                            sh[row] += v * z[col];
-                        }
-                        for (&(row, col), v) in &jo {
-                            sh[row] -= v * z[col];
-                        }
-                        shift = Some(sh);
-                        obar = Some(ob);
-                        Ok(jb)
-                    };
+                    }
+                    let jo = jac(values)?;
+                    let jb = jac(&ob)?;
+                    crate::profile::solve_count(crate::profile::Counter::Jacobians, 2);
+                    let mut sh = vec![0.0; nz];
+                    for (&(row, col), v) in &jb {
+                        sh[row] += v * z[col];
+                    }
+                    for (&(row, col), v) in &jo {
+                        sh[row] -= v * z[col];
+                    }
+                    shift = Some(sh);
+                    obar = Some(ob);
+                    Ok(jb)
+                };
                 if let Some(held) = picard_cells {
-                    r.read_state(&z, |x| {
-                        let (values, _) = f.values_held(held, x, None, p, r.t)?;
-                        form(values, &|o| f.jacobian_held(x, held, o, p, r.t))
+                    r.read_state(z, |x| {
+                        let values = Values::filled(entries.map(|e| &e.values), |v| {
+                            let (vals, g) = (&mut v.observeds, &mut v.g);
+                            (f.values_held_into(held, x, None, p, r.t, vals, g)).map(drop)
+                        })?;
+                        form(&values, &|o| f.jacobian_held(x, held, o, p, r.t))
                     })
                 } else {
-                    let x = r.state_f64(&z);
+                    let x = r.state_f64(z);
                     if frelax.is_empty() {
                         crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
                         f.jacobian(&x, p, r.t)
                     } else {
-                        form(f.values(&x, p, r.t).map_err(fail)?, &|o| {
+                        form(&f.values(&x, p, r.t).map_err(fail)?, &|o| {
                             f.jacobian_at(&x, o, p, r.t)
                         })
                     }
                 }
+                .map(|a| FormedEntries::listed(entries, a))
                 .map_err(fail)?
             }
             _ if blockwise => {
@@ -3675,17 +4383,20 @@ fn attempt<T: Scalar>(
                     if m.kind != MethodKind::Ptc {
                         count(2);
                     }
-                    let sc = scope(&need);
-                    let mut formed = r.gz_with_entries(&z, p, entries);
+                    let sc = scope(&need, cells);
+                    let mut formed = r.gz_with_entries(z, p, entries);
                     drop(sc);
-                    formed.retain(|&(row, _), _| need(grp[row]));
+                    formed.retain(|&((row, _), _)| need(grp[row]));
                     if let Some(id) = node {
-                        let mut rows = vec![BlockEntries::new(); ng];
-                        for (&rc, &v) in &formed {
+                        if rows.len() < ng {
+                            rows.resize_with(ng, EntryList::new);
+                        }
+                        rows.iter_mut().for_each(Vec::clear);
+                        for &(rc, v) in formed.iter() {
                             rows[grp[rc.0]].push((rc, v));
                         }
-                        for (b, rows) in rows.into_iter().enumerate().filter(|&(b, _)| need(b)) {
-                            crate::kept_chord::formed(id, ng, b, rows.into());
+                        for b in (0..ng).filter(|&b| need(b)) {
+                            crate::kept_chord::formed(id, ng, b, &rows[b]);
                         }
                     }
                     for ((row, _), v) in formed.iter_mut() {
@@ -3697,22 +4408,22 @@ fn attempt<T: Scalar>(
                                 entries.clear();
                             }
                         }
-                        for (rc, v) in formed {
+                        for &(rc, v) in formed.iter() {
                             kept_blocks[grp[rc.0]].push((rc, v));
                         }
-                        Entries::new()
+                        FormedEntries::empty(None)
                     } else {
                         // Direct Newton and PTC use this evaluation once.
                         formed
                     }
                 } else {
-                    Entries::new()
+                    FormedEntries::empty(None)
                 }
             }
-            _ if chord && !fresh => kept.clone().expect("a formed Jacobian"),
+            _ if chord && !fresh => kept.as_ref().expect("a formed Jacobian").copy(entries),
             _ => {
                 crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                r.gz_with_entries(&z, p, entries)
+                r.gz_with_entries(z, p, entries)
             }
         };
         if m.kind != MethodKind::Ptc {
@@ -3723,29 +4434,31 @@ fn attempt<T: Scalar>(
                 count(2);
             }
             if let Some(id) = node {
-                let rows: BlockEntries = a.iter().map(|(&rc, &v)| (rc, v)).collect();
-                crate::kept_chord::formed(id, ng, 0, rows.into());
+                crate::kept_chord::formed(id, ng, 0, &a);
             }
             for ((row, _), v) in a.iter_mut() {
                 *v *= d[*row];
             }
             if chord {
-                kept = Some(a.clone());
+                kept = Some(a.copy(entries));
             }
         }
         // The residual the step solves: G, or G at the relaxed frozen
         // observeds (scaled as G is).
+        let of_shift: (Vec<f64>, Vec<f64>);
         let (gk, rk) = match &shift {
-            None => (g.clone(), rr.clone()),
+            None => (&g[..], &rr[..]),
             Some(sh) => {
                 let gt: Vec<f64> = (0..nz).map(|i| g[i] + d[i] * sh[i]).collect();
-                let rt = reform(&z, &gt, l, h);
-                (gt, rt)
+                let rt = reform(z, &gt, l, h);
+                of_shift = (gt, rt);
+                (&of_shift.0[..], &of_shift.1[..])
             }
         };
+        let held = &mut *fixed;
         let direct_jacobian = |a| {
             if blockwise && chord {
-                BlockJacobian::Chord(&kept_blocks)
+                BlockJacobian::Chord(&kept_blocks[..ng])
             } else {
                 BlockJacobian::Entries(a)
             }
@@ -3754,72 +4467,82 @@ fn attempt<T: Scalar>(
             MethodKind::Ptc => {
                 // (δ⁻¹I − G_z) s = G; a component held at a bound by an
                 // outward rate does not move (§15.4).
-                let held: Vec<bool> = (0..nz)
-                    .map(|i| (z[i] <= l[i] && g[i] <= 0.0) || (z[i] >= h[i] && g[i] >= 0.0))
-                    .collect();
-                let b: Vec<f64> = (0..nz).map(|i| if held[i] { 0.0 } else { g[i] }).collect();
+                let outward =
+                    |i: usize| (z[i] <= l[i] && g[i] <= 0.0) || (z[i] >= h[i] && g[i] >= 0.0);
+                refill(held, (0..nz).map(outward));
+                refill(b, (0..nz).map(|i| if held[i] { 0.0 } else { g[i] }));
                 // D313: under `step_limit` a group with a finite box takes
                 // its σ from the limit, not from δ.
-                let limit = limiter.as_mut().map_or(&[][..], |c| c.sigma(&g, &held));
+                let limit = limiter.as_mut().map_or(&[][..], |c| c.sigma(g, held));
                 let inverse = |q: usize| match limit.get(q) {
                     Some(&v) if v > 0.0 => v,
                     _ => 1.0 / delta[q],
                 };
-                ptc_sigma.clear();
-                if m.per_block {
-                    ptc_sigma.extend(grp.iter().map(|&q| inverse(q)));
-                } else {
-                    ptc_sigma.push(inverse(0));
-                }
+                let shifts = if m.per_block { &grp[..] } else { &[0] };
+                refill(sigma, shifts.iter().map(|&q| inverse(q)));
                 let mask = blockwise.then_some(&on[..]);
-                let step = match &m.gmres {
-                    Some(o) => gmres(&a, &ptc_sigma, &held, &b, o, o.rtol, &b),
-                    None => linsolve(&a, &mut ptc_sigma, &held, &b, bl, false, &[], limit, mask)?,
+                let solved = match &m.gmres {
+                    Some(o) => taken_into(s, gmres(&a, sigma, held, b, o, o.rtol, b)),
+                    None => linsolve_into(
+                        direct_jacobian(&a),
+                        sigma,
+                        held,
+                        b,
+                        bl,
+                        false,
+                        &[],
+                        limit,
+                        mask,
+                        linear,
+                        s,
+                    )?,
                 };
-                let Some(mut s) = step else {
-                    return Ok((z, false, k));
-                };
+                if !solved {
+                    return Ok((handed(ev, z), false, k));
+                }
                 // A step that is not finite (a NaN or infinite Jacobian entry)
                 // fails the attempt (§15.7).
                 if !s.iter().all(|x| x.is_finite()) {
-                    return Ok((z, false, k));
+                    return Ok((handed(ev, z), false, k));
                 }
                 // A held component takes s_i = 0 exactly (D225): the pivoted,
                 // row-scaled LU leaves a roundoff step on its identity row.
-                for (x, &hi) in s.iter_mut().zip(&held) {
+                for (x, &hi) in s.iter_mut().zip(&*held) {
                     if hi {
                         *x = 0.0;
                     }
                 }
                 if let Some(c) = &mut limiter {
-                    c.limit(&mut s, &g, d, &held);
+                    c.limit(s, g, d, held);
                 }
-                let znew: Vec<f64> = (0..nz).map(|i| trial(i, omega * s[i])).collect();
-                let gnew = if blockwise {
+                let [znew, gnew, rnew] = &mut *next;
+                refill(znew, (0..nz).map(|i| trial(i, omega * s[i])));
+                if blockwise {
                     // D256: the blocks still iterating; the others keep
                     // their iterate and their values.
-                    let raw = g_at(ev, &znew, &|b| on[b]);
-                    let mut gnew = g.clone();
+                    g_at(ev, znew, &|b| on[b], cells, raw);
+                    gnew.clone_from(g);
                     for i in 0..nz {
                         if on[grp[i]] {
                             graw[i] = raw[i];
                             gnew[i] = raw[i] * d[i];
                         }
                     }
-                    gnew
                 } else {
-                    gs(ev, &znew, p)
-                };
-                let rnew = reform(&znew, &gnew, l, h);
-                let nnew = ninf(&rnew);
+                    gs(ev, znew, p, gnew);
+                }
+                refill(rnew, reformed(znew, |i| gnew[i], l, h));
+                let nnew = ninf(rnew);
                 if !nnew.is_finite() {
-                    return Ok((z, false, k));
+                    return Ok((handed(ev, z), false, k));
                 }
                 if let Some(c) = &mut limiter {
-                    c.turn(&z, &znew, &gnew, d);
+                    c.turn(z, znew, gnew, d);
                 }
                 // Each group's step grows with its own residual (D172).
-                let (go, gn) = (gmax(&rr), gmax(&rnew));
+                gmax(&mut rr.iter().copied(), before);
+                gmax(&mut rnew.iter().copied(), norms);
+                let (go, gn) = (&*before, &*norms);
                 for k in 0..ng {
                     if !on[k] {
                         continue;
@@ -3838,22 +4561,27 @@ fn attempt<T: Scalar>(
                     // stalls on a plateau.
                     delta[k] = delta[k].max(m.dt_min);
                 }
-                (z, g, rr) = (znew, gnew, rnew);
+                for (old, new) in [(&mut *z, znew), (&mut *g, gnew), (&mut *rr, rnew)] {
+                    std::mem::swap(old, new);
+                }
             }
             MethodKind::Newton | MethodKind::Picard | MethodKind::Relax => {
                 // The generalized Jacobian of R (§15.3); relax returned
                 // above.
-                let held: Vec<bool> = (0..nz).map(|i| at_bound(i, &z, &gk)).collect();
-                let b: Vec<f64> = rk.iter().map(|x| -x).collect();
+                refill(held, (0..nz).map(|i| at_bound(i, z, gk)));
+                refill(b, rk.iter().map(|x| -x));
                 // D235: (D + σ I) s = −R on the free rows, σ tied to the
                 // residual; 0 without `newton.shift`.
-                let (mut sigma, fallback) = match m.shift {
-                    Some(c) => shift_sigma(c, &rk, l, h, bl, m.gmres.is_none()),
-                    None => (vec![0.0], Vec::new()),
-                };
+                match m.shift {
+                    Some(c) => shift_sigma(c, rk, l, h, bl, m.gmres.is_none(), sigma, fallback),
+                    None => {
+                        refill(sigma, [0.0]);
+                        fallback.clear();
+                    }
+                }
                 let eta = if m.inexact {
                     // Newton–Krylov with Eisenstat–Walker forcing (§15.3, D126).
-                    let nr = norm2(&rk);
+                    let nr = norm2(rk);
                     let eta = forcing(nr, ew);
                     ew = Some((nr, eta));
                     Some(eta)
@@ -3862,34 +4590,37 @@ fn attempt<T: Scalar>(
                 };
                 let skip_zero_rhs = m.block && m.shift.is_some();
                 let mask = blockwise.then_some(&on[..]);
-                let step = if let Some(eta) = eta {
-                    let shifted = held_krylov_rhs(&mut a, &held, &b);
-                    let rhs = shifted.as_deref().unwrap_or(&b);
+                let solved = if let Some(eta) = eta {
+                    let of_held = held_krylov_rhs(&mut a, held, b);
+                    let rhs = of_held.as_deref().unwrap_or(b);
                     if !rhs.iter().all(|x| x.is_finite()) {
-                        return Ok((z, false, k));
+                        return Ok((handed(ev, z), false, k));
                     }
-                    match &m.gmres {
-                        Some(o) => gmres(&a, &sigma, &held, rhs, o, eta, &b),
-                        None => krylov_step(&a, &held, rhs, bl, m, eta * norm2(&b))?,
-                    }
+                    let step = match &m.gmres {
+                        Some(o) => gmres(&a, sigma, held, rhs, o, eta, b),
+                        None => krylov_step(&a, held, rhs, bl, m, eta * norm2(b))?,
+                    };
+                    taken_into(s, step)
                 } else {
-                    linsolve(
+                    linsolve_into(
                         direct_jacobian(&a),
-                        &mut sigma,
-                        &held,
-                        &b,
+                        sigma,
+                        held,
+                        b,
                         bl,
                         skip_zero_rhs,
-                        &fallback,
+                        fallback,
                         &[],
                         mask,
+                        linear,
+                        s,
                     )?
                 };
-                let Some(mut s) = step else {
-                    return Ok((z, false, k));
-                };
+                if !solved {
+                    return Ok((handed(ev, z), false, k));
+                }
                 if !s.iter().all(|x| x.is_finite()) {
-                    return Ok((z, false, k));
+                    return Ok((handed(ev, z), false, k));
                 }
                 // A held row is the identity's: s_i = -R_i exactly (D225).
                 let prepare = |s: &mut [f64]| {
@@ -3899,28 +4630,29 @@ fn attempt<T: Scalar>(
                         }
                     }
                 };
-                prepare(&mut s);
+                prepare(s);
                 // Each group's step length (D172): the first of 1, 1/2, …,
                 // 2^-10 that decreases its own merit, else the first of the
                 // step's breakpoints that does (D271), else 2^-10.
-                let mut alpha = vec![1.0; ng];
+                refill(alpha, (0..ng).map(|_| 1.0));
                 // D256: per element, the retained trial's iterate and its
                 // unscaled and scaled G.
-                let mut seen = if blockwise {
-                    (vec![f64::NAN; nz], vec![0.0; nz], vec![0.0; nz])
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new())
-                };
+                let [seen_z, seen_raw, seen_g] = &mut *seen;
+                if blockwise {
+                    refill(seen_z, (0..nz).map(|_| f64::NAN));
+                    refill(seen_raw, (0..nz).map(|_| 0.0));
+                    refill(seen_g, (0..nz).map(|_| 0.0));
+                }
                 let mut minimum_eval = None;
                 if m.backtracking {
-                    let half_sq = |v: &[f64]| -> Vec<f64> {
-                        let mut out = vec![0.0; ng];
+                    let half_sq = |v: &[f64], out: &mut Vec<f64>| {
+                        refill(out, (0..ng).map(|_| 0.0));
                         for (i, x) in v.iter().enumerate() {
                             out[grp[i]] += x * x;
                         }
-                        out.iter().map(|x| 0.5 * x).collect()
+                        out.iter_mut().for_each(|x| *x *= 0.5);
                     };
-                    let phi = half_sq(&rr);
+                    half_sq(rr, phi);
                     // Only independent blocks can keep their residuals from
                     // different trials. Keep the original ladder's residual
                     // until a later trial is accepted.
@@ -3933,13 +4665,13 @@ fn attempt<T: Scalar>(
                          length: &dyn Fn(usize) -> f64,
                          original: bool| {
                             let mut remember = |i: usize, raw: f64, scaled: f64| {
-                                seen.0[i] = zt[i];
-                                seen.1[i] = raw;
-                                seen.2[i] = scaled;
+                                seen_z[i] = zt[i];
+                                seen_raw[i] = raw;
+                                seen_g[i] = scaled;
                             };
-                            let (gt, raw) = if blockwise {
-                                let raw = g_at(ev, zt, &|b| deciding[b]);
-                                let mut gt = g.clone();
+                            if blockwise {
+                                g_at(ev, zt, &|b| deciding[b], cells, raw);
+                                gt.clone_from(g);
                                 for i in 0..nz {
                                     if deciding[grp[i]] {
                                         gt[i] = raw[i] * d[i];
@@ -3948,16 +4680,16 @@ fn attempt<T: Scalar>(
                                         }
                                     }
                                 }
-                                (gt, raw)
                             } else {
                                 // Save the original minimum only when a later
                                 // trial would replace it in the whole-domain cache.
                                 if !original && minimum_eval.is_none() && ev.at(zt).is_none() {
                                     minimum_eval = ev.last.take();
                                 }
-                                (gs(ev, zt, p), Vec::new())
-                            };
-                            let pt = half_sq(&reform(zt, &gt, l, h));
+                                gs(ev, zt, p, gt);
+                            }
+                            refill(rt, reformed(zt, |i| gt[i], l, h));
+                            half_sq(rt, pt);
                             for k in 0..ng {
                                 if !deciding[k] {
                                     continue;
@@ -3975,8 +4707,8 @@ fn attempt<T: Scalar>(
                             }
                         };
                     // D256: a block that has converged takes no trial.
-                    let mut done: Vec<bool> = on.iter().map(|&o| !o).collect();
-                    let mut shifted = None;
+                    refill(done, on.iter().map(|&o| !o));
+                    let mut has_shifted = false;
                     const TRIALS: usize = 11;
                     for j in 0..2 * TRIALS {
                         if j == TRIALS {
@@ -3994,52 +4726,46 @@ fn attempt<T: Scalar>(
                             if !retry {
                                 break;
                             }
-                            shifted = linsolve(
+                            has_shifted = linsolve_into(
                                 direct_jacobian(&a),
-                                &mut sigma,
-                                &held,
-                                &b,
+                                sigma,
+                                held,
+                                b,
                                 bl,
                                 skip_zero_rhs,
                                 &[],
                                 &[],
                                 mask,
-                            )?
-                            .filter(|s| s.iter().all(|x| x.is_finite()));
-                            let Some(step) = &mut shifted else { break };
-                            prepare(step);
+                                linear,
+                                shifted,
+                            )? && shifted.iter().all(|x| x.is_finite());
+                            if !has_shifted {
+                                break;
+                            }
+                            prepare(shifted);
                             for i in 0..nz {
                                 if done[grp[i]] {
-                                    step[i] = s[i];
+                                    shifted[i] = s[i];
                                 }
                             }
                         }
-                        let step = shifted.as_deref().unwrap_or(&s);
+                        let step = if has_shifted { &*shifted } else { &*s };
                         let aj = 2f64.powi(-((j % TRIALS) as i32));
-                        let zt: Vec<f64> = (0..nz)
-                            .map(|i| {
-                                let ai = if done[grp[i]] { alpha[grp[i]] } else { aj };
-                                trial(i, ai * step[i])
-                            })
-                            .collect();
-                        let undecided: Vec<bool> = done.iter().map(|&x| !x).collect();
-                        evaluate_trial(
-                            ev,
-                            &zt,
-                            &undecided,
-                            &mut done,
-                            &mut alpha,
-                            &|_| aj,
-                            j < TRIALS,
-                        );
+                        let at = |i: usize| {
+                            let ai = if done[grp[i]] { alpha[grp[i]] } else { aj };
+                            trial(i, ai * step[i])
+                        };
+                        refill(zt, (0..nz).map(at));
+                        refill(asked, done.iter().map(|&x| !x));
+                        evaluate_trial(ev, zt, asked, done, alpha, &|_| aj, j < TRIALS);
                         if done.iter().all(|&x| x) {
                             break;
                         }
                     }
-                    if let Some(step) = shifted {
+                    if has_shifted {
                         for i in 0..nz {
                             if done[grp[i]] {
-                                s[i] = step[i];
+                                s[i] = shifted[i];
                             }
                         }
                     }
@@ -4054,7 +4780,10 @@ fn attempt<T: Scalar>(
                     // its iterates are unchanged.
                     if done.contains(&false) {
                         let smallest = 2f64.powi(-((TRIALS - 1) as i32));
-                        let mut breaks: Vec<Vec<f64>> = vec![Vec::new(); ng];
+                        if breaks.len() < ng {
+                            breaks.resize_with(ng, Vec::new);
+                        }
+                        breaks.iter_mut().for_each(Vec::clear);
                         for i in 0..nz {
                             if done[grp[i]] || held[i] || s[i] == 0.0 {
                                 continue;
@@ -4069,33 +4798,23 @@ fn attempt<T: Scalar>(
                             }
                         }
                         for j in 0..TRIALS {
-                            let trying: Vec<bool> =
-                                (0..ng).map(|k| !done[k] && j < breaks[k].len()).collect();
-                            if !trying.contains(&true) {
+                            refill(asked, (0..ng).map(|k| !done[k] && j < breaks[k].len()));
+                            if !asked.contains(&true) {
                                 break;
                             }
-                            let zt: Vec<f64> = (0..nz)
-                                .map(|i| {
-                                    let k = grp[i];
-                                    let ai = if done[k] {
-                                        alpha[k]
-                                    } else if trying[k] {
-                                        breaks[k][j]
-                                    } else {
-                                        0.0
-                                    };
-                                    trial(i, ai * s[i])
-                                })
-                                .collect();
-                            evaluate_trial(
-                                ev,
-                                &zt,
-                                &trying,
-                                &mut done,
-                                &mut alpha,
-                                &|k| breaks[k][j],
-                                false,
-                            );
+                            let at = |i: usize| {
+                                let k = grp[i];
+                                let ai = if done[k] {
+                                    alpha[k]
+                                } else if asked[k] {
+                                    breaks[k][j]
+                                } else {
+                                    0.0
+                                };
+                                trial(i, ai * s[i])
+                            };
+                            refill(zt, (0..nz).map(at));
+                            evaluate_trial(ev, zt, asked, done, alpha, &|k| breaks[k][j], false);
                         }
                         for k in 0..ng {
                             if !done[k] {
@@ -4104,35 +4823,38 @@ fn attempt<T: Scalar>(
                         }
                     }
                 }
-                z = (0..nz).map(|i| trial(i, alpha[grp[i]] * s[i])).collect();
-                if let Some(saved) = minimum_eval {
-                    if same_bits(&saved.z, &z) && ev.at(&z).is_none() {
+                let stepped = (0..nz).map(|i| trial(i, alpha[grp[i]] * s[i]));
+                refill(&mut next[0], stepped);
+                std::mem::swap(z, &mut next[0]);
+                if let Some(mut saved) = minimum_eval {
+                    if same_bits(&saved.z, z) && ev.at(z).is_none() {
+                        ev.forget();
                         ev.last = Some(saved);
+                    } else {
+                        saved.vals = None;
+                        ev.former = Some(saved);
                     }
                 }
-                let nb_prev = if blockwise { gmax(&rr) } else { Vec::new() };
                 if blockwise {
+                    gmax(&mut rr.iter().copied(), before);
                     // D256: reuse each block's retained G when the trial
                     // was at the new iterate (D245). Evaluate the others
                     // together.
-                    let mut taken = vec![false; ng];
-                    for (b, t) in taken.iter_mut().enumerate() {
-                        *t = on[b]
-                            && bl.blocks[b]
-                                .iter()
-                                .all(|&i| seen.0[i].to_bits() == z[i].to_bits());
-                    }
-                    let left: Vec<bool> = (0..ng).map(|b| on[b] && !taken[b]).collect();
-                    let raw = if left.iter().any(|&x| x) {
-                        g_at(ev, &z, &|b| left[b])
-                    } else {
-                        Vec::new()
+                    let at_trial = |b: usize| {
+                        let same = |&i: &usize| seen_z[i].to_bits() == z[i].to_bits();
+                        on[b] && bl.blocks[b].iter().all(same)
                     };
+                    refill(taken, (0..ng).map(at_trial));
+                    let left = &mut *asked;
+                    refill(left, (0..ng).map(|b| on[b] && !taken[b]));
+                    if left.contains(&true) {
+                        g_at(ev, z, &|b| left[b], cells, raw);
+                    }
                     for i in 0..nz {
                         let b = grp[i];
                         if taken[b] {
-                            graw[i] = seen.1[i];
-                            g[i] = seen.2[i];
+                            graw[i] = seen_raw[i];
+                            g[i] = seen_g[i];
                         } else if left[b] {
                             graw[i] = raw[i];
                             g[i] = raw[i] * d[i];
@@ -4140,23 +4862,24 @@ fn attempt<T: Scalar>(
                     }
                 } else {
                     // D245: at the last trial's iterate, that trial's G.
-                    g = gs(ev, &z, p);
+                    gs(ev, z, p, g);
                 }
-                rr = reform(&z, &g, l, h);
+                refill(rr, reformed(z, |i| g[i], l, h));
                 let n_prev = n;
-                n = ninf(&rr);
+                n = ninf(rr);
                 if !n.is_finite() {
-                    return Ok((z, false, k));
+                    return Ok((handed(ev, z), false, k));
                 }
                 // Changing the held rows changes the free-row submatrix,
                 // which can be singular with the cached Jacobian.
                 if blockwise {
                     // D256: each block's own step length, contraction and
                     // held rows.
-                    let nb = gmax(&rr);
-                    let mut moved = vec![false; ng];
+                    gmax(&mut rr.iter().copied(), norms);
+                    let (nb, nb_prev, moved) = (&*norms, &*before, &mut *taken);
+                    refill(moved, (0..ng).map(|_| false));
                     for (i, &was_held) in held.iter().enumerate() {
-                        if was_held != at_bound(i, &z, &g) {
+                        if was_held != at_bound(i, z, g) {
                             moved[grp[i]] = true;
                         }
                     }
@@ -4173,41 +4896,41 @@ fn attempt<T: Scalar>(
                             || held
                                 .iter()
                                 .enumerate()
-                                .any(|(i, &was_held)| was_held != at_bound(i, &z, &g)));
+                                .any(|(i, &was_held)| was_held != at_bound(i, z, g)));
                 }
             }
         }
         if blockwise {
             // D256: each block's own test; the attempt converges when every
             // block has.
-            let c = gconv(&z, &g);
-            for (b, (o, &cb)) in on.iter_mut().zip(&c).enumerate() {
+            gconv(z, g, norms);
+            for (b, (o, &cb)) in on.iter_mut().zip(&*norms).enumerate() {
                 if *o && cb <= m.tol {
                     *o = false;
                     if chord {
-                        kept_blocks[b] = BlockEntries::new();
+                        kept_blocks[b].clear();
                     }
                 }
             }
             if on.iter().all(|&x| !x) {
                 // §15.10: G at the solution is each block's last evaluation.
-                ev.keep(&z, Some(graw), None);
-                return Ok((z, true, k));
+                ev.keep(z, Some(graw), None);
+                return Ok((handed(ev, z), true, k));
             }
         } else if m.rel_change.is_none() {
-            if conv(&z, &g) <= m.tol {
-                return Ok((z, true, k));
+            if conv(z, g) <= m.tol {
+                return Ok((handed(ev, z), true, k));
             }
         } else {
-            let onew = observed(ev, &z)?;
-            let met = conv(&z, &g) <= m.tol && ev.rel_met(entries, m, &onew, &o);
+            let onew = observed(ev, z)?;
+            let met = conv(z, g) <= m.tol && ev.rel_met(entries, m, &onew, &o);
             o = onew;
             if met {
-                return Ok((z, true, k));
+                return Ok((handed(ev, z), true, k));
             }
         }
     }
-    Ok((z, false, m.maxiter))
+    Ok((handed(ev, z), false, m.maxiter))
 }
 
 /// Each unknown variable's element count, from its extents.
@@ -4311,10 +5034,10 @@ fn relax_attempt<T: Scalar>(
     let mut next = match resume {
         _ if ev.stage.made.is_some() => {
             let (made, end) = ev.stage.made.take().expect("checked");
-            run = *made;
+            run = made;
             crate::profile::solve_count(crate::profile::Counter::KernelSolves, 1);
             if run.whole {
-                ev.last = None;
+                ev.forget();
             }
             RelaxNext::Done(end)
         }
@@ -4325,58 +5048,30 @@ fn relax_attempt<T: Scalar>(
             RelaxNext::Evaluate { snapped }
         }
         Some((_, Some(RelaxSaved::Done(at_run, ok)))) => {
-            run = *at_run;
+            run = at_run;
             crate::profile::solve_count(crate::profile::Counter::KernelSolves, 1);
             if run.whole {
                 // The last whole evaluation is no longer the warm start's.
-                ev.last = None;
+                ev.forget();
             }
             RelaxNext::Done(ok)
         }
         _ => {
             let rx = m.relax.as_ref().expect("a relax method has its options");
-            let nz = z0.len();
             let names = f.names();
-            let z = proj(z0, l, h);
+            run = Lent::of(entries.map(|e| &e.runs));
+            let begun: &mut RelaxRun = &mut run;
+            refill(&mut begun.z, projected(z0, l, h));
             // Step 1 of the first pass, over the whole domain: the invocation's
             // evaluation at the warm start when the projection changed nothing.
-            ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z);
-            let (vals, g) = ev.both(r, f, &z, p).map_err(fail)?;
-            let sizes: Vec<usize> = match held {
-                Some(h) => h.sizes.clone(),
+            ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &begun.z);
+            let vals = ev.both(r, f, &begun.z, p, &mut begun.g).map_err(fail)?;
+            let sizes: std::borrow::Cow<'_, [usize]> = match held {
+                Some(h) => (&h.sizes[..]).into(),
                 None => vals.iter().map(Vec::len).collect(),
             };
             let slots = RelaxSlots::resolve(entries, bl, rx, names, &sizes, held)?;
-            let tol = if m.tol.is_finite() { m.tol } else { 0.0 };
-            let nb = bl.blocks.len();
-            run = RelaxRun {
-                k: 1,
-                maxiter: m.maxiter,
-                tol,
-                l: l.to_vec(),
-                h: h.to_vec(),
-                slots,
-                z_start: z.clone(),
-                z,
-                vals,
-                g,
-                rate: vec![0.0; nz],
-                phi: vec![0.0; nz],
-                stopped: vec![false; nb],
-                running: (0..nb).collect(),
-                on: (0..nz).collect(),
-                phi_old: vec![0.0; nz],
-                a_old: vec![0.0; nz],
-                snapped_vals: Values::default(),
-                snapped_cells: Vec::new(),
-                in_snapped: Vec::new(),
-                active: Vec::new(),
-                cell_counts: Vec::new(),
-                whole: false,
-                passes: (0, 0),
-            };
-            run.init_active();
-            run.begin_pass();
+            begun.begin(m, slots, bl.blocks.len(), (l, h), vals);
             run.evaluated(false)
         }
     };
@@ -4388,19 +5083,27 @@ fn relax_attempt<T: Scalar>(
     let report = |run: &RelaxRun, ev: &mut Evals, out: &mut Vec<Vec<f64>>| -> Result<(), Error> {
         let reported = &run.slots.reported;
         let z_start = &run.z_start;
-        out.clear();
-        if reported.is_empty() {
-            return Ok(());
-        }
-        if one_block_per_cell {
-            out.extend(reported.iter().map(|&k| run.vals[k].clone()));
+        let kept = |ev: &mut Evals, out: &mut Vec<Vec<f64>>| {
+            if out.is_empty() {
+                *out = std::mem::take(&mut ev.last_pass);
+            }
+        };
+        if reported.is_empty() || one_block_per_cell {
+            kept(ev, out);
+            refill_each(out, reported.iter().map(|&k| &run.vals[k]));
             return Ok(());
         }
         // One more evaluation of the frozen documents.
         ev.profile_frozen_eval(crate::profile::Counter::ObservedEvaluations, z_start);
         let vals = ev.vals(r, f, z_start, p).map_err(fail)?;
-        out.extend(reported.iter().map(|&k| vals[k].clone()));
+        kept(ev, out);
+        refill_each(out, reported.iter().map(|&k| &vals[k]));
         Ok(())
+    };
+    let iterate = |run: &RelaxRun, ev: &mut Evals| {
+        let mut z = std::mem::take(&mut ev.z);
+        refill(&mut z, run.z.iter().copied());
+        z
     };
     loop {
         run.count_passes();
@@ -4408,14 +5111,16 @@ fn relax_attempt<T: Scalar>(
             RelaxNext::Evaluate { snapped } => snapped,
             RelaxNext::Done(RelaxEnd::Stopped) => {
                 report(&run, ev, last_pass)?;
-                return Ok((run.z, true, run.k));
+                return Ok((iterate(&run, ev), true, run.k));
             }
-            RelaxNext::Done(RelaxEnd::NotFinite) => return Ok((run.z, false, run.k)),
+            RelaxNext::Done(RelaxEnd::NotFinite) => {
+                return Ok((iterate(&run, ev), false, run.k));
+            }
             RelaxNext::Done(RelaxEnd::Passes) => {
                 if m.accept {
                     report(&run, ev, last_pass)?;
                 }
-                return Ok((run.z, m.accept, m.maxiter));
+                return Ok((iterate(&run, ev), m.accept, m.maxiter));
             }
         };
         let checkpoint = crate::lanes::node_effect_checkpoint();
@@ -4423,7 +5128,8 @@ fn relax_attempt<T: Scalar>(
             ev.stage.pause = false;
             if let Some(columns) = r.relax_columns(c, &run.z, p).map_err(fail)? {
                 ev.stage.paused = Some(RelaxJob::new(run, snapped, columns, held));
-                return Err(fail(crate::lanes::STOPPED.to_string()));
+                // The caller takes the job and reads none of this.
+                return Ok((Vec::new(), true, 0));
             }
         }
         // The rest of a lane's passes, together with the other lanes'.
@@ -4431,7 +5137,7 @@ fn relax_attempt<T: Scalar>(
             if crate::lanes::node_kernels() {
                 if let Some(columns) = r.relax_columns(c, &run.z, p).map_err(fail)? {
                     let job = RelaxJob::new(run, snapped, columns, held);
-                    crate::lanes::node_kernel(id, checkpoint, job);
+                    crate::lanes::node_kernel(id, checkpoint, Box::new(job));
                     return Err(fail(crate::lanes::STOPPED.to_string()));
                 }
             }
@@ -4443,16 +5149,18 @@ fn relax_attempt<T: Scalar>(
         let at_cells = (bl.cells).filter(|_| run.cells(snapped).len() < run.slots.n_cells);
         let done = match (at_cells, snapped) {
             (Some(c), false) => {
-                let vals = &mut Arc::make_mut(&mut run.vals)[..];
+                let run: &mut RelaxRun = &mut run;
+                let vals = &mut run.vals.writable()[..];
                 let g = Some(&mut run.g[..]);
                 r.at_cells(c, &run.z, &mut xbuf, p, &run.active, g, vals, held)
             }
             // The capacity and stop observeds at the snapped iterate.
             (Some(c), true) => {
+                let run: &mut RelaxRun = &mut run;
                 if run.snapped_vals.is_empty() {
                     run.snapped_vals = run.vals.clone();
                 }
-                let vals = &mut Arc::make_mut(&mut run.snapped_vals)[..];
+                let vals = &mut run.snapped_vals.writable()[..];
                 r.at_cells(
                     c,
                     &run.z,
@@ -4464,9 +5172,10 @@ fn relax_attempt<T: Scalar>(
                     held,
                 )
             }
-            (None, false) => ev.both(r, f, &run.z, p).map(|(vals, g)| {
-                (run.vals, run.g) = (vals, g);
-            }),
+            (None, false) => {
+                let run: &mut RelaxRun = &mut run;
+                (ev.both(r, f, &run.z, p, &mut run.g)).map(|vals| run.vals = vals)
+            }
             (None, true) => ev.vals(r, f, &run.z, p).map(|vals| run.snapped_vals = vals),
         };
         if let Err(e) = done {
@@ -4484,6 +5193,7 @@ fn relax_attempt<T: Scalar>(
 
 /// Where a `relax` attempt reads its observeds, and its blocks and cells:
 /// what its passes do not change.
+#[derive(Default)]
 struct RelaxSlots {
     reported: Vec<usize>,
     one_block_per_cell: bool,
@@ -4626,7 +5336,7 @@ enum RelaxNext {
 /// A `relax` attempt between two evaluations: everything its passes read and
 /// change, so that a lane of a lock-step batch can stop at any of them and
 /// go on later, by itself or with the other lanes ([`relax_lanes`]).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RelaxRun {
     /// The pass, from 1.
     k: usize,
@@ -4669,12 +5379,62 @@ struct RelaxRun {
     passes: (u64, u64),
 }
 
+impl Refilled for Box<RelaxRun> {
+    fn let_go(&mut self) {
+        (self.vals, self.snapped_vals) = Default::default();
+    }
+}
+
 impl RelaxRun {
+    /// Begins an attempt at the iterate and residual that `z` and `g` hold,
+    /// with the observeds `vals` there: fills again all else a former attempt
+    /// left.
+    fn begin(
+        &mut self,
+        m: &SolveMethod,
+        slots: Arc<RelaxSlots>,
+        blocks: usize,
+        (l, h): (&[f64], &[f64]),
+        vals: Values,
+    ) {
+        let nz = self.z.len();
+        self.k = 1;
+        self.maxiter = m.maxiter;
+        self.tol = if m.tol.is_finite() { m.tol } else { 0.0 };
+        refill(&mut self.l, l.iter().copied());
+        refill(&mut self.h, h.iter().copied());
+        self.slots = slots;
+        self.z_start.clone_from(&self.z);
+        (self.vals, self.snapped_vals) = (vals, Values::default());
+        let zeros = [
+            &mut self.rate,
+            &mut self.phi,
+            &mut self.phi_old,
+            &mut self.a_old,
+        ];
+        for v in zeros {
+            v.clear();
+            v.resize(nz, 0.0);
+        }
+        self.stopped.clear();
+        self.stopped.resize(blocks, false);
+        refill(&mut self.running, 0..blocks);
+        refill(&mut self.on, 0..nz);
+        self.snapped_cells.clear();
+        self.whole = false;
+        self.passes = (0, 0);
+        self.init_active();
+        self.begin_pass();
+    }
+
     /// The cells of the blocks still taking passes.
     fn init_active(&mut self) {
         let s = &self.slots;
+        self.cell_counts.clear();
         self.cell_counts.resize(s.n_cells, 0);
+        self.in_snapped.clear();
         self.in_snapped.resize(s.n_cells, false);
+        self.active.clear();
         for &cell in self.on.iter().filter_map(|&i| s.cell_of.get(i)) {
             self.cell_counts[cell] += 1;
         }
@@ -4863,9 +5623,9 @@ impl RelaxRun {
 #[derive(Clone)]
 enum RelaxSaved {
     /// At an evaluation (at a snapped iterate or not) the run stopped at.
-    At(Box<(RelaxRun, bool, Evals)>),
+    At(Box<(Lent<Box<RelaxRun>>, bool, Evals)>),
     /// After its passes, made by [`relax_lanes`].
-    Done(Box<RelaxRun>, RelaxEnd),
+    Done(Lent<Box<RelaxRun>>, RelaxEnd),
 }
 
 /// Where a cell's column of a document's lane programs holds the unknowns
@@ -4892,7 +5652,7 @@ pub struct RelaxColumns {
 
 /// A lane's `relax` attempt handed to [`relax_lanes`] at an evaluation.
 pub(crate) struct RelaxJob {
-    run: RelaxRun,
+    run: Lent<Box<RelaxRun>>,
     next: RelaxNext,
     columns: RelaxColumns,
     frozen: Arc<ReadSlots>,
@@ -4905,11 +5665,11 @@ pub(crate) struct RelaxJob {
 
 impl RelaxJob {
     fn new(
-        run: RelaxRun,
+        run: Lent<Box<RelaxRun>>,
         snapped: bool,
         columns: RelaxColumns,
         held: Option<&HeldElements>,
-    ) -> Box<RelaxJob> {
+    ) -> RelaxJob {
         // Found once for the places in the cells' columns, which with the
         // solve's own slots decide them.
         let s = &run.slots;
@@ -4920,14 +5680,14 @@ impl RelaxJob {
         } else {
             find()
         };
-        Box::new(RelaxJob {
+        RelaxJob {
             run,
             next: RelaxNext::Evaluate { snapped },
             columns,
             frozen,
             failed: false,
             broken: None,
-        })
+        }
     }
 
     pub(crate) fn broken(&self) -> Option<&str> {
@@ -4936,9 +5696,9 @@ impl RelaxJob {
 
     /// The attempt after its passes and how it ended; `None` when an
     /// evaluation failed.
-    fn made(self) -> Option<(Box<RelaxRun>, RelaxEnd)> {
+    fn made(self) -> Option<(Lent<Box<RelaxRun>>, RelaxEnd)> {
         match self.next {
-            RelaxNext::Done(end) if !self.failed => Some((Box::new(self.run), end)),
+            RelaxNext::Done(end) if !self.failed => Some((self.run, end)),
             _ => None,
         }
     }
@@ -4947,9 +5707,7 @@ impl RelaxJob {
     /// evaluation failed.
     pub(crate) fn saved(self) -> Option<Box<dyn std::any::Any>> {
         match self.next {
-            RelaxNext::Done(end) if !self.failed => {
-                Some(Box::new(RelaxSaved::Done(Box::new(self.run), end)))
-            }
+            RelaxNext::Done(end) if !self.failed => Some(Box::new(RelaxSaved::Done(self.run, end))),
             _ => None,
         }
     }
@@ -4978,7 +5736,7 @@ impl LaneRun for RelaxJob {
     /// The iterate at each of the cells still taking passes, or the snapped
     /// iterate at each cell it snapped in.
     fn post(&mut self, requests: &mut [crate::lanes::Request], cell: &mut dyn FnMut(usize)) {
-        let run = &mut self.run;
+        let run: &mut RelaxRun = &mut self.run;
         let snapped = self.next == RelaxNext::Evaluate { snapped: true };
         if snapped && run.snapped_vals.is_empty() {
             run.snapped_vals = run.vals.clone();
@@ -4994,12 +5752,12 @@ impl LaneRun for RelaxJob {
     fn take(&mut self, cell: usize, (du, stride, lane): crate::lanes::LaneColumn<'_>) {
         let value = |o: usize| du[o * stride + lane];
         let snapped = self.next == RelaxNext::Evaluate { snapped: true };
-        let run = &mut self.run;
-        let vals = Arc::make_mut(if snapped {
-            &mut run.snapped_vals
+        let run: &mut RelaxRun = &mut self.run;
+        let vals = if snapped {
+            run.snapped_vals.writable()
         } else {
-            &mut run.vals
-        });
+            run.vals.writable()
+        };
         for &(m, at, o) in &self.frozen[cell] {
             vals[m][at] = value(o);
         }
@@ -5026,10 +5784,9 @@ impl LaneRun for RelaxJob {
 /// Makes the passes of several lanes' `relax` attempts, each from the
 /// evaluation it stopped at to its end, in shared calls ([`run_lanes`]). The
 /// arithmetic of a pass is the same code as in one made alone ([`RelaxRun`]).
-pub(crate) fn relax_lanes<J: AsMut<RelaxJob>>(jobs: &mut [J], batch: Option<usize>) {
+pub(crate) fn relax_lanes(jobs: &mut [&mut RelaxJob], batch: Option<usize>) {
     crate::lanes::RELAX_KERNEL_SOLVES.fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
-    let mut runs: Vec<&mut RelaxJob> = jobs.iter_mut().map(AsMut::as_mut).collect();
-    run_lanes(&mut runs, batch);
+    run_lanes(jobs, batch);
 }
 
 /// A solve's lower and upper bounds and scales, per unknown DOF.
@@ -5072,6 +5829,7 @@ pub fn run_solve<T: Scalar>(
         id,
         None,
     )
+    .map(Lent::keep)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5086,31 +5844,32 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     initial: &[f64],
     id: &str,
     started: Option<SolveStart>,
-) -> Result<SolveOutcome, Error> {
+) -> Result<Lent<SolveOutcome>, Error> {
+    let fresh = || Lent::of(entries.map(|e| &e.evals));
     let (evals, bounds, invariants) = match started {
-        None => (Evals::default(), None, None),
-        Some(SolveStart::Ended(o)) => return *o,
+        None => (fresh(), None, None),
+        Some(SolveStart::Ended(o)) => return o,
         Some(SolveStart::Paused(p)) => {
             let SolvePause {
                 mut evals,
                 bounds,
                 invariants,
                 job,
-            } = *p;
+            } = p;
             match job.made() {
                 Some(made) => {
                     evals.stage.made = Some(made);
                     (evals, Some(bounds), invariants)
                 }
                 // An evaluation of a pass failed: the solve as without lanes.
-                None => (Evals::default(), None, None),
+                None => (fresh(), None, None),
             }
         }
     };
     match solve_from(
         r, entries, info, p, pnames, m, warm, initial, id, evals, bounds, invariants,
     )? {
-        SolveStart::Ended(o) => *o,
+        SolveStart::Ended(o) => o,
         SolveStart::Paused(_) => unreachable!("not asked to pause"),
     }
 }
@@ -5129,12 +5888,12 @@ pub(crate) fn start_solve<T: Scalar>(
     initial: &[f64],
     id: &str,
 ) -> SolveStart {
-    let mut evals = Evals::default();
+    let mut evals = Lent::of(entries.map(|e| &e.evals));
     evals.stage.pause = m.kind == MethodKind::Relax;
     solve_from(
         r, entries, info, p, pnames, m, warm, initial, id, evals, None, None,
     )
-    .unwrap_or_else(|e| SolveStart::Ended(Box::new(Err(e))))
+    .unwrap_or_else(|e| SolveStart::Ended(Err(e)))
 }
 
 /// A solve from its start, or with the `begun` bounds and the `invariants` of
@@ -5150,8 +5909,8 @@ fn solve_from<T: Scalar>(
     warm: &[f64],
     initial: &[f64],
     id: &str,
-    mut evals: Evals,
-    begun: Option<BoxScale>,
+    mut evals: Lent<Evals>,
+    begun: Option<Lent<BoxScale>>,
     invariants: Option<crate::planned::InvariantScope>,
 ) -> Result<SolveStart, Error> {
     let _profiled = crate::profile::solve(id);
@@ -5163,6 +5922,7 @@ fn solve_from<T: Scalar>(
     // box changes nothing.
     if begun.is_none() {
         evals.held = held_of(r, info);
+        evals.spare = entries.map(|e| Arc::clone(&e.values));
     }
     // D251: the invariant observeds of the operators' documents, once per
     // invocation, at the state the invocation holds.
@@ -5170,7 +5930,7 @@ fn solve_from<T: Scalar>(
         Some(evaluated) => Some(evaluated.enter()),
         None => r.enter_invariants(p)?,
     };
-    let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
+    let bounds = |pv: &[f64], evals: &mut Evals, out: &mut BoxScale| -> Result<(), Error> {
         let vals = match &info.frozen {
             Some(Frozen(f)) => {
                 evals.profile_frozen_eval(crate::profile::Counter::StartEvaluations, warm);
@@ -5192,8 +5952,9 @@ fn solve_from<T: Scalar>(
             obs.at(k, e)
         };
         let size = |name: &str| obs.find(name).map(|k| obs.size(k));
-        let (l, h) = info.values_by(pv, &at);
-        let d = info.scale_by(
+        let (l, h, d) = out;
+        info.values_into(pv, &at, l, h);
+        info.scale_into(
             m,
             pv,
             pnames,
@@ -5201,6 +5962,7 @@ fn solve_from<T: Scalar>(
             &at,
             id,
             entries.and_then(|e| e.scales.as_ref()),
+            d,
         )?;
         if let Some(i) = (0..l.len()).find(|&i| l[i] > h[i]) {
             return Err(Error::Run(format!(
@@ -5217,17 +5979,21 @@ fn solve_from<T: Scalar>(
                 info.names[i]
             )));
         }
-        Ok((l, h, d))
+        Ok(())
     };
-    let (mut l, mut h, mut d) = match begun {
+    let mut lhd = match begun {
         Some(b) => b,
-        None => bounds(p, &mut evals)?,
+        None => {
+            let mut b = Lent::of(entries.map(|e| &e.bounds));
+            bounds(p, &mut evals, &mut b)?;
+            b
+        }
     };
     let fz = frozen_of(info, m)?;
     let bl = Blocks::new(info, m, r.ops, entries)?;
     let mut actions = Vec::new();
     let mut last = Vec::new();
-    let ev = &mut evals;
+    let ev: &mut Evals = &mut evals;
     let mut first = |ev: &mut Evals, held: HeldChord<'_>| {
         attempt(
             r,
@@ -5237,10 +6003,10 @@ fn solve_from<T: Scalar>(
             warm,
             p,
             m,
-            &l,
-            &h,
+            &lhd.0,
+            &lhd.1,
             1.0,
-            &d,
+            &lhd.2,
             &[],
             &mut last,
             ev,
@@ -5257,27 +6023,25 @@ fn solve_from<T: Scalar>(
             started
         }
     } else {
-        first(ev, HeldChord::No).or_else(|e| match ev.stage.paused {
-            Some(_) => Ok((Vec::new(), true, 0)),
-            None => Err(e),
-        })?
+        first(ev, HeldChord::No)?
     };
     if let Some(job) = evals.stage.paused.take() {
-        return Ok(SolveStart::Paused(Box::new(SolvePause {
+        return Ok(SolveStart::Paused(SolvePause {
             evals,
-            bounds: (l, h, d),
+            bounds: lhd,
             invariants: (invariants.as_ref())
                 .and_then(|_| crate::planned::InvariantScope::current()),
             job,
-        })));
+        }));
     }
-    let ev = &mut evals;
+    let ev: &mut Evals = &mut evals;
     // Copied only when an action scales a parameter.
     let mut pp = std::borrow::Cow::Borrowed(p);
     for a in &m.recover {
         if ok {
             break;
         }
+        ev.z = std::mem::take(&mut z);
         match a {
             Recover::Underrelax(w) => {
                 actions.push("underrelax".to_string());
@@ -5289,10 +6053,10 @@ fn solve_from<T: Scalar>(
                     warm,
                     &pp,
                     m,
-                    &l,
-                    &h,
+                    &lhd.0,
+                    &lhd.1,
                     *w,
-                    &d,
+                    &lhd.2,
                     &[],
                     &mut last,
                     ev,
@@ -5309,10 +6073,10 @@ fn solve_from<T: Scalar>(
                     warm,
                     &pp,
                     m,
-                    &l,
-                    &h,
+                    &lhd.0,
+                    &lhd.1,
                     1.0,
-                    &d,
+                    &lhd.2,
                     fr,
                     &mut last,
                     ev,
@@ -5329,9 +6093,12 @@ fn solve_from<T: Scalar>(
                     if ok {
                         break;
                     }
+                    if !z.is_empty() {
+                        ev.z = std::mem::take(&mut z);
+                    }
                     pp.to_mut()[i] *= by;
                     ev.parameters_changed();
-                    (l, h, d) = bounds(&pp, ev)?;
+                    bounds(&pp, ev, &mut lhd)?;
                     actions.push("scale_param".to_string());
                     (z, ok, it) = attempt(
                         r,
@@ -5341,10 +6108,10 @@ fn solve_from<T: Scalar>(
                         warm,
                         &pp,
                         m,
-                        &l,
-                        &h,
+                        &lhd.0,
+                        &lhd.1,
                         1.0,
-                        &d,
+                        &lhd.2,
                         &[],
                         &mut last,
                         ev,
@@ -5362,10 +6129,10 @@ fn solve_from<T: Scalar>(
                     initial,
                     &pp,
                     m,
-                    &l,
-                    &h,
+                    &lhd.0,
+                    &lhd.1,
                     1.0,
-                    &d,
+                    &lhd.2,
                     &[],
                     &mut last,
                     ev,
@@ -5392,10 +6159,10 @@ fn solve_from<T: Scalar>(
                     warm,
                     &pp,
                     &m2,
-                    &l,
-                    &h,
+                    &lhd.0,
+                    &lhd.1,
                     1.0,
-                    &d,
+                    &lhd.2,
                     &[],
                     &mut last,
                     ev,
@@ -5409,9 +6176,13 @@ fn solve_from<T: Scalar>(
     if let (true, true, Some(rx), Some(f)) = (ok, last.is_empty(), m.relax.as_ref(), fz) {
         if !rx.last_pass.is_empty() {
             ev.profile_frozen_eval(crate::profile::Counter::ObservedEvaluations, &z);
-            let vals = ev
-                .vals(r, f, &z, &pp)
-                .map_err(|e| Error::Run(format!("solve: the frozen documents: {e}")))?;
+            let vals = match ev.vals(r, f, &z, &pp) {
+                Ok(vals) => vals,
+                Err(e) => {
+                    ev.z = z;
+                    return Err(Error::Run(format!("solve: the frozen documents: {e}")));
+                }
+            };
             for o in rx.last_pass.values() {
                 let k = f.names().iter().position(|x| x == o).ok_or_else(|| {
                     Error::Config(format!(
@@ -5422,7 +6193,17 @@ fn solve_from<T: Scalar>(
             }
         }
     }
-    let (mut lower, mut upper, mut degenerate) = (vec![], vec![], vec![]);
+    let mut o = Lent::of(entries.map(|e| &e.outcomes));
+    let (l, h, _) = &*lhd;
+    let SolveOutcome {
+        lower,
+        upper,
+        degenerate,
+        ..
+    } = &mut *o;
+    for set in [&mut *lower, &mut *upper, &mut *degenerate] {
+        set.clear();
+    }
     if ok && m.kind == MethodKind::Relax {
         // A relax iterate is not moved: its active set is the elements at a
         // bound, none degenerate (§15.9).
@@ -5435,7 +6216,8 @@ fn solve_from<T: Scalar>(
         }
     } else if ok {
         // D245: G at the solution is the attempt's last evaluation.
-        let g = ev.g(r, &z, &pp);
+        let mut g = std::mem::take(&mut ev.g);
+        ev.g_into(r, &z, &pp, &mut g);
         let eps = if m.tol.is_finite() { m.tol } else { 0.0 };
         for i in 0..z.len() {
             if !(l[i].is_finite() || h[i].is_finite()) {
@@ -5457,28 +6239,42 @@ fn solve_from<T: Scalar>(
                 degenerate.push(i);
             }
         }
+        ev.g = g;
     }
-    let last_pass_elements = match (&evals.held, m.relax.as_ref(), fz) {
-        (Some(h), Some(rx), Some(f)) if ok => Some(
-            rx.last_pass
-                .values()
-                .filter_map(|o| f.names().iter().position(|x| x == o))
-                .map(|k| h.elements[k].clone())
-                .collect(),
-        ),
-        _ => None,
-    };
-    Ok(SolveStart::Ended(Box::new(Ok(SolveOutcome {
-        z,
-        ok,
-        iterations: it,
-        recover: actions,
-        lower,
-        upper,
-        degenerate,
-        last_pass: if ok { last } else { Vec::new() },
-        last_pass_elements,
-    }))))
+    (o.ok, o.iterations, o.recover) = (ok, it, actions);
+    refill(&mut o.z, z.iter().copied());
+    ev.z = z;
+    if ok {
+        refill_each(&mut o.last_pass, last.iter());
+        match (&ev.held, m.relax.as_ref(), fz) {
+            (Some(held), Some(rx), Some(f)) => {
+                let out = o.last_pass_elements.get_or_insert_default();
+                out.resize_with(rx.last_pass.len(), Vec::new);
+                let targets =
+                    (rx.last_pass.values()).filter_map(|o| f.names().iter().position(|x| x == o));
+                let mut n = 0;
+                for k in targets {
+                    out[n].clone_from(&held.elements[k]);
+                    n += 1;
+                }
+                out.truncate(n);
+            }
+            _ => o.last_pass_elements = None,
+        }
+    } else {
+        // Nothing of the solve before: a failed one has no last pass.
+        let SolveOutcome {
+            last_pass,
+            last_pass_elements,
+            ..
+        } = &mut *o;
+        last_pass.iter_mut().for_each(Vec::clear);
+        last_pass_elements.iter_mut().flatten().for_each(Vec::clear);
+    }
+    if !last.is_empty() {
+        ev.last_pass = last;
+    }
+    Ok(SolveStart::Ended(Ok(o)))
 }
 
 /// The active set per bounded unknown variable, element positions 0-based
@@ -5491,9 +6287,13 @@ pub fn active_sets(info: &AlgebraicInfo, o: &SolveOutcome) -> BTreeMap<String, A
     let mut out: BTreeMap<String, ActiveSet> = BTreeMap::new();
     for (set, k) in [(&o.lower, 0), (&o.upper, 1), (&o.degenerate, 2)] {
         for &i in set {
-            let z = &info.names[i];
-            let e = out.entry(z.clone()).or_default();
-            let pos = i - first[z.as_str()];
+            let z = info.names[i].as_str();
+            let pos = i - first[z];
+            // The name is copied once for an unknown, not for each element.
+            if !out.contains_key(z) {
+                out.insert(z.to_string(), ActiveSet::default());
+            }
+            let e = out.get_mut(z).expect("inserted");
             match k {
                 0 => e.lower.push(pos),
                 1 => e.upper.push(pos),
@@ -5532,23 +6332,18 @@ pub struct SolveSpec<T: Scalar> {
 /// ([`InPlace`]), each the length of the state, shared by every solve of a
 /// schedule: as many as threads solve at once, and none until a solve
 /// evaluates its residual operator.
-pub(crate) struct OutputPool<T>(std::sync::Mutex<Vec<Vec<T>>>);
+pub(crate) struct OutputPool<T> {
+    outputs: Spare<Vec<T>>,
+    /// The unknowns' start values of the solves under way.
+    starts: Spare<Vec<T>>,
+}
 
 impl<T> Default for OutputPool<T> {
     fn default() -> Self {
-        OutputPool(std::sync::Mutex::new(Vec::new()))
-    }
-}
-
-impl<T> OutputPool<T> {
-    fn take(&self) -> Vec<T> {
-        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        kept.pop().unwrap_or_default()
-    }
-
-    fn give(&self, out: Vec<T>) {
-        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        kept.push(out);
+        OutputPool {
+            outputs: Spare::default(),
+            starts: Spare::default(),
+        }
     }
 }
 
@@ -5749,9 +6544,9 @@ pub fn solve_adjoint<T: Scalar>(
 ) -> Result<(), Error> {
     let nz = info.dofs.len();
     let n = lam.len();
-    let a = r.gz(z, p);
+    let a = r.execution().gz_with_entries(z, p, None);
     let bl = Blocks::adjoint(info);
-    let ms = block_matrices((&a).into(), &[0.0], held, &bl, None)?;
+    let ms = block_matrices((&a[..]).into(), &[0.0], held, &bl, None)?;
     let mut nu = vec![0.0; nz];
     for (blk, mm) in bl.blocks.iter().zip(&ms) {
         let k = blk.len();
@@ -5909,9 +6704,9 @@ pub fn solve_tangent<T: Scalar>(
         }
         rhs[i] += dot(&row, dp);
     }
-    let a = r.gz(z, p);
+    let a = r.execution().gz_with_entries(z, p, None);
     let bl = Blocks::adjoint(info);
-    linsolve(&a, &mut [0.0], held, &rhs, &bl, false, &[], &[], None)?
+    linsolve(&a[..], &mut [0.0], held, &rhs, &bl, false, &[], &[], None)?
         .ok_or_else(|| Error::Run("solve tangent: the free block is singular".into()))
 }
 
@@ -5958,13 +6753,14 @@ pub(crate) fn replay_held_with_entries<T: Scalar>(
             }
         }
         let a = r.gz_with_entries(&z, p, entries);
-        let s =
-            linsolve(&a, &mut [0.0], held, &g, &bl, false, &[], &[], None)?.ok_or_else(|| {
+        let s = linsolve(&a[..], &mut [0.0], held, &g, &bl, false, &[], &[], None)?.ok_or_else(
+            || {
                 Error::Run(format!(
                     "solve replay: the free block is singular at t = {}",
                     r.t
                 ))
-            })?;
+            },
+        )?;
         let ns = ninf(&s);
         if ns >= prev {
             break;
@@ -6308,7 +7104,7 @@ mod relax_cell_tests {
                 h: vec![2.0; nz],
                 slots: Arc::new(slots),
                 z: (0..nz).map(|_| next()).collect(),
-                vals: Arc::new(vec![vec![0.0; nz]; 4]),
+                vals: vec![vec![0.0; nz]; 4].into(),
                 g: vec![0.0; nz],
                 z_start: vec![0.0; nz],
                 rate: vec![0.0; nz],
@@ -6362,7 +7158,7 @@ mod relax_cell_tests {
                     (0..nz).map(|_| f64::from(next() < 0.02)).collect(),
                 ];
                 for r in [&mut run, &mut masked] {
-                    (r.g, r.vals) = (g.clone(), Arc::new(vals.clone()));
+                    (r.g, r.vals) = (g.clone(), vals.clone().into());
                     if case % 10 == 9 && r.k == 4 {
                         // Fails the attempt, or lies in a stopped block.
                         r.g[case as usize % nz] = f64::NAN;
@@ -6393,10 +7189,10 @@ mod relax_cell_tests {
                             }
                         };
                         let all = vals.iter();
-                        Arc::new(
-                            all.map(|v| v.iter().enumerate().map(of_unknown).collect())
-                                .collect(),
-                        )
+                        let lists: Vec<Vec<f64>> = all
+                            .map(|v| v.iter().enumerate().map(of_unknown).collect())
+                            .collect();
+                        Values::from(lists)
                     };
                     run.snapped_vals = at_snapped(&|_| f64::NAN);
                     masked.snapped_vals = at_snapped(&|x| x);
@@ -6765,6 +7561,19 @@ impl FrozenEval for RestrictedFrozen {
         self.inner.values_held(held, x, residual, p, t)
     }
 
+    fn values_held_into(
+        &self,
+        held: &HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+        vals: &mut Vec<Vec<f64>>,
+        g: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        (self.inner).values_held_into(held, x, residual, p, t, vals, g)
+    }
+
     fn has_jacobian(&self) -> bool {
         self.inner.has_jacobian()
     }
@@ -6845,10 +7654,10 @@ mod held_references {
     #[test]
     fn a_write_into_a_holders_values_leaves_the_kept_evaluation() {
         let mut ev = Evals::default();
-        ev.keep(&[1.0], None, Some(Arc::new(vec![vec![1.0, 2.0]])));
+        ev.keep(&[1.0], None, Some(vec![vec![1.0, 2.0]].into()));
         let mut taken = ev.at(&[1.0]).unwrap().vals.clone().unwrap();
         // As a pass at cells writes its cells' elements.
-        Arc::make_mut(&mut taken)[0][1] = 9.0;
+        taken.writable()[0][1] = 9.0;
         assert_eq!(
             **ev.at(&[1.0]).unwrap().vals.as_ref().unwrap(),
             [vec![1.0, 2.0]]
@@ -6859,7 +7668,7 @@ mod held_references {
     #[test]
     fn changed_parameters_are_not_served_the_evaluation_before() {
         let mut ev = Evals::default();
-        ev.keep(&[1.0], Some(vec![3.0]), Some(Values::default()));
+        ev.keep(&[1.0], Some(&[3.0]), Some(Values::default()));
         assert!(ev.has_vals(&[1.0]) && !ev.has_vals(&[2.0]));
         // -0.0 and 0.0 are different iterates.
         assert!(!ev.has_vals(&[-1.0]));
@@ -6867,8 +7676,8 @@ mod held_references {
         assert!(!ev.has_vals(&[1.0]));
         assert!(ev.at(&[1.0]).is_none());
         // What is kept now replaces it.
-        ev.keep(&[1.0], Some(vec![4.0]), None);
-        assert_eq!(ev.at(&[1.0]).unwrap().g, Some(vec![4.0]));
+        ev.keep(&[1.0], Some(&[4.0]), None);
+        assert_eq!(ev.at(&[1.0]).unwrap().g(), Some(&[4.0][..]));
         assert!(!ev.has_vals(&[1.0]));
     }
 
@@ -6890,7 +7699,7 @@ mod held_references {
         assert_eq!(r.state_f64(&[5.0, 6.0]), [1.0, 5.0, 3.0, 6.0]);
         // The residual starts at zero at the unknowns whatever the shared
         // buffer held.
-        outputs.give(vec![7.0; 4]);
+        outputs.outputs.give(vec![7.0; 4]);
         assert_eq!(r.g(&[21.0, 41.0], &[]), [0.0, 0.0]);
         at.restore();
         assert_eq!(model, [1.0, 2.0, 3.0, 4.0]);
@@ -6965,5 +7774,198 @@ mod held_references {
         };
         assert_eq!((v.size(0), v.at(0, 1)), (3, 5.0));
         v.at(0, 0);
+    }
+}
+
+/// The buffers a node's solves take and give back hold what fresh ones would.
+#[cfg(test)]
+mod kept_buffers {
+    use super::*;
+
+    #[test]
+    fn a_refilled_jacobian_holds_the_sums_of_a_tree() {
+        let node = SolveEntries::new(0);
+        // Keys out of order and repeated; values whose sum depends on the
+        // order, and a lone -0.0, which a sum from zero makes 0.0.
+        let first = [
+            ((1, 0), 1e16),
+            ((0, 2), -0.0),
+            ((1, 0), 1.0),
+            ((0, 0), 0.1),
+            ((1, 0), -1e16),
+        ];
+        let other = [((2, 2), 3.0), ((0, 2), 0.5), ((2, 2), 0.25)];
+        let bits = |e: &[((usize, usize), f64)]| -> Vec<_> {
+            e.iter().map(|&(k, v)| (k, v.to_bits())).collect()
+        };
+        let mut buffer = std::ptr::null();
+        // The same keys with other values, other keys, and the first again.
+        for (case, terms) in [&first[..], &first[..], &other[..], &first[..]]
+            .into_iter()
+            .enumerate()
+        {
+            let scale = 1.0 + case as f64;
+            let mut a = FormedEntries::empty(Some(&node));
+            a.of.terms.clear();
+            let mut tree = Entries::new();
+            for &(k, v) in terms {
+                a.of.terms.push((k, v * scale));
+                *tree.entry(k).or_insert(0.0) += v * scale;
+            }
+            a.of.sum();
+            let tree: EntryList = tree.into_iter().collect();
+            assert_eq!(bits(&a), bits(&tree), "case {case}");
+            if case > 0 {
+                assert_eq!(a.as_ptr(), buffer, "case {case} took another buffer");
+            }
+            buffer = a.as_ptr();
+            // What a solve drops from its copy does not reach the next.
+            a.retain(|&((row, _), _)| row == 0);
+        }
+        assert_eq!(node.jacobians.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn value_lists_return_when_the_last_holder_lets_go() {
+        let node = SolveEntries::new(0);
+        let spare = || node.values.0.lock().unwrap().len();
+        let fill = |x: f64| {
+            Values::filled(Some(&node.values), |v| {
+                v.observeds.resize_with(1, Vec::new);
+                v.observeds[0].clear();
+                v.observeds[0].push(x);
+                Ok::<_, String>(())
+            })
+            .unwrap()
+        };
+        let kept = fill(1.0);
+        let mut written = kept.clone();
+        written.writable()[0][0] = 2.0;
+        assert_eq!((kept[0][0], written[0][0]), (1.0, 2.0));
+        let second = kept.clone();
+        drop(kept);
+        assert_eq!(spare(), 0);
+        drop(second);
+        drop(written);
+        assert_eq!(spare(), 2);
+        // Two are never more than were in use at once.
+        drop((fill(3.0), fill(4.0)));
+        assert_eq!(spare(), 2);
+    }
+
+    /// A capacity of 3 for the one unknown, except beyond `p[1]`, where the
+    /// evaluation fails.
+    struct Capacity([String; 1]);
+
+    impl FrozenEval for Capacity {
+        fn values(&self, x: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+            (x[0] <= p[1])
+                .then(|| vec![vec![3.0]])
+                .ok_or_else(|| "beyond".to_string())
+        }
+
+        fn has_jacobian(&self) -> bool {
+            false
+        }
+
+        fn jacobian(&self, _: &[f64], _: &[f64], _: f64) -> Result<Entries, String> {
+            unreachable!()
+        }
+
+        fn jacobian_at(
+            &self,
+            _: &[f64],
+            _: &[Vec<f64>],
+            _: &[f64],
+            _: f64,
+        ) -> Result<Entries, String> {
+            unreachable!()
+        }
+
+        fn names(&self) -> &[String] {
+            &self.0
+        }
+    }
+
+    #[test]
+    fn what_a_solve_works_in_returns_to_the_node_however_it_ends() {
+        let info = AlgebraicInfo {
+            dofs: vec![0],
+            names: vec!["z".into()],
+            lower: vec![Some(Bound::Const(0.0))],
+            upper: vec![Some(Bound::Const(2.0))],
+            frozen: Some(Frozen(Arc::new(Capacity(["capacity".into()])))),
+            extents: [("z".to_string(), vec![1])].into(),
+            ..AlgebraicInfo::concat(&[])
+        };
+        let method = |maxiter: usize, recover: Value| {
+            let m = serde_json::json!({"relax": {"capacity": {"z": "capacity"}},
+                "maxiter": maxiter, "recover": recover});
+            SolveMethod::from_json(&m, "kept").unwrap()
+        };
+        let none = || serde_json::json!([]);
+        let back = || serde_json::json!(["revert_warm_start"]);
+        let r = SolveResidual::<f64> {
+            ops: &[Arc::new(crate::toy::Source)],
+            dofs: &[0],
+            u: SolveState::Values(&[0.0]),
+            t: 0.0,
+            team: None,
+        };
+        let node = SolveEntries::new(1);
+        let solve = |m: &SolveMethod, beyond: f64| {
+            let p = [1.0, beyond];
+            let start = [2.0];
+            run_solve_with_entries(
+                &r,
+                Some(&node),
+                &info,
+                &p,
+                &[],
+                m,
+                &[0.0],
+                &start,
+                "kept",
+                None,
+            )
+            .map(|o| (o.ok, o.z.clone(), o.recover.len()))
+        };
+        // The first solve makes what the later ones work in.
+        assert_eq!(
+            solve(&method(9, none()), 9.0).unwrap(),
+            (true, vec![2.0], 0)
+        );
+        fn one<B>(spare: &Spare<B>) -> usize {
+            spare.0.lock().unwrap().len()
+        }
+        let run = || &*node.runs.0.lock().unwrap()[0] as *const RelaxRun;
+        let first = run();
+        let check = |how: &str| {
+            let kept = [
+                one(&node.bounds),
+                one(&node.evals),
+                one(&node.runs),
+                one(&node.outcomes),
+            ];
+            assert_eq!((kept, run()), ([1; 4], first), "{how}");
+        };
+        check("solved");
+        assert!(!solve(&method(1, none()), 9.0).unwrap().0);
+        check("not converged");
+        assert!(solve(&method(9, none()), 1.0).is_err());
+        check("an evaluation of a pass failed");
+        assert!(solve(&method(9, none()), -1.0).is_err());
+        check("the evaluation of the bounds failed");
+        assert_eq!(
+            solve(&method(1, back()), 9.0).unwrap(),
+            (true, vec![2.0], 1)
+        );
+        check("recovered");
+        // The values of an evaluation return too, and no more than were taken.
+        let lists = one(&node.values);
+        for _ in 0..3 {
+            solve(&method(9, none()), 9.0).unwrap();
+        }
+        assert!(lists > 0 && one(&node.values) == lists);
     }
 }
