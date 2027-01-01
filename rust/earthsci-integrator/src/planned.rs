@@ -12145,7 +12145,7 @@ mod tests {
             let point = wide::WidePoint {
                 column: 0,
                 group,
-                u: &[0.0; 4],
+                u: wide::WideState::Whole(&[0.0; 4]),
                 cell: &[group as i32 + 1],
                 p: &[],
                 t: 0.0,

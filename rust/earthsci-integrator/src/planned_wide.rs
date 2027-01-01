@@ -16,13 +16,50 @@ use crate::lanes::{CellLanes, Inputs, Request};
 use std::cell::Cell;
 use std::rc::Rc;
 
+/// The model state a lane evaluates at.
+pub(crate) enum WideState<'a, T> {
+    Whole(&'a [T]),
+    /// `model` with the values `own` at `dofs`: a leaf's state over the
+    /// background that its lanes share.
+    Over {
+        model: &'a [T],
+        dofs: &'a crate::leaf::LeafDofs,
+        own: &'a [T],
+    },
+}
+
+impl<T> WideState<'_, T> {
+    fn model(&self) -> &[T] {
+        match *self {
+            WideState::Whole(u) => u,
+            WideState::Over { model, .. } => model,
+        }
+    }
+
+    /// The values the lane has of its own.
+    fn own(&self) -> &[T] {
+        match *self {
+            WideState::Whole(_) => &[],
+            WideState::Over { own, .. } => own,
+        }
+    }
+
+    /// Whose elements these are ([`crate::leaf::LeafDofs::id`]; 0: none).
+    fn owner(&self) -> u64 {
+        match *self {
+            WideState::Whole(_) => 0,
+            WideState::Over { dofs, .. } => dofs.id(),
+        }
+    }
+}
+
 /// One lane of a wide evaluation: the column of a lifted run it is of (0 in
 /// any other run), the group, its cell, and the state, parameters, time and
 /// handed-on values its node evaluates at.
 pub(crate) struct WidePoint<'a, T> {
     pub(crate) column: usize,
     pub(crate) group: usize,
-    pub(crate) u: &'a [T],
+    pub(crate) u: WideState<'a, T>,
     pub(crate) cell: &'a [i32],
     pub(crate) p: &'a [f64],
     pub(crate) t: f64,
@@ -70,7 +107,12 @@ impl HandedInputs {
 struct GroupInputs {
     /// The group's cell.
     cell: Vec<i32>,
-    /// `(position in the column, element of the model state)`.
+    /// Whose elements the lane has values of its own for
+    /// ([`WideState::owner`]), and `(position in the column, place among
+    /// them)`.
+    owner: u64,
+    own: Vec<(usize, usize)>,
+    /// `(position in the column, element of the model state)` of the others.
     model: Vec<(usize, usize)>,
     handed: Vec<HandedInputs>,
     /// `(position in the column, place among the lane's results of the
@@ -155,6 +197,9 @@ pub(crate) struct WideResults {
     /// Per lane, why it has no result.
     failed: Vec<Option<String>>,
 }
+
+/// One bit per document in the consumption mask below.
+pub(crate) const MAX_DOCUMENTS: usize = u64::BITS as usize;
 
 /// A node run's results, its lane, and the bits of the results it has taken.
 type Taking = (Rc<Vec<WideResults>>, usize, u64);
@@ -348,7 +393,58 @@ impl PlannedFrozen {
     }
 }
 
+/// A plain stage document with a lane program covering the entire batch.
+pub(crate) struct WideStage<'a> {
+    doc: WideDoc<'a>,
+    scope: Arc<ScopeCells>,
+    lanes: Arc<CellLanes>,
+}
+
+impl WideStage<'_> {
+    pub(crate) fn evaluate<T: Scalar>(&self, points: &[WidePoint<'_, T>]) -> WideResults {
+        // Plain stages have no held or handed inputs to resolve in group_inputs.
+        self.doc
+            .evaluate_lanes(&self.scope, self.lanes.clone(), points, None, None, &[])
+            .expect("plain stage inputs")
+    }
+}
+
 impl PlannedOperator {
+    /// The document of the right-hand side, or of the Jacobian, for lanes
+    /// that evaluate it together before each takes its own. `None` where it
+    /// reads more than the state, the parameters and the forcing.
+    pub(crate) fn wide_stage<'c>(
+        &self,
+        call: Call,
+        sets: &[String],
+        mut cells: impl Iterator<Item = &'c [i32]>,
+    ) -> Option<WideStage<'_>> {
+        let doc = match call {
+            Call::Jac => self.jacobian.as_ref()?,
+            _ => &self.rhs,
+        };
+        let plain = self.switching.is_none()
+            && self.held.is_none()
+            && doc.held.is_none()
+            && doc.handed.slots.is_empty()
+            && doc.remap.is_none()
+            && doc.shifts.is_empty();
+        if !plain {
+            return None;
+        }
+        let scope = doc.cells_over(sets)?;
+        let lanes = doc.cell_lanes(&scope, cells.next()?)?;
+        cells.all(|cell| lanes.holds(cell)).then_some(WideStage {
+            doc: WideDoc {
+                doc,
+                from: None,
+                held: None,
+            },
+            scope,
+            lanes,
+        })
+    }
+
     /// The documents of a right-hand-side evaluation at the start of a leaf's
     /// step in a group of `sets`: the held inputs', when it has them, and its
     /// own. `None` where a group's evaluations are not only these, each at the
@@ -457,8 +553,18 @@ impl WideDoc<'_> {
             }
             model.retain(|&(k, _)| inputs.iter().all(|&(at, _)| at != k));
         }
+        let mut own = Vec::new();
+        if let WideState::Over { dofs, .. } = point.u {
+            model.retain(|&(k, i)| {
+                let place = dofs.binary_search(&i);
+                own.extend(place.map(|j| (k, j)));
+                place.is_err()
+            });
+        }
         Some(GroupInputs {
             cell: point.cell.to_vec(),
+            owner: point.u.owner(),
+            own,
             model,
             handed,
             held: inputs,
@@ -505,16 +611,32 @@ impl WideDoc<'_> {
             let places: Vec<usize> = own_places.iter().map(|x| x.0).collect();
             lanes = lanes.holding(&places)?;
         }
+        self.evaluate_lanes(&scope, lanes, points, batch, held, &own_places)
+    }
+
+    fn evaluate_lanes<T: Scalar>(
+        &self,
+        scope: &ScopeCells,
+        lanes: Arc<CellLanes>,
+        points: &[WidePoint<'_, T>],
+        batch: Option<usize>,
+        held: Option<&WideResults>,
+        own_places: &[(usize, usize)],
+    ) -> Option<WideResults> {
+        let doc = self.doc;
         let width = lanes.n_scattered();
         let mut failed: Vec<Option<String>> = vec![None; points.len()];
         let mut requests: Vec<Option<Request>> = Vec::with_capacity(points.len());
-        let mut kept = scope.wide.lock().expect("wide inputs");
-        let kept = &mut *kept;
+        // While another thread evaluates its lanes, these find the places of
+        // their inputs again rather than wait.
+        let mut found = WideInputs::default();
+        let mut kept = scope.wide.try_lock().ok();
+        let kept = kept.as_deref_mut().unwrap_or(&mut found);
         for q in points {
             let fits = |g: &GroupInputs| {
                 let laid_out =
                     |h: &HandedInputs| (q.values(h.source)).is_none_or(|v| h.fits(&v.vals));
-                g.cell == q.cell && g.handed.iter().all(laid_out)
+                g.cell == q.cell && g.owner == q.u.owner() && g.handed.iter().all(laid_out)
             };
             if !kept.groups.get(&q.group).is_some_and(fits) {
                 let inputs = self.group_inputs(&lanes, q, held)?;
@@ -536,7 +658,7 @@ impl WideDoc<'_> {
                 Some(b) => b,
                 None => {
                     let last = kept.of_column.get(&q.column);
-                    let base = Base::new(doc, &lanes, forcing, q.p, &own_places, last);
+                    let base = Base::new(doc, &lanes, forcing, q.p, own_places, last);
                     if let Ok(inputs) = &base.inputs {
                         kept.of_column.insert(q.column, Arc::clone(inputs));
                     }
@@ -629,8 +751,12 @@ impl WideDoc<'_> {
         let mut r = request.unwrap_or_else(|| lanes.empty_request(of, q.cell));
         r.set_at(of, q.t);
         r.hold(own);
+        let (model, own) = (q.u.model(), q.u.own());
         for &(k, i) in &inputs.model {
-            r.set(k, q.u[i].to_f64());
+            r.set(k, model[i].to_f64());
+        }
+        for &(k, j) in &inputs.own {
+            r.set(k, own[j].to_f64());
         }
         for h in &inputs.handed {
             let v = q.values(h.source).ok_or(
