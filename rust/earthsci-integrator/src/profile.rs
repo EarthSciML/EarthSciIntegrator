@@ -451,15 +451,10 @@ pub(crate) fn document<R>(name: &str, at: At, served: usize, f: impl FnOnce() ->
 /// [`document`] of an evaluation over the whole domain; `whole` says why it
 /// is not at a group's cells, `None` outside a group.
 #[inline]
-pub(crate) fn whole_document<R>(
-    name: &str,
-    whole: impl FnOnce() -> Option<Arc<str>>,
-    f: impl FnOnce() -> R,
-) -> R {
+pub(crate) fn whole_document<R>(name: &str, whole: Option<Arc<str>>, f: impl FnOnce() -> R) -> R {
     if !active() {
         return f();
     }
-    let whole = whole();
     timed_document_because(name, At::Domain, f, |_| 0, true, whole)
 }
 

@@ -2605,6 +2605,28 @@ thread_local! {
     /// The cells of the innermost [`CellScope`] on this thread: the sets and
     /// the cells' 1-based indices on them (`[D, n]`, column-major).
     static CELL_SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    // A whole-domain override changes CELL_SCOPE but stays in the group.
+    static GROUP_SETS: RefCell<Option<Arc<[String]>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct GroupScope {
+    _cells: CellScope,
+    prev: Option<Arc<[String]>>,
+}
+
+impl GroupScope {
+    pub(crate) fn enter(sets: Arc<[String]>, cells: Arc<[i32]>) -> Self {
+        Self {
+            prev: GROUP_SETS.with(|g| g.replace(Some(sets.clone()))),
+            _cells: CellScope::enter(sets, cells),
+        }
+    }
+}
+
+impl Drop for GroupScope {
+    fn drop(&mut self) {
+        GROUP_SETS.with(|g| g.replace(self.prev.take()));
+    }
 }
 
 /// While alive, the plan documents this thread evaluates are evaluated
@@ -3387,16 +3409,19 @@ impl Document {
         self.cells_or_why(sets).ok()
     }
 
-    /// Why an evaluation over the whole domain here is not at the cells of
-    /// the current [`CellScope`]; `None` outside one (spec/profile.md §3.5).
+    /// Record a whole-domain evaluation inside a group even when profiling
+    /// is off. Capability checks alone never enter the tally.
     fn whole_in_group(&self) -> Option<Arc<str>> {
-        let (sets, _) = cell_scope()?;
-        let beyond = || Arc::from(crate::profile::BEYOND_THE_GROUP);
-        Some(self.cells_or_why(&sets).err().unwrap_or_else(beyond))
+        let sets = GROUP_SETS.with(|g| g.borrow().clone())?;
+        match self.cells_or_why(&sets) {
+            Err(why) => {
+                self.timeline.whole_in_groups.push(&self.label, &sets, &why);
+                Some(why)
+            }
+            Ok(_) => crate::profile::enabled().then(|| Arc::from(crate::profile::BEYOND_THE_GROUP)),
+        }
     }
 
-    /// [`Self::cells_over`], or why the document has none, which the plan's
-    /// record keeps ([`PassTally::whole_in_groups`]).
     fn cells_or_why(&self, sets: &[String]) -> Result<Arc<ScopeCells>, Arc<str>> {
         let mut built = self.at_cells.lock().expect("cell programs");
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
@@ -3408,10 +3433,6 @@ impl Document {
             .cell_program(&sets, SCOPE_CELL_CAPACITY)
             .map(|cp| ScopeCells::new(cp, Arc::clone(&sets)))
             .map_err(Arc::<str>::from);
-        if let Err(why) = &c {
-            let whole = &self.timeline.whole_in_groups;
-            whole.push(&self.label, &sets, why);
-        }
         built.push((sets, c.clone()));
         c
     }
@@ -3630,7 +3651,7 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let whole = || self.whole_in_group();
+        let whole = self.whole_in_group();
         crate::profile::whole_document(&self.label, whole, || {
             let fs = self.inputs(Some(u), p, t)?;
             let mut keep = Vec::new();
@@ -3683,11 +3704,11 @@ impl Document {
         };
         // A lane's evaluation in a lock-step round's first pass is only
         // collected: the evaluation counted is the second pass's.
-        if !crate::profile::enabled() || crate::lanes::round_collecting() {
+        if (scoped.is_some() && !crate::profile::enabled()) || crate::lanes::round_collecting() {
             return self.eval_with_scope_inner(u, p, t, scoped, g);
         }
         let Some((sc, cells)) = &scoped else {
-            let whole = || self.whole_in_group();
+            let whole = self.whole_in_group();
             return crate::profile::whole_document(&self.label, whole, || {
                 self.eval_with_scope_inner(u, p, t, None, g)
             });

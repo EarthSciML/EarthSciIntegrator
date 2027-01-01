@@ -613,7 +613,7 @@ pub(crate) struct HostLanes<'l, 'a, T: Scalar> {
     /// The lanes' factors when `static_block_lu` serves them together.
     pub factors: &'l mut StaticLanes<T>,
     /// Enters lane `l`'s cell scope for the duration of its evaluations.
-    pub scope: &'l dyn Fn(usize) -> crate::planned::CellScope,
+    pub scope: &'l dyn Fn(usize) -> crate::planned::GroupScope,
 }
 
 impl<'a, T: Scalar> HostLanes<'_, 'a, T> {

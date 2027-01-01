@@ -285,14 +285,16 @@ pub(crate) struct WholeInGroups(Arc<Mutex<Vec<WholeInGroup>>>);
 
 impl WholeInGroups {
     pub(crate) fn push(&self, document: &str, sets: &[String], reason: &str) {
-        let found = WholeInGroup {
-            document: document.to_string(),
-            sets: sets.to_vec(),
-            reason: reason.to_string(),
-        };
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !all.contains(&found) {
-            all.push(found);
+        if !all
+            .iter()
+            .any(|r| r.document == document && r.sets == sets && r.reason == reason)
+        {
+            all.push(WholeInGroup {
+                document: document.to_string(),
+                sets: sets.to_vec(),
+                reason: reason.to_string(),
+            });
         }
     }
 }
