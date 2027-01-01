@@ -4584,16 +4584,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> R {
         let s = &self.sched.solves[idx];
         let initial = self.solve_initial(&s.info.dofs, &s.initial);
+        let warm_start;
         let warm = if s.warm_initial {
             Cow::Borrowed(initial.as_ref())
         } else {
-            Cow::Owned(
-                s.info
-                    .dofs
-                    .iter()
-                    .map(|&j| u[j].to_f64())
-                    .collect::<Vec<_>>(),
-            )
+            warm_start = s
+                .entries
+                .start_values(s.info.dofs.iter().map(|&j| u[j].to_f64()));
+            Cow::Borrowed(&warm_start[..])
         };
         // D217: on the run's threads, outside any cell
         // scope of a subcycle's group.
@@ -4692,7 +4690,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let mut started = self.start_solve(idx, u, t0, p);
         if let Some(job) = started.job() {
             let batch = (!compact).then(|| self.solve_cells(idx));
-            crate::algebraic::relax_lanes(&mut [&mut *job], batch);
+            crate::algebraic::relax_lanes(&mut [job], batch);
             if let Some(e) = job.broken() {
                 return Err(Error::Run(e.to_string()));
             }
@@ -6514,6 +6512,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 let s = &self.sched.solves[*idx];
                 let params = increment_params.unwrap_or(&self.p);
+                let solved;
                 let (z, last_pass) = match self.recorded(&path)? {
                     // Replay: the recorded converged unknowns, bit for bit, on
                     // the replay for the reverse pass; at perturbed inputs the
@@ -6561,7 +6560,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         } else {
                             z.clone()
                         };
-                        (z, last_pass.clone())
+                        (Cow::Owned(z), last_pass.clone())
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
@@ -6589,7 +6588,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 started,
                             )
                         });
-                        let o = o?;
+                        solved = o?;
+                        let o = &*solved;
                         if !o.ok {
                             return Err(self.invocation_error(
                                 id,
@@ -6598,7 +6598,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 &format!(") did not converge at t = {t0} (SolveFailure)"),
                             ));
                         }
-                        let active = crate::algebraic::active_sets(&s.info, &o);
+                        let active = crate::algebraic::active_sets(&s.info, o);
                         // Each target's values at the elements the node
                         // writes (spec/tape.md §2): its group's.
                         let mut last_pass = Vec::new();
@@ -6624,7 +6624,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             active,
                             last_pass: last_pass.clone(),
                         });
-                        (o.z, last_pass)
+                        (Cow::Borrowed(&o.z[..]), last_pass)
                     }
                 };
                 if self.replay.is_some() {
@@ -6639,7 +6639,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             path: path.clone(),
                             t: t0,
                             dt: delta,
-                            z: z.clone(),
+                            z: z.to_vec(),
                             iterations: *iterations,
                             recover: recover.clone(),
                             active: active.clone(),
@@ -6647,7 +6647,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         });
                     }
                 }
-                for (&j, &v) in s.info.dofs.iter().zip(&z) {
+                for (&j, &v) in s.info.dofs.iter().zip(&*z) {
                     u[j] = T::from_f64(v);
                 }
                 // D221: each `last_pass` target from its observed at the
