@@ -894,6 +894,41 @@ impl<T: Scalar> MatrixStorage<T> {
         }
     }
 
+    /// Copies a matrix, reusing storage for a matching layout.
+    pub fn copy_from(&mut self, source: &Self) {
+        use MatrixStorage::*;
+        let compatible = match (&mut *self, source) {
+            (Dense { n, .. }, Dense { n: m, .. }) => n == m,
+            (
+                BlockDiagonal { ncells, n, .. },
+                BlockDiagonal {
+                    ncells: cells,
+                    n: m,
+                    ..
+                },
+            ) => ncells == cells && n == m,
+            (Banded { layout, .. }, Banded { layout: other, .. }) => layout == other,
+            (CellBlock { layout, .. }, CellBlock { layout: other, .. }) => layout == other,
+            (
+                StaticBlock {
+                    ncells, pattern, ..
+                },
+                StaticBlock {
+                    ncells: cells,
+                    pattern: other,
+                    ..
+                },
+            ) => ncells == cells && pattern == other,
+            (SparseBlock(a), SparseBlock(b)) => return a.copy_from(b),
+            _ => false,
+        };
+        if compatible && self.data().len() == source.data().len() {
+            self.data_mut().copy_from_slice(source.data());
+        } else {
+            *self = source.clone();
+        }
+    }
+
     /// The stored entries.
     pub fn data(&self) -> &[T] {
         match self {
