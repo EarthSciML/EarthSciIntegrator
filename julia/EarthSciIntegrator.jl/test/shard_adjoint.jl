@@ -31,8 +31,9 @@ same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
 @testset "the adjoint of a shard leaf" begin
     dir = mktempdir()
     # Neither Mini.dtrec nor Mini.omega (m4.jl).
-    adjoint = Dict{String, Any}("wrt" => ["u0"; ["params:Mini.$x" for x in ("dx", "e0", "j0", "k0", "kmix", "u", "vd")]])
-    for fixture in ("adjoint_rosenbrock", "adjoint_params")
+    scalars = ["params:Mini.$x" for x in ("dx", "e0", "j0", "k0", "kmix", "u", "vd")]
+    for (fixture, fields) in (("adjoint_rosenbrock", []), ("adjoint_params", []), ("adjoint_fields", ["fields:Mini.escale"]))
+        adjoint = Dict{String, Any}("wrt" => ["u0"; scalars; fields])
         @testset "$fixture" begin
             run = forward!(shard_adjoint_run(fixture, adjoint, dir))
             @test run.retcode == "Success"
@@ -44,6 +45,14 @@ same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
             grad = gradient(run)
             @test all(isfinite, grad[2]) && all(isfinite, grad[3][run.wrt_p])
             check_kept_steps(run, grad)
+            if !isempty(fields)
+                # The source is e0·escale with escale ≡ 1.
+                names = run.prob.pnames
+                e0 = findfirst(==("Mini.e0"), names)
+                field = findall(startswith("Mini.escale["), names)
+                @test length(field) == 24
+                @test sum(grad[3][field]) ≈ run.p[e0] * grad[3][e0] rtol = 1.0e-10
+            end
             # Every reverse product is evaluated at the shards' own cells.
             scopes = [l.scope for l in values(run.leaves) if l.scope !== nothing]
             @test length(scopes) == 1 && !isempty(only(scopes).lanes[1].products)

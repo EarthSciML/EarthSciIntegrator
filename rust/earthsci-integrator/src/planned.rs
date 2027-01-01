@@ -4784,7 +4784,8 @@ impl PlannedOperator {
             .collect()
     }
 
-    /// How the reverse product `kind` (`vjp` or a second-order product) reads
+    /// How the reverse product `kind` (`vjp`, a second-order or a forcing
+    /// product) reads
     /// the model, when the plan gives it: for its lanes.
     pub(crate) fn product_map(&self, kind: &str) -> Option<crate::lanes::ProductMap<'_>> {
         if kind == "vjp" {
@@ -4797,9 +4798,12 @@ impl PlannedOperator {
                 w: vec![],
                 time: false,
                 out: &v.out,
+                fout: &[],
+                two: vec![],
             });
         }
-        let h = self.hvp.get(kind)?;
+        let h = self.hvp.get(kind).or_else(|| self.fprod.get(kind))?;
+        let records = &self.rhs.timeline.adjoint.records;
         Some(crate::lanes::ProductMap {
             doc: &h.doc,
             names: &h.names,
@@ -4808,7 +4812,18 @@ impl PlannedOperator {
             w: h.w.iter().map(Vec::as_slice).collect(),
             time: h.time,
             out: &h.out,
+            fout: &h.fout,
+            two: h
+                .fout
+                .iter()
+                .map(|f| records.get(&f.0) == Some(&2))
+                .collect(),
         })
+    }
+
+    /// The index sets of model state `i` of `states`.
+    pub(crate) fn state_sets(&self, i: usize) -> Option<&Vec<String>> {
+        self.shapes.get(i)
     }
 
     /// Adds the second-order product `kind` (spec/plan.md §6.6, D130) at
@@ -10640,12 +10655,7 @@ pub(crate) struct PlannedHvp {
     /// A forcing product's outputs (spec/plan.md §6.6, D286): each matched
     /// data-fed parameter's box of its buffer, record axis included, as
     /// `(name, offset, length, box)` in the program's output.
-    pub(crate) fout: Vec<(
-        String,
-        usize,
-        usize,
-        Option<crate::forcing_adjoint::ForcingBox>,
-    )>,
+    pub(crate) fout: Vec<crate::lanes::ForcingOutput>,
 }
 
 /// What a shifted product is built from (spec/methods.md §16.7, D254).

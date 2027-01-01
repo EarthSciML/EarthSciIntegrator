@@ -20,7 +20,7 @@ use crate::forcing::ForcingTimeline;
 use crate::operator::{MatrixStorage, MuPair};
 use crate::planned::{Document, PlannedOperator};
 use crate::Scalar;
-use earthsci_ast::{LaneInputs, LaneKind, LaneProgram, RhsWorkspace};
+use earthsci_ast::{LaneInputs, LaneKind, LaneProgram, RhsWorkspace, SharePosition};
 use earthsci_integrator_planner::numeric::Program;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,9 @@ enum Source {
     Leaf(usize),
     /// A constant of the leaf: the model state at `start + cell`.
     Model(usize),
+    /// A constant of the leaf over some of its index sets, or none: entry
+    /// `k` of [`LaneDoc::parts`].
+    Part(usize),
     /// A reverse product's stage pair `k`: its first or second vector at
     /// species `i` of the leaf.
     Mu(usize, usize),
@@ -58,6 +61,120 @@ pub(crate) struct ProductMap<'a> {
     pub time: bool,
     /// `(model DOF or parameter index, output offset)`.
     pub out: &'a [(usize, usize)],
+    /// A forcing product's outputs: each parameter, its output's offset and
+    /// length, and its box in the parameter's buffer.
+    pub fout: &'a [ForcingOutput],
+    /// Whether each parameter's buffer holds two records.
+    pub two: Vec<bool>,
+}
+
+/// `(parameter, output offset, length, box)` of a forcing product.
+pub(crate) type ForcingOutput = (
+    String,
+    usize,
+    usize,
+    Option<crate::forcing_adjoint::ForcingBox>,
+);
+
+/// What a reverse product's outputs are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProductOf {
+    /// The model's states: a unit's rows.
+    States,
+    /// Parameters, scalar or gridded: totals over the cells.
+    Parameters,
+    /// Data-fed parameters' buffers: totals over the cells.
+    Forcing,
+}
+
+/// A model state as a leaf's cells see it: its first DOF, and the stride of
+/// its elements along each of the leaf's index sets (zero along one it does
+/// not have); `None` for a state with an index set that the leaf lacks.
+pub(crate) struct StateAt {
+    start: usize,
+    over_cells: bool,
+    strides: Option<Vec<usize>>,
+}
+
+impl StateAt {
+    fn new(start: usize, extents: &[usize], shape: Option<&Vec<String>>, sets: &[String]) -> Self {
+        let strides = shape.and_then(|shape| {
+            let mut strides = vec![0; sets.len()];
+            let mut stride = 1;
+            for (name, n) in shape.iter().zip(extents) {
+                let a = sets.iter().position(|s| s == name)?;
+                if strides[a] != 0 {
+                    return None;
+                }
+                strides[a] = stride;
+                stride *= n;
+            }
+            Some(strides)
+        });
+        StateAt {
+            start,
+            over_cells: shape.is_some_and(|s| s.as_slice() == sets),
+            strides,
+        }
+    }
+}
+
+/// Which elements of an array a block's slots belong to at a cell: `base`,
+/// plus each of `free` (one per slot), plus the cell's index along each
+/// lane set `a` of `cell` times its stride.
+struct Elements {
+    base: i64,
+    cell: Vec<(usize, i64)>,
+    free: Vec<i64>,
+}
+
+impl Elements {
+    fn new(shape: &[usize], positions: &[SharePosition], extents: &[usize]) -> Option<Elements> {
+        if shape.len() != positions.len() {
+            return None;
+        }
+        let (mut base, mut stride) = (0, 1);
+        let mut cell = Vec::new();
+        let mut free = vec![0];
+        let mut extents = extents.iter();
+        for (&n, at) in shape.iter().zip(positions) {
+            match *at {
+                SharePosition::Fixed(i) => base += (i - 1) * stride,
+                SharePosition::Cell { set, offset } => {
+                    base += (offset - 1) * stride;
+                    cell.push((set, stride));
+                }
+                SharePosition::Free { offset } => {
+                    base += offset * stride;
+                    let m = *extents.next()? as i64;
+                    // Column-major, the first free axis fastest.
+                    free = (0..m)
+                        .flat_map(|i| free.iter().map(move |f| f + i * stride))
+                        .collect();
+                }
+            }
+            stride *= n as i64;
+        }
+        Some(Elements { base, cell, free })
+    }
+
+    fn at(&self, coord: &[i32]) -> i64 {
+        self.cell.iter().fold(self.base, |e, &(a, stride)| {
+            e + i64::from(coord[a]) * stride
+        })
+    }
+}
+
+/// A block of a cell's contributions to an array (EarthSciAST API_SPEC §5.8,
+/// "Shares of a total").
+struct Contribution {
+    /// The block's offset in the lanes' output.
+    offset: usize,
+    elements: Elements,
+    /// What each element of the array is: a parameter, or an element of the
+    /// buffer of the product's forcing output `of`.
+    index: Arc<Vec<usize>>,
+    of: usize,
 }
 
 /// A reverse product over lanes: a unit's rows of a product over the states,
@@ -65,31 +182,37 @@ pub(crate) struct ProductMap<'a> {
 struct LaneProduct {
     doc: LaneDoc,
     pairs: usize,
-    /// `(du lane offset, leaf species or parameter index)`.
+    /// `(du lane offset, leaf species or scalar parameter's index)`.
     out: Vec<(usize, usize)>,
+    /// The contributions to arrays.
+    arrays: Vec<Contribution>,
+    /// A forcing product's parameters, and whether each has two records.
+    forcing: Vec<(String, bool)>,
 }
 
-/// The reverse products by kind, and whether each is over the states.
-pub(crate) const PRODUCTS: [(&str, bool); 5] = [
-    ("vjp", false),
-    ("hess_u", true),
-    ("hess_p", false),
-    ("ft_vjp_u", true),
-    ("ft_vjp_p", false),
+/// The reverse products by kind, and what each is over.
+pub(crate) const PRODUCTS: [(&str, ProductOf); 8] = [
+    ("vjp", ProductOf::Parameters),
+    ("hess_u", ProductOf::States),
+    ("hess_p", ProductOf::Parameters),
+    ("ft_vjp_u", ProductOf::States),
+    ("ft_vjp_p", ProductOf::Parameters),
+    ("vjp_forcing", ProductOf::Forcing),
+    ("hess_forcing", ProductOf::Forcing),
+    ("ft_vjp_forcing", ProductOf::Forcing),
 ];
 
 impl LaneProduct {
     /// The product `map` at the cells of a leaf whose species start at the
-    /// model DOFs `species`; `starts` lists every model state's first DOF and
-    /// whether it is over the leaf's cells. An error says why it has no form
-    /// per cell: an output for a gridded parameter, whose elements are not
-    /// totals over the cells, or a document EarthSciAST has no lanes for.
+    /// model DOFs `species`; `states` lists every model state. An error says
+    /// why it has no form per cell: a state over an index set that the leaf
+    /// lacks, or a document EarthSciAST has no lanes for.
     fn new(
         map: &ProductMap<'_>,
-        over_states: bool,
+        over: ProductOf,
         kind: &LaneKind,
         species: &[usize],
-        starts: &[(usize, bool)],
+        states: &[StateAt],
         capacity: usize,
     ) -> Result<LaneProduct, String> {
         let leaf = |start: usize| species.iter().position(|&s| s == start);
@@ -102,10 +225,17 @@ impl LaneProduct {
             sources.insert(name.as_str(), s);
             Ok(())
         };
-        for &(start, over_cells) in starts {
-            let value = match leaf(start) {
-                Some(i) => Some(Source::Leaf(i)),
-                None => over_cells.then_some(Source::Model(start)),
+        let mut parts = Vec::new();
+        for state in states {
+            let start = state.start;
+            let value = match (leaf(start), &state.strides) {
+                (Some(i), _) => Some(Source::Leaf(i)),
+                (None, _) if state.over_cells => Some(Source::Model(start)),
+                (None, Some(strides)) => {
+                    parts.push((start, strides.clone()));
+                    Some(Source::Part(parts.len() - 1))
+                }
+                (None, None) => None,
             };
             set(map.src[start], value)?;
             let cotangent = |i: Option<usize>, of: fn(usize, usize) -> Source, k| {
@@ -134,40 +264,96 @@ impl LaneProduct {
             let s = sources.get(name)?;
             if s.is_none() {
                 *refused.borrow_mut() = Some(format!(
-                    "it reads state {name}, which is not over the leaf's cells"
+                    "it reads state {name}, which has an index set that the leaf's cells lack"
                 ));
             }
             *s
         };
-        let lanes = LaneDoc::with_shares(map.doc, kind, capacity, &source, "reverse product")?;
+        let mut lanes = LaneDoc::with_shares(map.doc, kind, capacity, &source, "reverse product")?;
         if let Some(e) = refused.take() {
             return Err(e);
         }
+        lanes.parts = parts;
         let layout = lanes.lanes.layout().clone();
         let mut out = Vec::new();
+        let mut arrays = Vec::new();
         for b in map.doc.prog.program().state_layout() {
             let len = b.shape.iter().product::<usize>().max(1);
-            let here: Vec<usize> = map
-                .out
-                .iter()
-                .filter(|&&(_, s)| s >= b.flat_offset && s < b.flat_offset + len)
-                .map(|&(k, _)| k)
-                .collect();
-            let Some(&first) = here.first() else { continue };
-            let to = if over_states {
+            let blocks = || layout.blocks(&b.name);
+            let none = || Err(format!("its output {} has no lanes of its kind", b.name));
+            let mine = |s: usize| (b.flat_offset..b.flat_offset + len).contains(&s);
+            if over == ProductOf::States {
+                let Some(&(first, _)) = map.out.iter().find(|&&(_, s)| mine(s)) else {
+                    continue;
+                };
                 // A state outside the leaf has no row in the unit.
                 let Some(i) = leaf(first) else { continue };
-                i
-            } else if len == 1 {
-                first
+                match blocks().next() {
+                    Some(l) if !l.share => out.push((l.offset, i)),
+                    _ => return none(),
+                }
+                continue;
+            }
+            // What each element of the output is.
+            let (index, of) = if over == ProductOf::Forcing {
+                let Some(of) = map.fout.iter().position(|f| f.1 == b.flat_offset) else {
+                    continue;
+                };
+                let bx = map.fout[of].3.as_ref();
+                let at = |e| bx.map_or(e, |bx| bx.element(e));
+                ((0..len).map(at).collect::<Vec<_>>(), of)
             } else {
-                return Err(format!("its output {} is an array over the grid", b.name));
+                let mut index = vec![usize::MAX; len];
+                for &(k, s) in map.out.iter().filter(|&&(_, s)| mine(s)) {
+                    index[s - b.flat_offset] = k;
+                }
+                if index.iter().all(|&k| k == usize::MAX) {
+                    continue;
+                }
+                if index.contains(&usize::MAX) {
+                    return Err(format!("its output {} is not one whole parameter", b.name));
+                }
+                (index, 0)
             };
-            match layout.block(&b.name) {
-                Some(l) if l.share != over_states => out.push((l.offset, to)),
-                // A total that is zero everywhere has no block.
-                None if !over_states => {}
-                _ => return Err(format!("its output {} has no lanes of its kind", b.name)),
+            let index = Arc::new(index);
+            // A total that is zero everywhere has no block.
+            for l in blocks() {
+                if b.shape.is_empty() {
+                    if !l.share {
+                        return none();
+                    }
+                    if over == ProductOf::Parameters {
+                        out.push((l.offset, index[0]));
+                        continue;
+                    }
+                }
+                let positions = if l.share {
+                    l.positions.clone()
+                } else {
+                    // An array over every lane set: each cell has elements of
+                    // its own.
+                    let program = map.doc.prog.program();
+                    let shape = program
+                        .flattened()
+                        .state_variables
+                        .get(&b.name)
+                        .and_then(|v| v.shape.as_ref());
+                    let Some(shape) = shape else { return none() };
+                    let of = |x: &String| match layout.sets.iter().position(|s| s == x) {
+                        Some(set) => SharePosition::Cell { set, offset: 0 },
+                        None => SharePosition::Free { offset: 0 },
+                    };
+                    shape.iter().map(of).collect()
+                };
+                let Some(elements) = Elements::new(&b.shape, &positions, &l.extents) else {
+                    return none();
+                };
+                arrays.push(Contribution {
+                    offset: l.offset,
+                    elements,
+                    index: index.clone(),
+                    of,
+                });
             }
         }
         out.sort_by_key(|&(_, to)| to);
@@ -175,6 +361,13 @@ impl LaneProduct {
             doc: lanes,
             pairs: map.mu.len(),
             out,
+            arrays,
+            forcing: map
+                .fout
+                .iter()
+                .zip(&map.two)
+                .map(|(f, &two)| (f.0.clone(), two))
+                .collect(),
         })
     }
 }
@@ -190,6 +383,9 @@ struct LaneDoc {
     /// `(u-block lane offset, source)` for every block of `u`, and of `aux`.
     u_fill: Vec<(usize, Source)>,
     aux_fill: Vec<(usize, Source)>,
+    /// The states that [`Source::Part`] reads: the first DOF, and the stride
+    /// along each of the leaf's index sets.
+    parts: Vec<(usize, Vec<usize>)>,
     u_len: usize,
     aux_len: usize,
     pool: Mutex<Vec<Scratch>>,
@@ -313,7 +509,8 @@ impl LaneDoc {
         let fill = |blocks: &[earthsci_ast::LaneBlock]| -> Result<Vec<(usize, Source)>, String> {
             let mut out = Vec::new();
             for b in blocks {
-                if !b.sets.is_empty() {
+                let src = state_source(&b.name);
+                if !b.sets.is_empty() && !(shares && src.is_none()) {
                     return Err(format!(
                         "its {what} document's lane block {} has index sets {:?} beside the cell's; \
                          only per-cell blocks are supported (spec/partitioning.md §2.3)",
@@ -322,7 +519,7 @@ impl LaneDoc {
                 }
                 // A block the program writes and does not read (a band field
                 // of the Jacobian document) has no input.
-                if let Some(src) = state_source(&b.name) {
+                if let Some(src) = src {
                     out.push((b.offset, src));
                 }
             }
@@ -340,6 +537,7 @@ impl LaneDoc {
             array_inputs: doc.array_inputs.clone(),
             u_fill,
             aux_fill,
+            parts: Vec::new(),
             pool: Mutex::new(Vec::new()),
             own: Mutex::default(),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -401,6 +599,12 @@ impl LaneDoc {
                     buf[off * cap + l] = match src {
                         Source::Leaf(i) => x[i * m + k].to_f64(),
                         Source::Model(start) => bg[start + cells[k]].to_f64(),
+                        Source::Part(i) => {
+                            let (start, strides) = &self.parts[i];
+                            let at = |(&c, &n): (&i32, &usize)| (c as usize - 1) * n;
+                            let here = coords[cells[k]].iter().zip(strides);
+                            bg[start + here.map(at).sum::<usize>()].to_f64()
+                        }
                         Source::Mu(j, i) => pairs.get(j).map_or(0.0, |v| v.0[i * m + k].to_f64()),
                         Source::W(j, i) => pairs.get(j).map_or(0.0, |v| v.1[i * m + k].to_f64()),
                         Source::Weight(j) => pairs.get(j).map_or(0.0, |v| v.1[0].to_f64()),
@@ -456,7 +660,7 @@ pub struct LaneOps {
     /// Each cell's 1-based index on each lane set (the leaf's states'
     /// index sets, in order), by canonical cell.
     coords: Arc<Vec<Vec<i32>>>,
-    timeline: Arc<ForcingTimeline>,
+    pub(crate) timeline: Arc<ForcingTimeline>,
     rhs: LaneDoc,
     jac: LaneDoc,
     /// `(du lane offset, leaf species)` of every leaf species the operator
@@ -649,19 +853,20 @@ impl LaneOps {
         let mut products = HashMap::new();
         let mut refused = Vec::new();
         if adjoint {
-            let states: Vec<(usize, bool)> = op
+            let states: Vec<StateAt> = op
                 .states
                 .iter()
-                .map(|(s, e)| (*s, e.iter().product::<usize>() == ncells))
+                .enumerate()
+                .map(|(i, (start, e))| StateAt::new(*start, e, op.state_sets(i), &sets))
                 .collect();
-            for (name, over_states) in PRODUCTS {
+            for (name, over) in PRODUCTS {
                 let Some(map) = op.product_map(name) else {
                     continue;
                 };
                 // A scoped leaf locates no switching surface
                 // (spec/methods.md §16.3), so its steps have no shifts and
                 // its products are the plan's own.
-                match LaneProduct::new(&map, over_states, &kind, species, &states, capacity) {
+                match LaneProduct::new(&map, over, &kind, species, &states, capacity) {
                     Ok(x) => {
                         products.insert(name, x);
                     }
@@ -699,10 +904,19 @@ impl LaneOps {
         self.products.contains_key(kind)
     }
 
+    /// The data-fed parameters of the forcing product `kind`, and whether
+    /// each one's buffer holds two records.
+    pub(crate) fn forcing_outputs(&self, kind: &str) -> &[(String, bool)] {
+        self.products.get(kind).map_or(&[], |d| &d.forcing)
+    }
+
     /// Adds the reverse product `kind` at the unit's cells, with the stage
     /// pairs `pairs` over the unit's state: `add(to, k, v)` gets, in the order
     /// of the unit's cells `k`, each output's value there (`to` a leaf species
-    /// of a product over the states, else the parameter that `v` is a share of).
+    /// of a product over the states, else the parameter that `v` is a share
+    /// of); for a forcing product, `add(f, e, v)` gets each contribution to
+    /// element `e` of the buffer of parameter `f` of
+    /// [`forcing_outputs`](Self::forcing_outputs).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn product<T: Scalar>(
         &self,
@@ -735,6 +949,22 @@ impl LaneOps {
                 for &(off, to) in &d.out {
                     for l in 0..nb {
                         add(to, at + l, du[off * cap + l]);
+                    }
+                }
+                // Cell by cell, so that the batches change no sum.
+                for l in 0..if d.arrays.is_empty() { 0 } else { nb } {
+                    let coord = &self.coords[cells[at + l]];
+                    for a in &d.arrays {
+                        let first = a.elements.at(coord);
+                        for (f, free) in a.elements.free.iter().enumerate() {
+                            let to = a.index[(first + free) as usize];
+                            let v = du[(a.offset + f) * cap + l];
+                            if d.forcing.is_empty() {
+                                add(to, at + l, v);
+                            } else {
+                                add(a.of, to, v);
+                            }
+                        }
                     }
                 }
             };
@@ -2300,6 +2530,7 @@ impl LaneSource {
             array_inputs: self.array_inputs.clone(),
             u_fill: self.fill.clone(),
             aux_fill,
+            parts: Vec::new(),
             pool: Mutex::new(Vec::new()),
             own: Mutex::default(),
             calls: std::sync::atomic::AtomicUsize::new(0),

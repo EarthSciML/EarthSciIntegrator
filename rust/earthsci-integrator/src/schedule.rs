@@ -7462,12 +7462,6 @@ impl<T: Scalar> RunSpec<T> {
             }
             if !wrt_forcing.is_empty() {
                 for leaf in &schedule.leaves {
-                    if leaf.scope.is_some() {
-                        return Err(Error::Unimplemented(format!(
-                            "leaf {}: a gradient with respect to forcing (adjoint.wrt \"forcing:\") is not implemented for a dt_scope shard leaf",
-                            leaf.id
-                        )));
-                    }
                     for (k, op) in leaf.ops.iter().enumerate() {
                         let in_w = leaf.imex_implicit.get(k).copied().unwrap_or(true);
                         let missing = op

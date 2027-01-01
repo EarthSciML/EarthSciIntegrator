@@ -12,7 +12,8 @@
 use crate::tape::EpochRecord;
 use crate::Error;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// The time a `const` parameter's one record is kept under (reported as
@@ -288,6 +289,56 @@ impl ForcingBox {
         }
         Ok((!jumps.is_empty()).then_some(ForcingBox { base, jumps }))
     }
+
+    /// The buffer element of the box's element `l`.
+    pub(crate) fn element(&self, l: usize) -> usize {
+        let skipped = self.jumps.iter().map(|&(period, skip)| l / period * skip);
+        self.base + l + skipped.sum::<usize>()
+    }
+}
+
+/// What one shard of a leaf adds to a forcing gradient
+/// (spec/partitioning.md §11): the elements of each record that it
+/// contributes to. Shards run on any thread, so each keeps its own, and
+/// [`ForcingAdjoint::merge`] adds them in shard order.
+#[derive(Default)]
+pub(crate) struct ForcingShare {
+    records: Vec<(String, Key, HashMap<usize, f64>)>,
+    /// A call's outputs: each parameter's number of records and where its
+    /// records are in `records`; `None` for one the gradient does not want.
+    slots: Vec<Option<(usize, [usize; 2])>>,
+}
+
+thread_local! {
+    static SHARE: RefCell<Option<ForcingShare>> = const { RefCell::new(None) };
+}
+
+impl ForcingShare {
+    /// Runs `f` with the forcing cotangents of this thread kept apart, and
+    /// returns them.
+    pub(crate) fn collect<R>(f: impl FnOnce() -> R) -> (R, ForcingShare) {
+        struct Reset(Option<ForcingShare>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SHARE.set(self.0.take());
+            }
+        }
+        let _reset = Reset(SHARE.replace(Some(ForcingShare::default())));
+        let r = f();
+        let share = SHARE.take().expect("a shard's forcing share");
+        (r, share)
+    }
+
+    fn record(&mut self, name: &str, a: Key) -> usize {
+        let at = self
+            .records
+            .iter()
+            .position(|(n, k, _)| n == name && *k == a);
+        at.unwrap_or_else(|| {
+            self.records.push((name.to_string(), a, HashMap::new()));
+            self.records.len() - 1
+        })
+    }
 }
 
 /// The forcing gradient of one reverse pass (spec/adjoint.md §6.3).
@@ -340,6 +391,23 @@ impl ForcingAdjoint {
         crate::planned::field_work::add(&crate::planned::field_work::FORCING_OUTPUTS, 1);
         crate::planned::field_work::add(&crate::planned::field_work::FORCING_ELEMENTS, du.len());
         let ts = &self.anchors[name][k];
+        let shared = SHARE.with_borrow_mut(|share| {
+            let Some(share) = share else { return false };
+            for (j, &a) in ts.iter().enumerate() {
+                let at = share.record(name, Key(a));
+                let record = &mut share.records[at].2;
+                for (l, &x) in du.iter().enumerate() {
+                    let e = bx.map_or(l, |b| b.element(l));
+                    if x != 0.0 && e % r == j {
+                        *record.entry(e / r).or_insert(0.0) += x;
+                    }
+                }
+            }
+            true
+        });
+        if shared {
+            return;
+        }
         let mut st = self.state.lock().expect("forcing adjoint");
         let accs = st.acc.get_mut(name).expect("a matched parameter");
         for (j, &a) in ts.iter().enumerate() {
@@ -367,6 +435,61 @@ impl ForcingAdjoint {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Adds a product's contributions to the thread's [`ForcingShare`]:
+    /// `outputs` lists its parameters and whether each has two records,
+    /// `epoch` the epoch whose buffer the call took for either kind, and
+    /// `product` hands `add(f, e, v)` each contribution `v` to element `e` of
+    /// the buffer of output `f` (spec/operator-interface.md §8.4.6).
+    pub(crate) fn add_contributions<R>(
+        &self,
+        outputs: &[(String, bool)],
+        epoch: impl Fn(bool) -> usize,
+        product: impl FnOnce(&mut dyn FnMut(usize, usize, f64)) -> R,
+    ) -> R {
+        SHARE.with_borrow_mut(|share| {
+            let share = share.as_mut().expect("a shard's forcing share");
+            share.slots.clear();
+            for (name, two) in outputs {
+                let slot = self.wants(name).then(|| {
+                    let ts = &self.anchors[name][epoch(*two)];
+                    let mut at = [0; 2];
+                    for (i, &a) in at.iter_mut().zip(ts) {
+                        *i = share.record(name, Key(a));
+                    }
+                    (self.records[name], at)
+                });
+                share.slots.push(slot);
+            }
+            let ForcingShare { records, slots } = share;
+            let mut n = 0;
+            let out = product(&mut |f, e, v| {
+                if let Some((r, at)) = slots[f] {
+                    n += 1;
+                    if v != 0.0 {
+                        *records[at[e % r]].2.entry(e / r).or_insert(0.0) += v;
+                    }
+                }
+            });
+            use crate::planned::field_work as work;
+            work::add(&work::FORCING_OUTPUTS, slots.iter().flatten().count());
+            work::add(&work::FORCING_ELEMENTS, n);
+            out
+        })
+    }
+
+    /// Adds a shard's contributions to the gradient's records.
+    pub(crate) fn merge(&self, share: ForcingShare) {
+        let mut st = self.state.lock().expect("forcing adjoint");
+        for (name, a, values) in share.records {
+            let m = self.buffer_len(&name) / self.records[&name];
+            let accs = st.acc.get_mut(&name).expect("a matched parameter");
+            let acc = accs.entry(a).or_insert_with(|| vec![0.0; m]);
+            for (e, v) in values {
+                acc[e] += v;
             }
         }
     }

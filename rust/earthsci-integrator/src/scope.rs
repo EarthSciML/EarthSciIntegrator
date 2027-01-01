@@ -23,11 +23,14 @@
 //! take a time per lane ([`crate::lanes::Batcher`], U19). A lane's value
 //! depends only on its own inputs, so the pool's grouping changes nothing.
 
+use crate::forcing_adjoint::{ForcingAdjoint, ForcingShare};
 use crate::lanes::LaneOps;
 use crate::leaf::{
     CompactStepData, DomainSpec, DtMode, LeafCall, LeafMethod, LeafOutcome, LeafSpec, StopSample,
 };
-use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
+use crate::operator::{
+    Call, ForcingKind, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
+};
 use crate::planned::ScopedArrayInputs;
 use crate::tape::Retcode;
 use crate::tape::{LeafPersist, ShardRecord, UnitCounts};
@@ -445,6 +448,33 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
         self.whole_with(u, &[nu], |full, v| {
             self.base.ft_vjp_p(out, full, p, t, &v[0])
         })
+    }
+    fn forcing_active(&self) -> bool {
+        self.base.forcing_active()
+    }
+    fn forcing_cotangent(&self, kind: ForcingKind, u: &[T], p: &[f64], t: f64, x: &[&[T]]) {
+        let name = kind.document();
+        let Some(l) = self.lanes.as_ref().filter(|l| l.has_product(name)) else {
+            return self.whole_with(u, x, |full, v| {
+                let v: Vec<&[T]> = v.iter().map(Vec::as_slice).collect();
+                self.base.forcing_cotangent(kind, full, p, t, &v)
+            });
+        };
+        let Some(a) = l.timeline.adjoint.current() else {
+            return;
+        };
+        let one = [T::from_f64(1.0)];
+        let pairs: Vec<MuPair<'_, T>> = match kind {
+            ForcingKind::Vjp => vec![(x[0], &[])],
+            ForcingKind::Ft => vec![(x[0], &one)],
+            ForcingKind::Hess => x.chunks(2).map(|c| (c[0], c[1])).collect(),
+        };
+        // A failure is recorded on the unit, which then fails the gradient.
+        a.add_contributions(
+            l.forcing_outputs(name),
+            |two| l.timeline.epoch_taken(two, t),
+            |add| self.by_lanes(name, u, p, t, &pairs, add),
+        );
     }
     fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         let mut tg = self.target.lock().expect("unit target");
@@ -984,8 +1014,8 @@ fn unit_replays<T: Scalar>(
 /// (spec/adjoint.md §5.1, §6.4): every shard's steps reversed over its own
 /// state vector, on the executor threads, then merged. `lam` and `pbar` are
 /// the model's cotangents. Each shard sums its parameter cotangents by
-/// itself, and the sums are added in shard order, so the thread count changes
-/// no bit.
+/// itself, and its contributions to a forcing gradient; they are added in shard
+/// order, so the thread count changes no bit.
 pub(crate) fn adjoint<T: Scalar>(
     leaf: &LeafSpec<T>,
     plan: &ScopePlan<T>,
@@ -994,6 +1024,7 @@ pub(crate) fn adjoint<T: Scalar>(
     lam: &mut [f64],
     pbar: &mut [f64],
     bound: &[bool],
+    forcing: Option<&ForcingAdjoint>,
 ) -> Result<(), Error> {
     let (n, nc, np) = (plan.n, plan.ncells, pbar.len());
     let whole = plan.whole_state.load(Ordering::Relaxed);
@@ -1009,7 +1040,7 @@ pub(crate) fn adjoint<T: Scalar>(
             .load(Ordering::Relaxed)
             .clamp(1, units.len().max(1))
     };
-    type Reversed = Result<(Vec<f64>, Vec<f64>), Error>;
+    type Reversed = Result<(Vec<f64>, Vec<f64>, ForcingShare), Error>;
     let results: Vec<Mutex<Option<Reversed>>> = units.iter().map(|_| Mutex::new(None)).collect();
     let cells: Vec<Vec<usize>> = units.iter().map(|s| s.cells.clone()).collect();
     // Each shard's steps, taken by the thread that reverses it, which frees
@@ -1043,7 +1074,9 @@ pub(crate) fn adjoint<T: Scalar>(
             let name = unit_name(plan.kind, i, &cells);
             let st = unit.unit.as_ref().expect("a unit leaf");
             st.target.set(cells, dofs, bg.clone(), None);
-            let out = crate::adjoint::leaf_adjoint(unit, &steps, None, &mut l, &mut pb, bound);
+            let (out, forcing) = ForcingShare::collect(|| {
+                crate::adjoint::leaf_adjoint(unit, &steps, None, &mut l, &mut pb, bound)
+            });
             let fault = st.target.faults().into_iter().next();
             let out = match (out, fault) {
                 (Err(e), _) => Err(at_unit(e, &name)),
@@ -1051,7 +1084,7 @@ pub(crate) fn adjoint<T: Scalar>(
                     "adjoint: leaf {}: at {name}: {f}",
                     leaf.id
                 ))),
-                (Ok(()), None) => Ok((l, pb)),
+                (Ok(()), None) => Ok((l, pb, forcing)),
             };
             *results[i]
                 .lock()
@@ -1081,7 +1114,7 @@ pub(crate) fn adjoint<T: Scalar>(
         });
     }
     for (r, cells) in results.into_iter().zip(&cells) {
-        let (l, pb) = r
+        let (l, pb, share) = r
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .expect("every shard was reversed")?;
@@ -1093,6 +1126,9 @@ pub(crate) fn adjoint<T: Scalar>(
         }
         for (a, b) in pbar.iter_mut().zip(pb) {
             *a += b;
+        }
+        if let Some(a) = forcing {
+            a.merge(share);
         }
     }
     Ok(())
