@@ -2780,6 +2780,7 @@ impl Values {
     }
 }
 
+#[cfg(test)]
 impl From<Vec<Vec<f64>>> for Values {
     fn from(observeds: Vec<Vec<f64>>) -> Self {
         let lists = Lists {
@@ -2829,7 +2830,7 @@ struct Evals {
     version: u64,
     /// The elements the frozen observeds are held at, in a group.
     held: Option<Arc<HeldElements>>,
-    /// The node's spare lists, for the values at those elements.
+    /// The node's spare lists, for the values of an evaluation.
     spare: Option<Arc<SpareLists>>,
     slice_buckets: Option<Arc<SliceBuckets>>,
     slice_sums: Vec<(f64, f64)>,
@@ -3009,11 +3010,17 @@ impl Evals {
                 Ok::<_, String>(())
             })?;
             (v, None)
-        } else if one_document(r, f) {
-            let (v, g) = f.values_with_residual(&r.state_f64(z), p, r.t, r.dofs)?;
-            (v.into(), g)
         } else {
-            (f.values(&r.state_f64(z), p, r.t)?.into(), None)
+            let (vals, g) = if one_document(r, f) {
+                f.values_with_residual(&r.state_f64(z), p, r.t, r.dofs)?
+            } else {
+                (f.values(&r.state_f64(z), p, r.t)?, None)
+            };
+            let v = Values::filled(self.spare.as_ref(), |v| {
+                v.observeds.clone_from(&vals);
+                Ok::<_, String>(())
+            })?;
+            (v, g)
         };
         self.keep(z, g, Some(v.clone()));
         Ok(v)
@@ -7678,5 +7685,11 @@ mod kept_buffers {
             (true, vec![2.0], 1)
         );
         check("recovered");
+        // The values of an evaluation return too, and no more than were taken.
+        let lists = one(&node.values);
+        for _ in 0..3 {
+            solve(&method(9, none()), 9.0).unwrap();
+        }
+        assert!(lists > 0 && one(&node.values) == lists);
     }
 }
