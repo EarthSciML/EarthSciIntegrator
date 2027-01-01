@@ -75,8 +75,9 @@ def build_groups(groups: GroupContext) -> NodeFunction:
     """Return the function of a `subcycle` node with `group`."""
     context, frame = groups.context, groups.frame
     root = context.config.schedule
-    rule = SubstepRule.of(root, context)  # type: ignore[arg-type]
     kept = KeptJacobians.of(root, context)  # type: ignore[arg-type]
+    context = kept.shared(context)
+    rule = SubstepRule.of(root, context)  # type: ignore[arg-type]
     count = frame.count
     on_cpu = (context.options.device or jax.devices()[0]).platform == "cpu"
     usual = CPU_LANES if on_cpu else LANES

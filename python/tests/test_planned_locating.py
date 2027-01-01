@@ -9,10 +9,12 @@ import subprocess
 from itertools import pairwise
 from pathlib import Path
 
+import jax
 import numpy as np
 import pytest
 
 from earthsci_integrator import load_plan, run
+from earthsci_integrator.kernels.location import MOST_ITERATES
 from planner import PLANNER, needs_compiler, needs_planner
 
 pytestmark = [needs_compiler, needs_planner]
@@ -135,7 +137,8 @@ def test_regime_locate_from_a_threshold(tmp_path):
     assert found.switches == 2 and found.iterates <= 10
 
 
-def test_regime_locate_with_a_function_that_jumps(tmp_path):
+@pytest.mark.parametrize("grouped", [True, False], ids=["groups", "together"])
+def test_regime_locate_with_a_function_that_jumps(tmp_path, grouped):
     model = toy("regime_locate")
     box = model["models"]["Box"]
     box["variables"] |= {
@@ -152,11 +155,19 @@ def test_regime_locate_with_a_function_that_jumps(tmp_path):
         if isinstance(equation["lhs"], dict) and equation["lhs"]["args"] == ["y"]
     ]
     rate["expr"]["args"][2]["args"].append({"op": "index", "args": ["slow", "i"]})
-    values, found = solved(tmp_path, *regime_locate(model=model, extra=["Box.slow"]))
+    values, found = solved(
+        tmp_path, *regime_locate(model=model, extra=["Box.slow"], grouped=grouped)
+    )
     assert_x(values)
     exact = 0.5 * np.exp(-3.0 * K * (2.0 - SWITCH))
     np.testing.assert_allclose(values["y"], exact, rtol=1e-2, atol=1e-7)
-    assert found.switches == 4 and found.iterates <= 24
+    assert found.switches == 4
+    # A secant that lands on an exact zero tells nothing, so the search halves from there. Whether
+    # one does depends on the rounding, and only `MOST_ITERATES` bounds the halving. On the CPU one
+    # does in a group, and none where the cells go together.
+    lucky = jax.default_backend() == "cpu" and not grouped
+    most = 24 if lucky else MOST_ITERATES * found.switches
+    assert found.iterates <= most
 
 
 @pytest.mark.parametrize(

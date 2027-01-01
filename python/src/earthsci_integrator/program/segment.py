@@ -1,6 +1,7 @@
 """The segment program: a loop over macro steps."""
 
 from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -174,20 +175,43 @@ def compile_segment[C, I](
     carry it is given, which the caller must not read again, and no two arrays of which may
     share memory. With `disable_jit` the segment is returned to run uncompiled.
     """
+    return compile_program(
+        segment,
+        carry,
+        inputs,
+        device=device,
+        rounding=rounding,
+        disable_jit=disable_jit,
+        reuse_first=True,
+    )
+
+
+def compile_program[**P, R](
+    program: Callable[P, R],
+    *arguments: Any,
+    device: jax.Device | None = None,
+    rounding: Rounding = "fast",
+    disable_jit: bool = False,
+    reuse_first: bool = False,
+) -> Callable[P, R]:
+    """Compile any function that computes, as `compile_segment` does a segment.
+
+    Only with `reuse_first` does the compiled program reuse the memory of its first argument.
+    """
     if disable_jit:
 
-        def uncompiled(carry: C, inputs: I) -> C:
+        def uncompiled(*args: P.args, **kwargs: P.kwargs) -> R:
             with jax.disable_jit():
-                return segment(carry, inputs)
+                return program(*args, **kwargs)
 
         return uncompiled
     platform = (device or jax.devices()[0]).platform
     sharding = None if device is None else jax.sharding.make_single_device_sharding(device)
     shapes = jax.tree.map(
-        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), (carry, inputs)
+        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), arguments
     )
     return (
-        jax.jit(segment, donate_argnums=0)
+        jax.jit(program, donate_argnums=(0,) if reuse_first else ())
         .lower(*shapes)
         .compile(compiler_options(platform, rounding))
     )

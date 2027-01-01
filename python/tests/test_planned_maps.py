@@ -213,12 +213,12 @@ def test_kept_observeds_follow_the_parameters_without_another_trace(plan):
     problem = plan.spec.problem
     kept = problem.kept
     assert kept.sizes == {"M.scale": CELLS}
-    kept.evaluate.clear_cache()
+    evaluate = jax.jit(kept.evaluate)
     for p in (problem.p, changed(problem, k=1.9, slope=-0.1)):
-        (value,), fault = kept.evaluate(jnp.asarray(p))
+        (value,), fault = evaluate(jnp.asarray(p))
         assert_close(value, Plain(problem, p).scale)
         assert fault.check < 0
-    assert kept.evaluate._cache_size() == 1
+    assert evaluate._cache_size() == 1
 
 
 def test_a_run_uses_the_kept_observeds_of_its_parameters(plan):

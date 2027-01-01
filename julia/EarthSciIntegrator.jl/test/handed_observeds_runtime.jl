@@ -398,47 +398,63 @@ using Test
         solve = JSON.parsefile(joinpath(rfx, "relax.run.json"))["schedule"]
         solve["method"]["relax"]["group"] = ["cell"]
         leaf(o) = Dict("leaf" => o, "alg" => "ForwardEuler", "dt" => "step", "control" => Dict("dt_scope" => "global"))
-        plans = map((true, false)) do on
-            rc = Dict(
-                "esm_integrator" => "0.1.0", "model" => "model.esm",
-                "operators" => Dict(
-                    "salt" => Dict("select" => Dict("variables" => ["Salt.E"])),
-                    "dx" => Dict("select" => Dict("variables" => ["Salt.X"])),
-                    "dy" => Dict("select" => Dict("variables" => ["Salt.Y"])),
-                    "dc" => Dict("select" => Dict("variables" => ["Salt.C"], "terms" => ["Salt"])),
-                ),
-                "step" => Dict("dt" => 1),
-                "schedule" => Dict("sequence" => Any[leaf("dx"), leaf("dy"), solve, leaf("dc")]),
-                "passes" => Dict("handed_observeds" => on),
-            )
-            dir = mktempdir()
-            write(joinpath(dir, "model.esm"), JSON.json(rm_))
-            write(joinpath(dir, "case.run.json"), JSON.json(rc))
-            out = joinpath(dir, "plan")
-            MP.write_plan(MP.plan(joinpath(dir, "case.run.json"); backend), out)
-            out
+        # By default the solve's own `q` is in its operator's invariant document
+        # (spec/plan.md §6.13), which the residual reads; without that pass the residual
+        # defines it.
+        by_default, without = map((true, false)) do invariants
+            plans = map((true, false)) do on
+                rc = Dict(
+                    "esm_integrator" => "0.1.0", "model" => "model.esm",
+                    "operators" => Dict(
+                        "salt" => Dict("select" => Dict("variables" => ["Salt.E"])),
+                        "dx" => Dict("select" => Dict("variables" => ["Salt.X"])),
+                        "dy" => Dict("select" => Dict("variables" => ["Salt.Y"])),
+                        "dc" => Dict("select" => Dict("variables" => ["Salt.C"], "terms" => ["Salt"])),
+                    ),
+                    "step" => Dict("dt" => 1),
+                    "schedule" => Dict("sequence" => Any[leaf("dx"), leaf("dy"), solve, leaf("dc")]),
+                    "passes" => invariants ? Dict("handed_observeds" => on) : Dict("handed_observeds" => on, "solve_invariants" => false),
+                )
+                dir = mktempdir()
+                write(joinpath(dir, "model.esm"), JSON.json(rm_))
+                write(joinpath(dir, "case.run.json"), JSON.json(rc))
+                out = joinpath(dir, "plan")
+                MP.write_plan(MP.plan(joinpath(dir, "case.run.json"); backend), out)
+                out
+            end
+            p = JSON.parsefile(joinpath(plans[1], "plan.json"))
+            @test p["operators"]["salt"]["frozen_gives_residual"] == true
+            span = only(p["handed"])
+            # The solve is child 2 (zero-based), between the first and last readers.
+            @test (span["node"], span["from"], span["to"]) == ("root", 0, 3)
+            @test span["readers"] == Dict("derived/$o.rhs.esm" => Dict("Salt.q" => "Salt.q") for o in ("dx", "dy", "dc"))
+            equations(d) = JSON.parsefile(joinpath(plans[1], "derived", d))["models"]["Salt"]["equations"]
+            defines(d) = any(e -> e["lhs"] == "Salt.q", equations(d))
+            if invariants
+                # The residual reads it as a state that its invariant document fills.
+                @test "Salt.q" in p["operators"]["salt"]["invariant"]
+                @test defines("salt.invariant.esm") && !defines("salt.residual.esm")
+                @test any(e -> e["lhs"] == Dict("op" => "D", "args" => Any["Salt.q"], "wrt" => "t"), equations("salt.residual.esm"))
+            else
+                @test !haskey(p["operators"]["salt"], "invariant")
+                @test defines("salt.residual.esm")
+            end
+            was_enabled = profile_enabled()
+            profile_reset!()
+            profile_enable!()
+            a = try
+                outputs(plans[1])
+            finally
+                profile_enable!(was_enabled)
+            end
+            @test any(profile_report()["documents"]) do d
+                d["document"] == "salt.frozen_residual" && d["at"] == "cells" && d["evaluations"] > 0
+            end
+            b = outputs(plans[2])
+            @test a == b
+            @test all(reinterpret(UInt64, x[2]) == reinterpret(UInt64, y[2]) for (x, y) in zip(a, b))
+            a
         end
-        p = JSON.parsefile(joinpath(plans[1], "plan.json"))
-        @test p["operators"]["salt"]["frozen_gives_residual"] == true
-        span = only(p["handed"])
-        # The solve is child 2 (zero-based), between the first and last readers.
-        @test (span["node"], span["from"], span["to"]) == ("root", 0, 3)
-        @test span["readers"] == Dict("derived/$o.rhs.esm" => Dict("Salt.q" => "Salt.q") for o in ("dx", "dy", "dc"))
-        residual = JSON.parsefile(joinpath(plans[1], "derived", "salt.residual.esm"))
-        @test any(e -> e["lhs"] == "Salt.q", residual["models"]["Salt"]["equations"])
-        was_enabled = profile_enabled()
-        profile_reset!()
-        profile_enable!()
-        a = try
-            outputs(plans[1])
-        finally
-            profile_enable!(was_enabled)
-        end
-        @test any(profile_report()["documents"]) do d
-            d["document"] == "salt.frozen_residual" && d["at"] == "cells" && d["evaluations"] > 0
-        end
-        b = outputs(plans[2])
-        @test a == b
-        @test all(reinterpret(UInt64, x[2]) == reinterpret(UInt64, y[2]) for (x, y) in zip(a, b))
+        @test by_default == without
     end
 end

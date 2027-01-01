@@ -1,8 +1,9 @@
 """The products of a planned operator that a discrete adjoint needs.
 
-Each comes from documents of the plan (spec/plan.md §6.6). The product with the transposed
-Jacobian is formed from the entries of the Jacobian document, and each of the others is what a
-document of its own computes from cotangents and directions that it has as states.
+Each comes from documents of the plan (spec/plan.md §6.6). Each is what a document of its own
+computes from cotangents and directions that it has as states, except the product with the
+transposed Jacobian of an operator whose steps form the Jacobian. That one has no document, and
+is formed from the entries of the Jacobian document.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -30,6 +31,7 @@ OF_DATA = frozenset({"vjp_forcing", "hess_forcing", "ft_vjp_forcing"})
 """The products that are derivatives with respect to data-fed parameters."""
 
 DOCUMENT_KINDS = {
+    "vjp_u": "vjp_u",
     "vjp_p": "vjp",
     "hess_u": "hess_u",
     "hess_p": "hess_p",
@@ -50,7 +52,7 @@ _MOST_LENGTHS = 4
 with more is read one element at a time, or its program would have a part for each length."""
 
 
-_WITH_ONE_COTANGENT = ("vjp", "frozen_vjp", "vjp_forcing")
+_WITH_ONE_COTANGENT = ("vjp", "vjp_u", "frozen_vjp", "vjp_forcing")
 """The kinds of the documents of first derivatives, whose entries have `lam` and `vjp`."""
 
 
@@ -248,7 +250,7 @@ class DifferentiatedOperator(PlannedOperator):
     """The names of the run's parameters, in their order, and then those of its fields."""
     whole_jacobian: BoundDocument | None
     """The Jacobian with every column, and not only those of the states that a leaf advances
-    with the operator."""
+    with the operator. `None` if `vjp_u` has a document, which is then what computes it."""
     products: Mapping[str, ProductDocument]
 
     @classmethod
@@ -290,6 +292,8 @@ class DifferentiatedOperator(PlannedOperator):
 
     @property
     def vjp_u(self) -> Callable[..., Evaluation]:
+        if "vjp_u" in self.products:
+            return self._with_one_cotangent("vjp_u")
         if self.whole_jacobian is None:
             raise AttributeError("the plan has no document with the operator's whole Jacobian")
         return self._times_jacobian

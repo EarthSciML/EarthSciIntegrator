@@ -5,11 +5,13 @@ largest element or 1, since the two differ by rounding alone. Iterations and eva
 compared exactly.
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import plain_solve as plain
+from earthsci_integrator.kernels import iteration
 from earthsci_integrator.operators.interface import BlockDiagonalLayout
 from earthsci_integrator.schedule import (
     AlternateMethod,
@@ -70,6 +72,20 @@ def ended(problem, *, scope="block", linsolve=BLOCK, scale=None, bounds=(0.0, 1.
     step = plain.pseudo_time(**options)
     compare(result, equations, problem.u0, step, by_block=scope == "block", maxiter=200)
     return result.final_state
+
+
+def test_nonsingular_steps_skip_the_matrix_scan(monkeypatch):
+    scans = []
+    finite = iteration.finite_blocks
+
+    def counted(layout, matrix):
+        jax.debug.callback(lambda: scans.append(True))
+        return finite(layout, matrix)
+
+    monkeypatch.setattr(iteration, "finite_blocks", counted)
+    ended(humps(), step_limit=0.0625)
+    jax.effects_barrier()
+    assert not scans
 
 
 @pytest.mark.parametrize("linsolve", [DENSE, BLOCK, SPARSE], ids=lambda spec: spec.kind)

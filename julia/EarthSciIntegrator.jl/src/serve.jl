@@ -131,16 +131,48 @@ function flatten_default(v)
         at = first(at)
     end
     out = Vector{Float64}(undef, prod(shape))
-    for (f, I) in enumerate(CartesianIndices(Tuple(shape)))
+    isempty(out) || _flatten_into!(out, v, shape, 1, 0, 1) || _refuse_default(v, shape)
+    return shape, out
+end
+
+# The elements of `x`, nested from index `d` on, into `out` from `offset` on,
+# in one pass; false where `x` is ragged or holds anything but numbers.
+function _flatten_into!(out, x, shape, d, offset, stride)::Bool
+    (x isa AbstractVector && length(x) == shape[d]) || return false
+    d == length(shape) && return _flatten_numbers!(out, x, offset, stride)
+    for (i, y) in enumerate(x)
+        _flatten_into!(out, y, shape, d + 1, offset + (i - 1) * stride, stride * shape[d]) || return false
+    end
+    return true
+end
+
+function _flatten_numbers!(out, x::AbstractVector, offset, stride)::Bool
+    for (i, y) in enumerate(x)
+        index = offset + (i - 1) * stride + 1
+        # Store in each branch so Julia 1.10 at -O0 avoids boxing converted integers.
+        if y isa Int
+            out[index] = Float64(y)
+        elseif y isa Float64
+            out[index] = y
+        else
+            (y isa Real && !(y isa Bool)) || return false
+            out[index] = Float64(y)::Float64
+        end
+    end
+    return true
+end
+
+# The error of the first element, in column-major order, that is none.
+function _refuse_default(v, shape)
+    for I in CartesianIndices(Tuple(shape))
         x = v
         for (d, i) in enumerate(Tuple(I))
             (x isa AbstractVector && length(x) == shape[d]) || throw(ConfigError("a ragged array"))
             x = x[i]
         end
         (x isa Real && !(x isa Bool)) || throw(ConfigError("an array of other than numbers"))
-        out[f] = x
     end
-    return shape, out
+    return error("unreachable: no element of the array is refused")
 end
 
 function build_served_initial_problem(s::PlanServer, file; p = Dict{String, Any}(), u0 = nothing)

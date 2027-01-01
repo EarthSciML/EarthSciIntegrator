@@ -3413,7 +3413,7 @@ mod model_buf {
     }
 }
 
-impl<T: Scalar> Bound<'_, T> {
+impl<'a, T: Scalar> Bound<'a, T> {
     /// Says that the calls that follow belong to the step from `t` of size
     /// `h` (operator-interface.md §8.4.1): every call evaluates its
     /// operators with the forcing that step takes at the call's time
@@ -3540,6 +3540,15 @@ impl<T: Scalar> Bound<'_, T> {
     /// copy, when the bound leaf has no further use for it.
     pub(crate) fn swap_frozen(&self, v: &mut Vec<T>) {
         std::mem::swap(&mut *self.frozen.borrow_mut(), v);
+    }
+
+    /// The step in progress, and the model state shared with other leaves
+    /// ([`LeafSpec::bound_over`]).
+    pub(crate) fn step_over(&self) -> Option<(StepSpan, &'a RefCell<&'a mut [T]>)> {
+        match self.model {
+            ModelState::Overlay(model) => Some((self.step.get()?, model)),
+            _ => None,
+        }
     }
 
     /// The step of the calls on the calling thread, for the duration of one
@@ -3808,6 +3817,16 @@ impl<T: Scalar> Bound<'_, T> {
         })
     }
 
+    /// [`vjp_u`](Self::vjp_u) at a state where no Jacobian was formed
+    /// ([`Operator::state_product`]).
+    pub fn state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.lift(out, u, true, &[w], |o, uu, x| {
+            for op in &self.leaf.ops {
+                op.state_product(o, uu, p, t, x[0]);
+            }
+        })
+    }
+
     /// `out += Σ_k f_{k,p}(u)ᵀ w`.
     pub fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
         self.vjp_p_part(Part::All, out, u, p, t, w)
@@ -3862,6 +3881,38 @@ impl<T: Scalar> Bound<'_, T> {
         self.lift(out, u, false, &[w], |o, uu, x| {
             for op in self.leaf.part_ops(part) {
                 op.vjp_u(o, uu, p, t, x[0]);
+            }
+        })
+    }
+
+    /// [`vjp_u_part`](Self::vjp_u_part) at a state where no Jacobian of the
+    /// part was formed ([`Operator::state_product`]).
+    pub fn state_product_part(
+        &self,
+        part: Part,
+        out: &mut [T],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        w: &[T],
+    ) {
+        self.lift(out, u, false, &[w], |o, uu, x| {
+            for op in self.leaf.part_ops(part) {
+                op.state_product(o, uu, p, t, x[0]);
+            }
+        })
+    }
+
+    /// Linearized IMEX formed only the implicit Jacobian. Accumulate both
+    /// parts in declared order (spec/operator-interface.md §3).
+    pub(crate) fn imex_state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        self.lift(out, u, false, &[w], |o, uu, x| {
+            for (k, op) in self.leaf.ops.iter().enumerate() {
+                if self.leaf.in_part(k, Part::Implicit) {
+                    op.vjp_u(o, uu, p, t, x[0]);
+                } else {
+                    op.state_product(o, uu, p, t, x[0]);
+                }
             }
         })
     }

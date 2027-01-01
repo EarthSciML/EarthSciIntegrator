@@ -34,6 +34,8 @@ def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
     """
     if node.group:
         return build_groups(context.groups[node.id])
+    kept = KeptJacobians.of(node, context)
+    context = kept.shared(context)
     if node.n is None and node.id not in context.subcycle_numbers:
         function = _over_interval(SubstepRule.of(node, context))
     else:
@@ -43,7 +45,6 @@ def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
         else:
             assert node.n is not None
             function = _with_equal_substeps(node.n, staged)
-    kept = KeptJacobians.of(node, context)
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs

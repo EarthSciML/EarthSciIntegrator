@@ -72,7 +72,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     its solution from the tape. `RunOptions.correct_stages` then gets the equations of that
     solution, with the unknowns that the tape has at a bound held there.
     """
-    invocation = Invocation.of(node, context)
+    invocation = context.kept_solves.get(node.id) or Invocation.of(node, context)
     unknowns = as_index(context.positions(node))
     reported = as_index(context.last_pass_positions(node))
     bind = bind_parameters(node, context)

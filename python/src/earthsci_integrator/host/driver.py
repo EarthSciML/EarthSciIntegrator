@@ -2,7 +2,7 @@
 
 import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
@@ -21,7 +21,7 @@ from ..clock import (
 )
 from ..errors import ConfigError, ForcingReadError, RunError, UnsupportedError
 from ..numerics import require_64_bit
-from ..operators.interface import Forcing
+from ..operators.interface import DocumentFault, Forcing
 from ..parts import cut_into_parts
 from ..plan import LoadedPlan
 from ..problem import Problem, RunSpec
@@ -45,7 +45,7 @@ from ..program.records import (
     SolutionRecords,
     StepRecords,
 )
-from ..program.segment import compile_segment
+from ..program.segment import compile_program, compile_segment
 from ..program.solve_node import describe_invalid
 from ..program.status import ReturnCode, Status
 from ..program.switching import Obstacle, describe_obstacle
@@ -383,6 +383,7 @@ class Program:
         if context.has_limited_steps:
             bounds = np.append(bounds[0], clock.stops)
         self._forcing = DeviceForcing(spec, bounds)
+        self._evaluate_kept: Callable[[jax.Array], tuple[Forcing, DocumentFault]] | None = None
         self._kept_values: Forcing = ()
         self._kept_for: bytes | None = None
         self._compiled: SegmentProgram | None = None
@@ -487,7 +488,17 @@ class Program:
         problem = self.context.problem
         if problem.kept is None or self._kept_for == p.tobytes():
             return
-        values, fault = problem.kept.evaluate(jax.device_put(p, self.context.options.device))
+        options = self.context.options
+        parameters = jax.device_put(p, options.device)
+        if self._evaluate_kept is None:
+            self._evaluate_kept = compile_program(
+                problem.kept.evaluate,
+                parameters,
+                device=options.device,
+                rounding=options.rounding,
+                disable_jit=options.disable_jit,
+            )
+        values, fault = self._evaluate_kept(parameters)
         if (check := int(fault.check)) >= 0:
             document = int(fault.document)
             what = f"check {check} of document {_document_name(problem, document)!r} failed"
