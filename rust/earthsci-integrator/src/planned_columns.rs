@@ -470,7 +470,7 @@ impl PlannedFrozen {
                     }
                 }
             }
-            crate::lanes::MAX_CELLS_TOGETHER.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+            crate::lanes::count_cells_together(n);
         }
         held.pool.lock().expect("a call's buffers").push(buffers);
         Some(done)

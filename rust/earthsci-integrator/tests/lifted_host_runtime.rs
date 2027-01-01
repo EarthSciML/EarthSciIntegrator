@@ -248,14 +248,15 @@ fn compare_of(case: &str, column: &Value, host: &Value, rc: impl Fn(bool) -> Val
 /// calls.
 #[test]
 fn the_values_of_the_cells_are_evaluated_in_shared_calls() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let rc = shared_run_config(true, whole("db"));
-    let files = planned_of("together", &shared_column(), &shared_host(5, 0, false), &rc).unwrap();
+    use earthsci_integrator::lanes::take_max_cells_together;
+    let rc = run_config(By::Maps, true);
+    let files = planned_of("together", &column(), &host(5, 1), &rc).unwrap();
     let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
     let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
     spec.set_chunk(5);
+    take_max_cells_together();
     spec.forward().unwrap();
-    assert!(earthsci_integrator::lanes::MAX_CELLS_TOGETHER.load(Relaxed) >= 5);
+    assert_eq!(take_max_cells_together(), 5);
 }
 
 /// A parameter that a caller gives one cell, before the run or at each step,

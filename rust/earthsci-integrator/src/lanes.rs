@@ -1095,14 +1095,19 @@ pub static MAX_GROUP_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::
 #[doc(hidden)]
 pub static TEST_REFUSE_CELL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-/// The largest number of cells of a lift whose values for the host one
-/// evaluation has taken in shared calls, over the process: how the tests see
-/// that they do.
-pub static MAX_CELLS_TOGETHER: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 thread_local! {
+    static MAX_CELLS_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOLDING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Largest whole-column call on this thread since the previous check.
+#[doc(hidden)]
+pub fn take_max_cells_together() -> usize {
+    MAX_CELLS_TOGETHER.with(|n| n.take())
+}
+
+pub(crate) fn count_cells_together(width: usize) {
+    MAX_CELLS_TOGETHER.with(|n| n.set(n.get().max(width)));
 }
 
 /// How many calls on this thread have evaluated whole columns whose inputs

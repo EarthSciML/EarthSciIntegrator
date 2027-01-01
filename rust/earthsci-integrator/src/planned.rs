@@ -10309,9 +10309,11 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         let points: Vec<(&[f64], &[f64])> = (points.iter_mut().enumerate())
             .map(|(k, buf)| columns.at(k, buf))
             .collect();
-        let _scopes: Vec<_> = (points.iter())
-            .map(|x| ParamScope::enter_with_binding_buffers(x.1, columns.arrays))
+        let params: Vec<_> = points
+            .iter()
+            .map(|x| ParamCache::new(x.1, columns.arrays, 1))
             .collect();
+        let _scope = ParamScope::enter_columns(params.iter());
         let one = |k: usize| {
             let (x, p) = points[k];
             (self.values(x, p, t)).map_err(|e| PointFault::alone(k, e))
@@ -12113,6 +12115,40 @@ mod tests {
                 wide::SOURCE_VISITS.get(),
                 frozen.resid.prog.read_slots().count()
             );
+        }
+
+        // A whole-column fallback spans a full batch and a singleton tail.
+        use crate::algebraic::{Columns, FrozenEval, Taken};
+        let params = [[1.0]; 65];
+        let columns = Columns {
+            of: params.len(),
+            first: 0,
+            u: (0..params.len())
+                .map(|i| vec![i as f64; 4].into())
+                .collect(),
+            p: params.iter().map(|p| &p[..]).collect(),
+            given_u: &[],
+            given_p: &[],
+            own_p: &[],
+            arrays: false,
+            capacity: 1, // Decline the held program.
+        };
+        let mut values = vec![f64::NAN; 4 * columns.of];
+        let mut to = [Taken {
+            observed: 0,
+            to: &mut values,
+        }];
+        crate::lanes::take_max_cells_together();
+        frozen
+            .values_at(&columns, 0.0, &mut to)
+            .map_err(|e| e.text)
+            .unwrap();
+        assert_eq!(crate::lanes::take_max_cells_together(), 64);
+        for (i, p) in params.iter().enumerate() {
+            assert!(!ParamScope::has_binding_buffers(p));
+            for row in values.chunks_exact(columns.of) {
+                assert_eq!(row[i], i as f64);
+            }
         }
 
         for dofs in [[0, 1], [2, 3]] {
