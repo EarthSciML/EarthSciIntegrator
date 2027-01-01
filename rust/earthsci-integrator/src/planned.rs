@@ -9007,12 +9007,12 @@ impl PlannedFrozen {
         // The group's own evaluation has the same bits ([`Document::eval_by`]
         // checks them where the shared call's are not taken here).
         if !served || cfg!(debug_assertions) {
-            let taken = std::mem::take(&mut values);
+            let taken = served.then(|| std::mem::take(&mut values));
             self.eval_by(x, p, t, |du| {
                 values.extend(at.slots.iter().map(|&k| du[k]));
             })?;
             let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
-            assert!(!served || taken.iter().zip(&values).all(same));
+            assert!(taken.is_none_or(|v| v.iter().zip(&values).all(same)));
         }
         *vals = Buffers::Cells(at, values);
         Ok(at_cells)
@@ -9567,6 +9567,7 @@ const RELAX_CELL_CAPACITY: usize = 16;
 
 #[cfg(test)]
 thread_local! {
+    static HANDED_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RELAX_CELL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -9621,12 +9622,24 @@ impl DocCells {
             }
         }
         let of: Vec<_> = keep.iter().map(of).collect::<Option<_>>()?;
+        let maps: Vec<_> = self
+            .doc
+            .handed
+            .slots
+            .iter()
+            .zip(&of)
+            .map(|(&(_, m, off, len), of)| {
+                #[cfg(test)]
+                HANDED_MAP_BUILDS.set(HANDED_MAP_BUILDS.get() + 1);
+                let places: HashMap<usize, usize> = of.of[m].iter().copied().collect();
+                (off, len, places)
+            })
+            .collect();
         let mut at = Vec::new();
         for cell in cells.chunks_exact(self.sets.len()) {
             let (held, _) = lanes.positions(cell);
             let mut states = Vec::new();
-            for (&(_, m, off, len), of) in self.doc.handed.slots.iter().zip(&of) {
-                let places: HashMap<usize, usize> = of.of[m].iter().copied().collect();
+            for &(off, len, ref places) in &maps {
                 let in_state = held.iter().filter(|(s, _)| (off..off + len).contains(s));
                 let mut places: Vec<(usize, usize)> = in_state
                     .map(|(s, &k)| Some((k, *places.get(&(s - off))?)))
@@ -9679,10 +9692,15 @@ impl DocCells {
         let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
         // The handed values go straight into the requests where their places
         // are known, and by the document's whole state elsewhere.
-        let handed = self.handed_at(lanes, cells, &keep);
-        if handed.is_none() {
-            d.handed.fill_cells(&keep, &mut s);
-        }
+        let handed = if keep.is_empty() {
+            None
+        } else {
+            let at = self.handed_at(lanes, cells, &keep);
+            if at.is_none() {
+                d.handed.fill_cells(&keep, &mut s);
+            }
+            at
+        };
         let mut out = Vec::with_capacity(cells.len() / self.sets.len());
         let r = d.prog.eval_cells_by(
             &mut s,
@@ -9703,7 +9721,8 @@ impl DocCells {
         );
         self.pool.lock().expect("cell pool").push(s);
         r?;
-        for (r, states) in out.iter_mut().zip(handed.iter().flat_map(|h| h.iter())) {
+        let Some(handed) = handed else { return Ok(out) };
+        for (r, states) in out.iter_mut().zip(handed.iter()) {
             for (v, at) in keep.iter().zip(states) {
                 let crate::handed::Buffers::Cells(_, vals) = &v.vals else {
                     unreachable!("a group's values")
@@ -11695,12 +11714,15 @@ mod tests {
         assert_eq!(full[0].len(), 2);
         let expected = full[0][1].to_bits();
         // Reuse a buffer from a different cell, as successive lanes do.
-        let mut active = Buffers::Cells(Default::default(), vec![f64::NAN]);
+        let spare = vec![f64::NAN];
+        let ptr = spare.as_ptr();
+        let mut active = Buffers::Cells(Default::default(), spare);
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
         assert!(values(&mut active), "cell-scoped values");
         let Buffers::Cells(at, active) = active else {
             panic!("expected compact cell buffers");
         };
+        assert_eq!(active.as_ptr(), ptr);
         assert_eq!(at.of, [[(1, 0)]]);
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].to_bits(), expected);
@@ -12062,9 +12084,7 @@ mod tests {
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 
-    #[test]
-    fn grouped_relax_cells_share_frozen_layout_map() {
-        use crate::algebraic::RelaxCells;
+    fn grouped_relax_fixture() -> (PlannedOperator, PlannedFrozen) {
         use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
         let state = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
@@ -12137,6 +12157,91 @@ mod tests {
         )
         .unwrap();
 
+        (op, frozen)
+    }
+
+    #[test]
+    fn requests_build_one_map_per_handed_state_and_none_without_inputs() {
+        use crate::handed::{Buffers, GroupElements, Store, StoreScope, Values};
+
+        let (op, _) = grouped_relax_fixture();
+        let sets = ["cell".into()];
+        let cells = [1, 2, 3, 4];
+        let request = |doc: &Document| {
+            let cp = doc.relax_cell_program(&sets).unwrap();
+            let lanes = cp.lane_programs(&cells).unwrap();
+            cp.requests(&lanes, |_| 0.0, &[], 0.0, &cells).unwrap();
+            cp
+        };
+        assert!(request(&op.rhs).handed_at.lock().unwrap().is_empty());
+
+        let mut doc = op.rhs.plain_copy().unwrap();
+        doc.bind_handed(&[(0, 0, "Z.x".into())]).unwrap();
+        let mut store = Store::default();
+        let _scope = StoreScope::enter(&mut store);
+        let layout = GroupElements {
+            of: vec![(0..4).map(|i| (i, i)).collect()],
+            slots: (0..4).collect(),
+            ..Default::default()
+        };
+        crate::handed::open(
+            0,
+            Values {
+                vals: Buffers::Cells(Arc::new(layout), vec![1.0; 4]),
+                at_cells: true,
+            },
+            false,
+        );
+        HANDED_MAP_BUILDS.set(0);
+        request(&doc);
+        assert_eq!(HANDED_MAP_BUILDS.get(), 1);
+    }
+
+    #[test]
+    fn wide_resolves_each_handed_source_once() {
+        use crate::handed::{Buffers, Store, StoreScope, Values};
+
+        let (_, mut frozen) = grouped_relax_fixture();
+        frozen.resid.bind_handed(&[(0, 0, "Z.x".into())]).unwrap();
+        let mut store = Store::default();
+        {
+            let _scope = StoreScope::enter(&mut store);
+            crate::handed::open(
+                0,
+                Values {
+                    vals: Buffers::Whole(vec![vec![1.0; 4]]),
+                    at_cells: false,
+                },
+                false,
+            );
+        }
+        let point = wide::WidePoint {
+            column: 0,
+            group: 0,
+            u: wide::WideState::Whole(&[0.0; 4]),
+            cell: &[1],
+            p: &[],
+            t: 0.0,
+            store: &store,
+            invariants: None,
+            own: &[],
+            step: None,
+        };
+        for _ in 0..2 {
+            wide::VALUE_LOOKUPS.set(0);
+            let result = frozen
+                .wide()
+                .evaluate(&["cell".into()], std::slice::from_ref(&point), None, None)
+                .unwrap();
+            assert_eq!(result.failure(0), None);
+            assert_eq!(wide::VALUE_LOOKUPS.get(), 1);
+        }
+    }
+
+    #[test]
+    fn grouped_relax_cells_share_frozen_layout_map() {
+        use crate::algebraic::RelaxCells;
+        let (op, frozen) = grouped_relax_fixture();
         // Cold cache, singleton batches. Doubling the groups must not
         // expand the full document's read blocks a second time.
         let store = crate::handed::Store::default();
