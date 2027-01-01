@@ -29,6 +29,7 @@ from hand_built import leaf
 from interval_problem import LIMITS, MAPS, OPERATORS, leaf_of, problem
 from plain_run import spec_of
 from plain_schedule import HeldTerm, PlainMap, PlainSchedule, assert_same_run
+from regime_problem import located
 from test_chosen_intervals import ADJUST, COURANT, GROWTH, RELAX, compared, every, sequence
 from test_step_doubling import CLOSE, doubled
 from test_step_start import CONTENTS, DENSE, TIGHT
@@ -260,6 +261,18 @@ def test_a_node_that_reads_no_data_catches_up(step):
     spec = replace(spec, problem=replace(spec.problem, operators=operators))
     plain = PlainWithData(spec, plain.data)
     compared(spec, plain=plain)
+
+
+def test_switching_functions_that_read_data():
+    """The regimes are evaluated from the start of the interval, across the change."""
+    node, switching = located(leaf_of("own", "Heun", "slowly"), hold=())
+    slowly = Unforced("slowly", np.array([0]), lambda xp, u, p, t, o: -0.3 * u[:1] * (1 + t))
+    spec, _ = fed_spec(sequence(every(node, 0.3)), LIMITED, slowly)
+    operators = {**spec.problem.operators, "slowly": slowly}
+    changed = replace(spec.problem, operators=operators, switching={node.id: switching})
+    reason = r"data that changes in the interval of an every node.*'trials'"
+    with pytest.raises(UnsupportedError, match=reason):
+        run(replace(spec, problem=changed))
 
 
 def test_several_leaves_and_a_change_inside_the_macro_step():

@@ -715,7 +715,8 @@ fn newton_shift_solves_a_degenerate_triple() {
 /// solution beyond the tolerance.
 #[test]
 fn newton_shift_keeps_the_solution() {
-    let (plain, lp) = run_case("adjoint_box", "newton");
+    let (plain, lp) =
+        run_variant("adjoint_box", "newton", "adjoint_box_no_shift", |_, _| {}).unwrap();
     let (shifted, lq) = run_variant("adjoint_box", "newton", "adjoint_box_shift", |_, cfg| {
         cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
     })
@@ -2073,7 +2074,8 @@ fn relax_evaluates_one_document_per_pass() {
 
 #[test]
 fn relax_recovers_from_combined_residual_faults() {
-    let (reference, dofs) = run_case("box_relax_last", "last");
+    let (reference, dofs) =
+        run_variant("box_relax_last", "last", "relax_fault_reference", |_, _| {}).unwrap();
     for (name, grouped, index, recover) in [
         ("bounds", false, json!("class"), true),
         (

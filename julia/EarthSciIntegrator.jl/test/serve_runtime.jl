@@ -33,6 +33,38 @@ end
     @test_throws "missing M.x[65,1]" gather(vm, ESI.DofLayout(Dict("M.x" => [65, 1])))
 end
 
+@testset "A request's value is flattened in one pass" begin
+    ESI = EarthSciIntegrator
+    number(i, j, k) = 100.0i + 10j + k
+    nested(element) = Any[Any[Any[element(i, j, k) for k in 1:4] for j in 1:3] for i in 1:2]
+    flat = [number(i, j, k) for k in 1:4 for j in 1:3 for i in 1:2]
+    @test ESI.flatten_default(nested(number)) == ([2, 3, 4], flat)
+    # Integers among the numbers, as JSON writes them, and typed inner arrays.
+    @test ESI.flatten_default(nested((i, j, k) -> k == 2 ? Int(number(i, j, k)) : number(i, j, k))) == ([2, 3, 4], flat)
+    @test ESI.flatten_default([[1, 2], [3, 4], [5, 6]]) == ([3, 2], [1.0, 3.0, 5.0, 2.0, 4.0, 6.0])
+    @test ESI.flatten_default(2) == (Int[], [2.0])
+    @test ESI.flatten_default(Any[]) == ([0], Float64[])
+    @test ESI.flatten_default(Any[Any[], Any[1.0]]) == ([2, 0], Float64[])
+    ragged, other = "a ragged array", "an array of other than numbers"
+    @test_throws ragged ESI.flatten_default(Any[Any[1.0, 2.0], Any[3.0]])
+    @test_throws ragged ESI.flatten_default(Any[Any[1.0], 2.0])
+    @test_throws other ESI.flatten_default(Any[Any[1.0], Any[Any[2.0]]])
+    @test_throws other ESI.flatten_default(Any[1.0, true])
+    @test_throws other ESI.flatten_default(Any[1.0, "2"])
+    # With both faults the first element in column-major order decides.
+    @test_throws ragged ESI.flatten_default(Any[Any[1.0, "x"], Any[1.0]])
+    @test_throws other ESI.flatten_default(Any[Any["x", 1.0], Any[1.0]])
+    # The numbers are written once, without a box for each.
+    for row in (
+            Any[float(i) for i in 1:10_000],
+            Any[i for i in 1:10_000],
+            Any[isodd(i) ? i : float(i) for i in 1:10_000],
+        )
+        ESI.flatten_default(Any[row])
+        @test (@allocated ESI.flatten_default(Any[row])) < 2 * sizeof(Float64) * length(row)
+    end
+end
+
 # D218: a plan loaded once and run once per request, each with its own
 # defaults, as the Rust runtime's `run_plan --serve`.
 @testset "Runs of a loaded plan with other defaults" begin
