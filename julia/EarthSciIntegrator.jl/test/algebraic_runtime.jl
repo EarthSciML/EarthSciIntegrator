@@ -1024,6 +1024,39 @@ end
         z2 = z .+ 0.5
         @test (@allocated AR.eval_residual!(E, node.ops, dofs, u, z2, p, 0.0)) < sizeof(p)
     end
+    @testset "a solve keeps no variable in an untyped box" begin
+        # Julia boxes a variable that an inner function captures and that is
+        # assigned more than once; every use of it is then a dynamic call.
+        # Lowering decides that, so it is the same for every plan.
+        assigned_box(ci, s) = Meta.isexpr(s, :(=)) && s.args[1] isa Core.SlotNumber && occursin("Core.Box(", string(s.args[2])) ?
+            String(ci.slotnames[s.args[1].id]) : nothing
+        boxed(m::Method) = (ci = Base.uncompressed_ast(m); String[b for b in (assigned_box(ci, s) for s in ci.code) if b !== nothing])
+        # A method with keywords has its body in a function of its own.
+        function boxed(f)
+            out = String[]
+            for m in methods(f)
+                append!(out, boxed(m))
+                body = Base.bodyfunction(m)
+                body === nothing || body === f || foreach(b -> append!(out, boxed(b)), methods(body))
+            end
+            return unique!(out)
+        end
+        function known(v; by = 1)
+            f() = v
+            v = v + by
+            return f()
+        end
+        function known_local(v)
+            w = v
+            f() = w
+            w = v + 1
+            return f()
+        end
+        @test boxed(known) == ["v"] && boxed(known_local) == ["w"]
+        for f in (AR.solve_attempt, AR._run_solve, AR.eval_block_residual!, AR.relax_attempt, AR._owned_residual_at)
+            @test isempty(boxed(f))
+        end
+    end
     @testset "reusing a planner backend releases frozen observeds" begin
         backend = AR.DiffBackend()
         AR.plan(joinpath(PFIX, "toy_picard_roots", "rel_change.run.json"); backend)
