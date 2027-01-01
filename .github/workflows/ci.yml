@@ -353,10 +353,9 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      # EarthSciAST comes from the commit in requirements-plan.txt, EarthSciIO
-      # from its latest release.
+      # EarthSciAST and EarthSciIO come from their latest releases.
       - &python-install
-        run: pip install -r python/requirements-plan.txt -e "./python[plan,test,dev]"
+        run: pip install -e "./python[plan,test,dev]"
       # Keep separate archives for each test shard and the conformance suites.
       # Only trusted main pushes publish executable cache entries.
       - &jax-configure

@@ -4368,6 +4368,8 @@ fn relax_attempt<T: Scalar>(
                 phi_old: vec![0.0; nz],
                 a_old: vec![0.0; nz],
                 snapped_vals: Values::default(),
+                snapped_cells: Vec::new(),
+                in_snapped: Vec::new(),
                 active: Vec::new(),
                 cell_counts: Vec::new(),
                 whole: false,
@@ -4436,8 +4438,9 @@ fn relax_attempt<T: Scalar>(
         }
         // D190: a pass evaluates the documents at the cells of the blocks
         // still taking passes, when that is not every cell; a stopped block's
-        // values are never read again.
-        let at_cells = bl.cells.filter(|_| run.active.len() < run.slots.n_cells);
+        // values are never read again. Its snapped iterate differs, and is
+        // evaluated, only at the cells it snapped in.
+        let at_cells = (bl.cells).filter(|_| run.cells(snapped).len() < run.slots.n_cells);
         let done = match (at_cells, snapped) {
             (Some(c), false) => {
                 let vals = &mut Arc::make_mut(&mut run.vals)[..];
@@ -4450,7 +4453,16 @@ fn relax_attempt<T: Scalar>(
                     run.snapped_vals = run.vals.clone();
                 }
                 let vals = &mut Arc::make_mut(&mut run.snapped_vals)[..];
-                r.at_cells(c, &run.z, &mut xbuf, p, &run.active, None, vals, held)
+                r.at_cells(
+                    c,
+                    &run.z,
+                    &mut xbuf,
+                    p,
+                    &run.snapped_cells,
+                    None,
+                    vals,
+                    held,
+                )
             }
             (None, false) => ev.both(r, f, &run.z, p).map(|(vals, g)| {
                 (run.vals, run.g) = (vals, g);
@@ -4639,8 +4651,14 @@ struct RelaxRun {
     phi_old: Vec<f64>,
     a_old: Vec<f64>,
     /// The observeds at a snapped iterate (step 2), read only in the blocks
-    /// still taking passes; `vals` keeps step 1's.
+    /// still taking passes and, with cells, only at `snapped_cells`; `vals`
+    /// keeps step 1's.
     snapped_vals: Values,
+    /// The cells in which the pass snapped an unknown, ascending, and whether
+    /// each cell is one of them: elsewhere the snapped iterate is step 1's,
+    /// and so are its observeds.
+    snapped_cells: Vec<usize>,
+    in_snapped: Vec<bool>,
     /// The cells of the blocks still taking passes, ascending.
     active: Vec<usize>,
     /// Running unknowns in each cell, including those in different blocks.
@@ -4656,6 +4674,7 @@ impl RelaxRun {
     fn init_active(&mut self) {
         let s = &self.slots;
         self.cell_counts.resize(s.n_cells, 0);
+        self.in_snapped.resize(s.n_cells, false);
         for &cell in self.on.iter().filter_map(|&i| s.cell_of.get(i)) {
             self.cell_counts[cell] += 1;
         }
@@ -4703,8 +4722,18 @@ impl RelaxRun {
     }
 
     fn evaluate(&mut self, snapped: bool) -> RelaxNext {
-        self.whole |= self.active.len() == self.slots.n_cells;
+        self.whole |= self.cells(snapped).len() == self.slots.n_cells;
         RelaxNext::Evaluate { snapped }
+    }
+
+    /// The cells an evaluation at the pass's iterate, or at its snapped one,
+    /// is needed at.
+    fn cells(&self, snapped: bool) -> &[usize] {
+        if snapped {
+            &self.snapped_cells
+        } else {
+            &self.active
+        }
     }
 
     /// A pass's rates and measures and its snaps; whether an element was
@@ -4723,6 +4752,9 @@ impl RelaxRun {
             return None;
         }
         let mut snapped = false;
+        for &c in &self.snapped_cells {
+            self.in_snapped[c] = false;
+        }
         for &i in &self.on {
             self.z_start[i] = self.z[i];
             if at(s.snap[i]).is_some_and(|v| v != 0.0) && self.z[i] > self.l[i] {
@@ -4730,7 +4762,15 @@ impl RelaxRun {
                 self.rate[i] = 0.0;
                 self.phi[i] = 0.0;
                 snapped = true;
+                if let Some(&c) = s.cell_of.get(i) {
+                    self.in_snapped[c] = true;
+                }
             }
+        }
+        self.snapped_cells.clear();
+        if snapped {
+            let hit = self.active.iter().filter(|&&c| self.in_snapped[c]);
+            self.snapped_cells.extend(hit);
         }
         Some(snapped)
     }
@@ -4740,15 +4780,18 @@ impl RelaxRun {
     /// was snapped; how the attempt ends, if it does.
     fn step(&mut self, snapped: bool) -> Option<RelaxEnd> {
         let s = Arc::clone(&self.slots);
-        let cs: &[Vec<f64>] = if snapped {
-            &self.snapped_vals
-        } else {
-            &self.vals
+        // An observed of unknown `i` at the pass's iterate after its snaps.
+        let (vals, snapped_vals, in_snapped) = (&self.vals, &self.snapped_vals, &self.in_snapped);
+        let at = |i: usize, v: Option<(usize, usize)>| {
+            let moved = snapped && s.cell_of.get(i).is_none_or(|&c| in_snapped[c]);
+            let cs = if moved { snapped_vals } else { vals };
+            v.map(|(k, e)| cs[k][e])
         };
-        let at = |s: Option<(usize, usize)>| s.map(|(k, e)| cs[k][e]);
         for &b in &self.running {
             let blk = &s.blocks[b];
-            let halt = blk.iter().any(|&i| at(s.stop[i]).is_some_and(|v| v != 0.0));
+            let halt = blk
+                .iter()
+                .any(|&i| at(i, s.stop[i]).is_some_and(|v| v != 0.0));
             if halt || blk.iter().all(|&i| self.phi[i].abs() <= self.tol) {
                 self.stopped[b] = true;
             }
@@ -4786,7 +4829,7 @@ impl RelaxRun {
             self.phi_old[i] = ph;
             self.a_old[i] = alpha;
             let fi = self.rate[i];
-            let c = at(s.cap[i]).expect("capacity names every unknown");
+            let c = at(i, s.cap[i]).expect("capacity names every unknown");
             let step = if fi > 0.0 {
                 let tau = c / fi;
                 if tau == 0.0 {
@@ -4927,13 +4970,15 @@ impl LaneRun for RelaxJob {
         (!self.failed && matches!(self.next, RelaxNext::Evaluate { .. })).then_some(0)
     }
 
-    /// The iterate at each of the cells still taking passes.
+    /// The iterate at each of the cells still taking passes, or the snapped
+    /// iterate at each cell it snapped in.
     fn post(&mut self, requests: &mut [crate::lanes::Request], cell: &mut dyn FnMut(usize)) {
         let run = &mut self.run;
-        if self.next == (RelaxNext::Evaluate { snapped: true }) && run.snapped_vals.is_empty() {
+        let snapped = self.next == RelaxNext::Evaluate { snapped: true };
+        if snapped && run.snapped_vals.is_empty() {
             run.snapped_vals = run.vals.clone();
         }
-        for &c in &run.active {
+        for &c in run.cells(snapped) {
             for &(at, i) in &self.columns.slots[c].unknowns {
                 requests[c].set(at, run.z[i]);
             }
@@ -6269,6 +6314,8 @@ mod relax_cell_tests {
                 phi_old: vec![0.0; nz],
                 a_old: vec![0.0; nz],
                 snapped_vals: Values::default(),
+                snapped_cells: Vec::new(),
+                in_snapped: Vec::new(),
                 active: Vec::new(),
                 cell_counts: Vec::new(),
                 whole: false,
@@ -6276,6 +6323,16 @@ mod relax_cell_tests {
             };
             run.init_active();
             run.begin_pass();
+            if case == 0 {
+                // A snap-free pass clears previous hits without consulting active cells.
+                let mut probe = run.clone();
+                probe.snapped_cells.push(0);
+                probe.in_snapped[0] = true;
+                probe.active.push(usize::MAX); // trap any lookup
+                assert_eq!(probe.rates(), Some(false));
+                assert!(probe.snapped_cells.is_empty());
+                assert!(!probe.in_snapped[0]);
+            }
             let mut masked = run.clone();
             let mut blocks = 0;
             loop {
@@ -6306,14 +6363,38 @@ mod relax_cell_tests {
                         r.g[case as usize % nz] = f64::NAN;
                     }
                 }
+                let before = masked.z.clone();
                 let mut next_is = run.evaluated(false);
                 let (mut end, snapped) = masked_pass(&mut masked, None);
                 if snapped {
                     assert_eq!(next_is, RelaxNext::Evaluate { snapped: true });
-                    let at_snapped: Vec<Vec<f64>> =
-                        (vals.iter().map(|v| v.iter().map(|x| x * 0.5).collect())).collect();
-                    run.snapped_vals = Arc::new(at_snapped.clone());
-                    masked.snapped_vals = Arc::new(at_snapped);
+                    // Only the cells with a snapped unknown are evaluated
+                    // again; the others keep the pass's values, and what
+                    // `snapped_vals` holds there is not read.
+                    let hit: Vec<usize> = (0..BLOCKS.div_ceil(2))
+                        .filter(|&c| {
+                            (0..nz).any(|i| {
+                                of[i] / 2 == c && masked.z[i].to_bits() != before[i].to_bits()
+                            })
+                        })
+                        .collect();
+                    assert_eq!(run.cells(true), hit);
+                    let at_snapped = |elsewhere: &dyn Fn(f64) -> f64| {
+                        let of_unknown = |(i, &x): (usize, &f64)| {
+                            if hit.contains(&(of[i] / 2)) {
+                                x * 0.5
+                            } else {
+                                elsewhere(x)
+                            }
+                        };
+                        let all = vals.iter();
+                        Arc::new(
+                            all.map(|v| v.iter().enumerate().map(of_unknown).collect())
+                                .collect(),
+                        )
+                    };
+                    run.snapped_vals = at_snapped(&|_| f64::NAN);
+                    masked.snapped_vals = at_snapped(&|x| x);
                     next_is = run.evaluated(true);
                 }
                 if end.is_none() {

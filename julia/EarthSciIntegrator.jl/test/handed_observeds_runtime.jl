@@ -74,6 +74,26 @@ using Test
     @test a == b
     @test all(reinterpret(UInt64, x[2]) == reinterpret(UInt64, y[2]) for (x, y) in zip(a, b))
 
+    @testset "a last_pass write closes the span (§6.14)" begin
+        # Salt.twice reads Salt.W, which the solve's last_pass writes: the map
+        # after the solve computes the value anew.
+        model(_) = JSON.parsefile(joinpath(fx, "last_pass.esm"))
+        rc = run_config("last_pass")
+        rc["model"] = "model.esm"
+        plan_on = planned(rc; edit = model)
+        rc["passes"] = Dict("handed_observeds" => false)
+        enabled = outputs(plan_on)
+        @test enabled == outputs(planned(rc; edit = model))
+        u = enabled[end][2]
+        _, pp = MP.build_plan_run(plan_on)
+        at_end(v) = u[MP.layout_dofs(pp, [v])]
+        # Set before the solve, from W = 0; after it, from the W it left.
+        @test at_end("Salt.A") == fill(1.0, 3)
+        @test at_end("Salt.B") == fill(10.0, 3)
+        @test all(>(0), at_end("Salt.W"))
+        @test at_end("Salt.C") == 100 .+ 2 .* at_end("Salt.W")
+    end
+
     @testset "served arrays feed handed observeds" begin
         function array_coefficient(m)
             # Only the maps read the observed. Their rewritten documents

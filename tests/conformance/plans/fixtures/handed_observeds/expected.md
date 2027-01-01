@@ -30,3 +30,16 @@ The model `switching.esm` is `model.esm` with `D(y) = ifelse(y > 0.5, −R.q·y,
             "observeds": ["R.q"],
             "readers": {"derived/dy.rhs.esm": {"R.q": "R.q"}, "derived/hold.map.esm": {"R.q": "R.q"}}}]
 ```
+
+## last_pass
+
+The model `last_pass.esm` is box_relax_last's `Salt` with the observed `twice = 2·W` and three states without a tendency, `A`, `B` and `C`, whose map sources `A_src = 1 + twice`, `B_src = 10 + twice` and `C_src = 100 + twice` read it. The schedule is `sequence[map first (A), map second (B), solve salt, map third (C)]`, and the solve's `last_pass` is `{"Salt.W": "Salt.L"}`: the solve writes `W`, which it names as a key only. So the span of `twice` closes after child 2 (spec/plan.md §6.14): it holds the first two maps, and `third.map.esm` keeps its own definition:
+
+```
+"handed": [{"node": "root", "from": 0, "to": 1, "document": "derived/root.0.handed.esm",
+            "observeds": ["Salt.twice"],
+            "readers": {"derived/first.map.esm": {"Salt.twice": "Salt.twice"},
+                        "derived/second.map.esm": {"Salt.twice": "Salt.twice"}}}]
+```
+
+After the one step `A` is 1, `B` 10 and `C` 100 + 2·`W` with the `W` the solve left. A span through child 3 would give `C` = 100, from the `W` before the solve.

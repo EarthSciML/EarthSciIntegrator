@@ -178,6 +178,28 @@ struct InitialProgram{P, W}
 end
 
 """
+Whether the right-hand side `e` of an `ic` equation is known to give every cell
+of its state, of extents `extents`: a `faq` over a part of the cells does not.
+A reference stands for its definition's body in `registry`.
+"""
+function gives_every_cell(e, extents, registry)
+    e isa EarthSciAST.OpExpr || return true
+    if e.op == APPLY_OPERATOR
+        body = registry[e.name]["body"]
+        # A body that is one name is a parameter: the value bound to it.
+        body isa AbstractString && return gives_every_cell(get(e.bindings, body, nothing), extents, registry)
+        return gives_every_cell(EarthSciAST.expression_from_json(body), extents, registry)
+    end
+    e.op == "faq" || return true
+    e.filter === nothing || return false
+    ranges = EarthSciAST._ranges_dict(e)
+    return all(zip(EarthSciAST._output_idx_strings(e), extents)) do (idx, extent)
+        r = get(ranges, idx, nothing)
+        !(r isa AbstractVector) || r == [1, extent] || r == [1, 1, extent]
+    end
+end
+
+"""
     initial_program(s::PlanServer) -> Union{Nothing, InitialProgram}
 
 Each `ic` equation of the initial document as the derivative of its state,
@@ -198,14 +220,7 @@ function initial_program(s::PlanServer)
     for (n, rhs) in flat.field_ics
         # A partial faq leaves the other cells at their seeds. A derivative
         # writes the whole state, so let the initialization build handle it.
-        if rhs isa EarthSciAST.OpExpr && rhs.op == "faq"
-            rhs.filter === nothing || return nothing
-            ranges = EarthSciAST._ranges_dict(rhs)
-            for (idx, extent) in zip(EarthSciAST._output_idx_strings(rhs), s.pp.layout.extents[n])
-                r = get(ranges, idx, nothing)
-                r isa AbstractVector && !(r == [1, extent] || r == [1, 1, extent]) && return nothing
-            end
-        end
+        gives_every_cell(rhs, s.pp.layout.extents[n], flat.template_registry) || return nothing
         lhs = EarthSciAST.expression_from_json(Dict{String, Any}("op" => "D", "args" => Any[n], "wrt" => "t"))
         push!(equations, EarthSciAST.Equation(lhs, rhs))
     end
