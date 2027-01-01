@@ -199,6 +199,12 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     right_hand_sides = {name: compiled(_path(files, name, kind)) for name, kind in kinds.items()}
     maps = {name: compiled(_path(files, name, "map")) for name in map_names}
     limits = {name: compiled(_path(files, name, "limit")) for name in limit_names}
+    located = {
+        node.id: node.tolerance.switching_entries
+        for node in walk(files.config.schedule)
+        if isinstance(node, SubcycleNode) and node.tolerance is not None and node.tolerance.locate
+    }
+    switching = {node: compiled(_path(files, node, "switching")) for node in located}
     kept_document = compiled(_KEPT_DOCUMENT) if kept_names else None
     handed_documents = [compiled(entry["document"]) for entry in handing]
     initial_documents = [compiled(path) for path in _INITIAL_DOCUMENTS if path in files.documents]
@@ -217,6 +223,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             *right_hand_sides.values(),
             *maps.values(),
             *limits.values(),
+            *switching.values(),
             *others,
             *handed_documents,
             *initial_documents,
@@ -629,6 +636,9 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         algebraic=algebraic,
         maps=planned_maps,
         limits={name: planned_limit(name) for name in limit_names},
+        switching={
+            node: sampler(document.path, located[node]) for node, document in switching.items()
+        },
         documents=tuple(paths),
         fixed_parameters=fixed,
         fields=fields,
