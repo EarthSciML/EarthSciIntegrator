@@ -25,10 +25,27 @@ pub(crate) struct Spares(Mutex<Vec<Spare>>);
 /// The storage for one scalar type.
 struct Spare {
     scalar: TypeId,
-    /// How many there are, in use or not, and the lanes each has room for.
+    /// How many there are, in use or not.
     made: usize,
-    lanes: usize,
+    /// Smallest capacity first, so a wider batch reuses the largest.
     unused: Vec<Box<dyn Any + Send>>,
+}
+
+impl Spare {
+    fn insert<T: Scalar>(&mut self, factors: Box<Factors<T>>) {
+        let fits = |f: &(dyn Any + Send)| {
+            f.downcast_ref::<Factors<T>>()
+                .expect("of its scalar type")
+                .lanes
+                <= factors.lanes
+        };
+        if self.unused.last().is_none_or(|f| fits(f.as_ref())) {
+            self.unused.push(factors);
+            return;
+        }
+        let at = self.unused.partition_point(|f| fits(f.as_ref()));
+        self.unused.insert(at, factors);
+    }
 }
 
 impl Spares {
@@ -49,7 +66,6 @@ impl Spares {
                 all.push(Spare {
                     scalar,
                     made: 0,
-                    lanes,
                     unused: Vec::new(),
                 });
                 all.len() - 1
@@ -58,21 +74,27 @@ impl Spares {
         fn of<T: Scalar>(f: &mut Box<dyn Any + Send>) -> &mut Factors<T> {
             f.downcast_mut().expect("of its scalar type")
         }
-        if lanes > s.lanes {
-            s.lanes = lanes;
-            let unused = s.unused.iter_mut();
-            unused.for_each(|f| of::<T>(f).reserve(pattern, lanes));
+        let busy = s.made - s.unused.len();
+        let needed = batches.saturating_sub(busy).max(1);
+        let first = s.unused.len().saturating_sub(needed);
+        for f in &mut s.unused[first..] {
+            let f = of::<T>(f);
+            if f.lanes >= lanes {
+                break;
+            }
+            f.reserve(pattern, lanes);
         }
-        let missing = batches.saturating_sub(s.made);
-        for _ in 0..missing.max(usize::from(s.unused.is_empty())) {
-            s.unused.push(Box::new(Factors::<T>::new(pattern, s.lanes)));
+        while s.unused.len() < needed {
+            let f = Box::new(Factors::<T>::new(pattern, lanes));
+            s.insert(f);
             s.made += 1;
         }
         // Room for every one to come back.
         s.unused.reserve(s.made - s.unused.len());
         let f = s.unused.pop().expect("just made");
         let mut f = f.downcast::<Factors<T>>().expect("of its scalar type");
-        f.reserve(pattern, lanes);
+        f.ok.clear();
+        f.index.clear();
         f
     }
 
@@ -80,7 +102,7 @@ impl Spares {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let of = |s: &&mut Spare| s.scalar == TypeId::of::<T>();
         if let Some(s) = all.iter_mut().find(of) {
-            s.unused.push(factors);
+            s.insert(factors);
         }
     }
 }
@@ -119,6 +141,7 @@ pub struct StaticBlockLanes<T: Scalar> {
 /// The storage of [`StaticBlockLanes`].
 #[derive(Debug)]
 struct Factors<T> {
+    lanes: usize,
     sixteens: Blocks<T, 16>,
     eight: Blocks<T, 8>,
     four: Blocks<T, 4>,
@@ -133,6 +156,7 @@ struct Factors<T> {
 impl<T: Scalar> Factors<T> {
     fn new(pattern: &StaticBlockPattern, lanes: usize) -> Self {
         let mut f = Factors {
+            lanes: 0,
             sixteens: Blocks::new(pattern),
             eight: Blocks::new(pattern),
             four: Blocks::new(pattern),
@@ -148,6 +172,9 @@ impl<T: Scalar> Factors<T> {
     /// Room for `lanes` lanes and for any fewer, which can need smaller
     /// blocks.
     fn reserve(&mut self, pattern: &StaticBlockPattern, lanes: usize) {
+        if lanes <= self.lanes {
+            return;
+        }
         self.sixteens.reserve(pattern, lanes / 16);
         self.eight.reserve(pattern, (lanes / 8).min(1));
         self.four.reserve(pattern, (lanes / 4).min(1));
@@ -155,6 +182,7 @@ impl<T: Scalar> Factors<T> {
         self.one.reserve(pattern, lanes.min(1));
         self.ok.reserve(lanes.saturating_sub(self.ok.len()));
         self.index.reserve(lanes.saturating_sub(self.index.len()));
+        self.lanes = lanes;
     }
 }
 
@@ -323,11 +351,35 @@ impl<T: Scalar> StaticBlockLanes<T> {
 
     pub(crate) fn solve_iter<'a>(&mut self, mut b: impl Iterator<Item = Option<&'a mut [T]>>) {
         let (p, f) = self.parts();
+        // Keep LU lengths across checkouts to avoid zero-filling them again.
+        // Only a nonempty result makes those entries live.
+        if f.ok.is_empty() {
+            return;
+        }
         f.sixteens.solve(p, &mut b);
         f.eight.solve(p, &mut b);
         f.four.solve(p, &mut b);
         f.two.solve(p, &mut b);
         f.one.solve(p, &mut b);
+    }
+}
+
+impl<T: Scalar> Clone for StaticBlockLanes<T> {
+    fn clone(&self) -> Self {
+        let src = self.factors.as_ref().expect("held until dropped");
+        let mut copy = Self::for_batches(self.pattern.clone(), 1, src.ok.len());
+        if src.ok.is_empty() {
+            return copy;
+        }
+        let dst = copy.parts().1;
+        dst.ok.clone_from(&src.ok);
+        dst.index.clone_from(&src.index);
+        dst.sixteens.lu.clone_from(&src.sixteens.lu);
+        dst.eight.lu.clone_from(&src.eight.lu);
+        dst.four.lu.clone_from(&src.four.lu);
+        dst.two.lu.clone_from(&src.two.lu);
+        dst.one.lu.clone_from(&src.one.lu);
+        copy
     }
 }
 
@@ -342,6 +394,53 @@ impl<T: Scalar> Drop for StaticBlockLanes<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_workers_only_retains_one_wide_buffer() {
+        for configs in [[(1, 1024), (64, 16)], [(64, 16), (1, 1024)]] {
+            let p = Arc::new(StaticBlockPattern::new(1, &[0], []).unwrap());
+            for (workers, lanes) in configs.into_iter().cycle().take(4) {
+                let _held: Vec<_> = (0..workers)
+                    .map(|_| StaticBlockLanes::<f64>::for_batches(p.clone(), workers, lanes))
+                    .collect();
+            }
+            let pool = p.spares.0.lock().unwrap();
+            let bytes: usize = pool[0]
+                .unused
+                .iter()
+                .map(|f| {
+                    let f = f.downcast_ref::<Factors<f64>>().unwrap();
+                    f.sixteens.lu.capacity() * size_of::<[f64; 16]>()
+                })
+                .sum();
+            assert_eq!(bytes, (1024 + 63 * 16) * size_of::<f64>());
+        }
+    }
+
+    #[test]
+    fn a_fresh_borrower_has_no_factored_lanes() {
+        let p = Arc::new(StaticBlockPattern::new(1, &[0], []).unwrap());
+        let mut first = StaticBlockLanes::new(p.clone());
+        first.factor(&[(&[0.0], 2.0)]);
+        assert_eq!(first.ok(), &[true]);
+        drop(first);
+        let mut next = StaticBlockLanes::<f64>::new(p);
+        assert!(next.ok().is_empty());
+        next.solve(&mut []);
+    }
+
+    #[test]
+    fn a_clone_keeps_its_own_factors() {
+        let p = Arc::new(StaticBlockPattern::new(1, &[0], []).unwrap());
+        let mut first = StaticBlockLanes::new(p.clone());
+        first.factor(&[(&[0.0], 2.0)]);
+        let mut copy = first.clone();
+        first.factor(&[(&[0.0], 0.0)]);
+        let mut rhs = [6.0];
+        copy.solve(&mut [Some(&mut rhs)]);
+        assert_eq!(rhs, [3.0]);
+        assert_eq!(p.spares.0.lock().unwrap()[0].made, 2);
+    }
 
     /// Any number of lanes gives each lane the bits it has alone, and a lane
     /// with a zero pivot or an infinite entry fails alone.
