@@ -30,7 +30,6 @@ from .linear.krylov import GMRES, two_norm
 from .linear.rows import (
     by_position,
     by_row,
-    ordered_product,
     product,
     system_matrix,
     without_columns,
@@ -555,7 +554,7 @@ class _Solve:
         if isinstance(solver, GMRES):
             # The steps that are known go to the right-hand side.
             known = jnp.where(free, 0.0, b)
-            rest = jnp.where(free, b - ordered_product(layout, matrix, known), 0.0)
+            rest = jnp.where(free, b - product(layout, matrix, known), 0.0)
             factors, usable = solver.factor(without_columns(layout, matrix, ~free))
             tolerance = solver.rtol if relative is None else relative
             s = solver.solve(factors, rest, tolerance * two_norm(b)).x

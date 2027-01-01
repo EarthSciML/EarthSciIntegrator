@@ -18,14 +18,16 @@ from earthsci_integrator.kernels.linear.krylov import (
     DiagonalPreconditioner,
     Unpreconditioned,
     gmres,
+    two_norm,
 )
+from earthsci_integrator.kernels.linear.rows import product, product_transposed
 from earthsci_integrator.operators.interface import (
     BlockDiagonalLayout,
     DenseLayout,
     SparseBlockLayout,
 )
 from earthsci_integrator.schedule import LinsolveSpec
-from plain_krylov import plain_gmres, plain_ilu0, plain_ilu0_solve
+from plain_krylov import plain_gmres, plain_ilu0, plain_ilu0_solve, plain_product, plain_total
 
 RTOL = 1e-12
 
@@ -99,8 +101,9 @@ def test_an_ill_conditioned_matrix(rng):
 @pytest.mark.parametrize("precond", ["none", "bjacobi_ilu0"])
 @pytest.mark.parametrize(("restart", "maxiter"), [(None, None), (5, 400), (5, 12), (None, 3)])
 def test_the_iterations_are_those_of_the_plain_algorithm(precond, restart, maxiter, rng):
-    """The operations are the same but their sums are rounded in another order, which can move
-    a stopping test that is met at the size of the rounding by one iteration."""
+    """The sums are in the same order, but the triangular solves are not, and the compiler may
+    fuse a multiplication with an addition. That can move a stopping test that is met at the size
+    of the rounding by one iteration."""
     for whole in (scattered(rng, 30), grid(5, wind=0.4)):
         layout, entries = stored(whole)
         b = rng.normal(size=len(whole))
@@ -217,14 +220,16 @@ def test_the_diagonal_preconditioner_takes_one_for_a_zero():
 # The program
 
 
-def test_the_program_does_not_grow_with_the_matrix_or_the_iterations():
+def test_the_program_grows_only_with_the_levels_of_its_sums():
+    """Four times the unknowns add two levels to each tree, and more iterations add nothing."""
+
     def size(side, **options):
         layout, entries = stored(grid(side))
         program = jax.jit(solve, static_argnums=0)
         lowered = program.lower(solver_of(layout, **options), entries, np.ones(side**2))
         return lowered.as_text().count(" = ")
 
-    assert size(4) == size(12)
+    assert 0 < size(8) - size(4) == size(16) - size(8)
     assert size(4, restart=2, maxiter=10) == size(4, restart=3, maxiter=10_000)
 
 
@@ -272,9 +277,91 @@ def test_ilu_reciprocal_multiplication_exposes_a_zero_pivot():
     assert not usable
 
 
-def test_gmres_cancellation_in_column_order():
+# The order of the sums
+
+
+def short_numbers(rng, *shape):
+    """Return numbers of very different size whose products are exact, so that a sum of products
+    has the same bits whether or not the compiler fuses the multiplications with the additions."""
+    return rng.integers(-(2**20), 2**20, shape) * 2.0 ** rng.integers(-20, 20, shape)
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7, 8, 9, 64, 65, 100, 1001])
+def test_a_norm_is_a_balanced_tree(size, rng):
+    """Bit for bit, and zeros after the last element do not change it."""
+    x = short_numbers(rng, size)
+    expected = np.sqrt(plain_total(x * x))
+    assert float(jax.jit(two_norm)(x)) == expected
+    assert float(jax.jit(two_norm)(np.append(x, np.zeros(37)))) == expected
+
+
+@pytest.mark.parametrize("storage", ["entries", "shuffled entries", "dense", "blocks"])
+def test_a_product_adds_each_row_as_a_balanced_tree(storage, rng):
+    """Bit for bit, with rows from one term to all of them."""
+    size = 150
+    whole = np.where(rng.random((size, size)) < 0.1, short_numbers(rng, size, size), 0.0)
+    whole[3], whole[:, 5], whole[7] = 1.0, 1.0, 0.0
+    whole[3] *= short_numbers(rng, size)
+    whole[:, 5] *= short_numbers(rng, size)
+    x = short_numbers(rng, size)
+    stores = np.ones((size, size), bool)
+    if "entries" in storage:
+        layout, entries = stored(whole)
+        stores = (whole != 0) | np.eye(size, dtype=bool)
+        if storage == "shuffled entries":
+            order = rng.permutation(len(entries))
+            entries = entries[order]
+            layout = SparseBlockLayout(
+                layout.positions, 1, layout.rows[order], layout.columns[order]
+            )
+    elif storage == "dense":
+        layout, entries = DenseLayout(np.arange(size)), whole
+    else:
+        layout, entries = BlockDiagonalLayout(np.arange(size), 1, size), whole[:, :, None]
+    for multiply, own, kept in (
+        (product, whole, stores),
+        (product_transposed, whole.T, stores.T),
+    ):
+        found = jax.jit(multiply, static_argnums=0)(layout, entries, x)
+        expected = plain_product(own, x, kept)
+        np.testing.assert_array_equal(found, expected)
+        in_turn = [sum((row * x)[own_kept]) for row, own_kept in zip(own, kept, strict=True)]
+        assert np.any(expected != in_turn)
+
+
+def test_a_product_with_one_long_row_has_linear_workspace():
+    """The other rows are not stored at the length of the longest."""
+    size = 2000
+    whole = np.eye(size)
+    whole[0] = 1.0
+    layout, entries = stored(whole)
+    made = jax.make_jaxpr(lambda matrix, x: product(layout, matrix, x))(entries, np.ones(size))
+    largest = max(variable.aval.size for line in made.eqns for variable in line.outvars)
+    assert largest <= 8 * (size + len(entries))
+
+
+def test_unknowns_of_zero_after_the_last_do_not_change_a_solve(rng):
+    """Two programs may fuse operations differently, so they agree to the rounding of a solve."""
+    whole = scattered(rng, 37)
+    padded = np.eye(60)
+    padded[:37, :37] = whole
+    b = rng.normal(size=37)
+    for precond in ("none", "bjacobi_ilu0"):
+        found = []
+        for matrix, right in ((whole, b), (padded, np.append(b, np.zeros(23)))):
+            layout, entries = stored(matrix)
+            solver = solver_of(layout, precond=precond, maxiter=37)
+            found.append(solutions(solver, entries, right))
+        (x, count, _), (longer, same, _) = found
+        assert count == same
+        np.testing.assert_allclose(longer[:37], x, atol=1e-14 * np.linalg.cond(whole), rtol=0)
+        assert not np.any(longer[37:])
+
+
+def test_gmres_cancellation_in_tree_order():
+    """The sum of the first row is 0 in this order, and 1 from left to right."""
     whole = np.eye(4)
-    whole[0] = [1e16, 1.0, -1e16, 2.0]
+    whole[0] = [1.0, 1e16, -1e16, 1.0]
     layout, entries = stored(whole)
     shuffled = SparseBlockLayout(layout.positions, 1, layout.rows[::-1], layout.columns[::-1])
     solver = solver_of(shuffled, precond="none", maxiter=1)

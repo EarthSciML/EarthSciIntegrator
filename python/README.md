@@ -37,6 +37,12 @@ Julia and Rust runtimes refuse them, and have `gmres` in `solve` nodes alone. Re
 `coupled` node, `refine` with factors in f64, factors in f32 with a solver other than `block_lu` or with a classical
 Rosenbrock method, such as Rodas4, and every other precision.
 
+The weighted norms of error control, the sums over cells of an integrated functional, and the dot products, norms and
+matrix products of `gmres`, in leaves and in `solve` nodes, are summed as balanced trees: adjacent terms are added in
+pairs, a last one without a partner is kept, and the sums are added in the same way. The order depends only on the
+number of terms (`spec/device.md` §6.1). It is not the order of the Julia and Rust runtimes, whose results agree at a
+tolerance.
+
 A `subcycle` with `tolerance.locate` ends its substeps where the regimes that it names switch, and `ForwardRun.locations`
 counts what that took. Refused by name are its replay, as in the Julia and Rust runtimes, its gradient, `group` and
 `reuse_jacobian: "trial"`.
