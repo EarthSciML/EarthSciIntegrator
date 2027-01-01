@@ -43,7 +43,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     attempt converged. Otherwise nothing is, and the node ends the run. In a replay it takes
     its solution from the tape.
     """
-    invocation = Invocation.of(node, context)
+    invocation = context.kept_solves.get(node.id) or Invocation.of(node, context)
     unknowns = as_index(context.positions(node))
     reported = as_index(context.last_pass_positions(node))
     bind = bind_parameters(node, context)
@@ -76,11 +76,16 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     ) -> tuple[Carry, Local]:
         p = bind(carry.p, local, interval, interval.dt)
         ready = carry.status.code == ReturnCode.Success
+        kept = carry.jacobians.get(node.id)
         # Everything a solve evaluates is at the start of its interval, so no part of it reads
         # the data of an epoch that starts at the end (spec/methods.md §15.1).
         solved = invocation.solve(
-            carry.u, p, interval.t0, inputs.buffers, carry.warm[number], ready
+            carry.u, p, interval.t0, inputs.buffers, carry.warm[number], ready, kept
         )
+        if kept is not None:
+            assert solved.latest is not None
+            own = {node.id: kept._replace(latest=solved.latest)}
+            carry = carry._replace(jacobians={**carry.jacobians, **own})
         status = first_document_fault(
             carry.status,
             solved.fault,
