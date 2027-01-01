@@ -218,6 +218,19 @@ fn a_leaf_holds_its_inputs_at_every_element_it_reads() {
         C[usize::min(i + 1, 3)] * (1.0 + t)
     });
     assert_held_copies(case, 4, 1);
+    // The reader needs the whole domain, but sampling still occurs in a group.
+    let report = profile::report();
+    let held = report["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["document"] == "relax.held" && row["at"] == "domain")
+        .unwrap_or_else(|| panic!("{}", report["documents"]));
+    assert!(held["in_groups"].as_u64().unwrap() > 0);
+    assert!(held["reason"]
+        .as_str()
+        .unwrap()
+        .contains("beyond the group's cells"));
     // Its own cell, with an input that has no cell: EarthSciAST has no
     // evaluation at cells of a rule that reads one.
     let case = "own cell and a scalar";

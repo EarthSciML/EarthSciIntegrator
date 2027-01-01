@@ -177,7 +177,7 @@ impl<T: Scalar> Lanes<'_, '_, T> {
         let mut handed = std::mem::take(&mut self.lanes[l].handed);
         let cells = self.groups[self.lanes[l].g].cells.clone();
         let r = {
-            let _scope = crate::planned::CellScope::enter(self.sets.clone(), cells);
+            let _scope = crate::planned::GroupScope::enter(self.sets.clone(), cells);
             let _handed = crate::handed::StoreScope::enter(&mut handed);
             let _wide = WideScope::enter(from, k);
             f(&mut self.lanes[l], &mut self.execs[l])

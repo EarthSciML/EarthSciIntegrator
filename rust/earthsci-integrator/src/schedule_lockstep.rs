@@ -173,7 +173,7 @@ pub(super) fn batch<'m, T: Scalar>(
     LeafFaultScope::begin();
     let scope = |l: usize| {
         (
-            crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone()),
+            crate::planned::GroupScope::enter(sets.clone(), groups[batch[l]].cells.clone()),
             LeafFaultScope::enter(l),
         )
     };
@@ -594,7 +594,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                     for (&j, &v) in writes.iter().zip(&owns[l]) {
                         m[j] = v;
                     }
-                    let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
+                    let _scope = crate::planned::GroupScope::enter(sets.clone(), gr.cells.clone());
                     let (a, b, g) = (lane.a, lane.b, lane.g);
                     let history = &mut lane.history;
                     let mut body = || -> Result<Option<f64>, Error> {
