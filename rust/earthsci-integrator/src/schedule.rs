@@ -4199,7 +4199,7 @@ impl std::ops::Deref for ExecParams<'_> {
     }
 }
 
-fn has_array_parameters(names: &[String]) -> bool {
+pub(crate) fn has_array_parameters(names: &[String]) -> bool {
     // Planned array elements follow the scalar parameters in p.
     names.last().is_some_and(|n| n.ends_with(']'))
 }
@@ -8741,11 +8741,11 @@ impl<T: Scalar> RunSpec<T> {
             no_reuse: self.refresh_times.clone(),
             stop_states: Vec::new(),
             sample: None,
-            started: None,
             rhs_calls: 0,
             integral: 0.0,
             occ: HashMap::new(),
             invocation_failure: None,
+            started: None,
             tight_newton: false,
             every_last: every.cloned().unwrap_or_default(),
             t_start: self.tspan.0,
