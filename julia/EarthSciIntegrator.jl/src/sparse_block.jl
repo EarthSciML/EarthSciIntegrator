@@ -259,7 +259,7 @@ function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = tr
         @inbounds for q in eachindex(rowval, nz)
             amax[rowval[q]] = _keeprange(amax[rowval[q]], nz[q])
         end
-        map!(x -> _row_scale(R, x), rs, amax)
+        _row_scales!(rs, amax)
     end
     # The factorization leaves W as it is, so a retry can start from it.
     original = all(isone, rs) ? nothing : (W, pivot_rows)
