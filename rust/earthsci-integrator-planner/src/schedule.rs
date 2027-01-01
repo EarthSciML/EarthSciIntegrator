@@ -1195,6 +1195,27 @@ pub fn jacobian_use(node: &Value, op: &str) -> Option<JacobianUse> {
         .and_then(|c| jacobian_use(c, op))
 }
 
+/// Whether some node takes a derivative of operator `op`. Unlike for
+/// [`jacobian_use`], a leaf whose `alg` names an explicit method does not.
+pub fn differentiates(node: &Value, op: &str) -> bool {
+    let names = |k: &str| crate::operators::strings(node.get(k)).is_some_and(|ns| ns.contains(&op));
+    if names("leaf") {
+        return !crate::strategy::is_explicit(node.get("alg").and_then(Value::as_str));
+    }
+    if names("coupled") || names("solve") {
+        return true;
+    }
+    if node.get("split_explicit").is_some() {
+        return jacobian_use(node, op).is_some_and(|u| u != JacobianUse::RhsOnly);
+    }
+    let children = node.get("sequence").or_else(|| node.get("strang"));
+    let children = children.and_then(Value::as_array).into_iter().flatten();
+    children
+        .chain(node.get("subcycle"))
+        .chain(node.get("every"))
+        .any(|c| differentiates(c, op))
+}
+
 /// Whether every use of operator `op` that reads its Jacobian reads only
 /// the columns of the states `op` writes (`writes`; spec/plan.md §6.2,
 /// D257): a leaf that advances `op` alone with no operator frozen into it,
@@ -1987,14 +2008,28 @@ fn forcing_refresh_hit(root: &Node, cx: &CheckContext) -> Result<()> {
                 .into_iter()
                 .find(is_discrete)
         })
-        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete))
-        .or_else(|| {
-            crate::derived::forcing_of(cx.info, cx.crossing_sources)
-                .into_iter()
-                .find(is_discrete)
-        });
+        .or_else(|| map_forcing(cx.rc, cx.info).into_iter().find(is_discrete));
     match discrete {
         Some(p) => require_refresh_hit(cx.rc, &p),
+        None => crossing_refresh_hit(cx.rc, cx.info, cx.crossing_sources),
+    }
+}
+
+/// [`forcing_refresh_hit`] of what one side hands to the other, whose
+/// sources are `sources`.
+pub(crate) fn crossing_refresh_hit(
+    rc: &RunConfig,
+    info: &ModelInfo,
+    sources: &BTreeSet<String>,
+) -> Result<()> {
+    let of = crate::derived::forcing_of(info, sources);
+    let is_discrete = |p: &&String| {
+        info.data_fed
+            .get(*p)
+            .is_some_and(|d| d.cadence == "discrete")
+    };
+    match of.iter().find(is_discrete) {
+        Some(p) => require_refresh_hit(rc, p),
         None => Ok(()),
     }
 }

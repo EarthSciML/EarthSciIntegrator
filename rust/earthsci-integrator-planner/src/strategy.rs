@@ -77,6 +77,12 @@ impl Stiffness {
     }
 }
 
+/// Whether `alg`, a leaf's as given, is one that evaluates right-hand sides
+/// only.
+pub fn is_explicit(alg: Option<&str>) -> bool {
+    alg.is_some_and(|a| a != "auto" && !forms_jacobian(a))
+}
+
 /// Stiffness rules 1–3 of §5.5.2, in order. `None` means rule 4, the
 /// Gershgorin bound, decides.
 ///

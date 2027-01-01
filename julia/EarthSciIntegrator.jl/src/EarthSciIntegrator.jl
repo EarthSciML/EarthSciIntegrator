@@ -151,6 +151,7 @@ include("planner/build_time.jl")
 include("planner/kept.jl")
 include("planner/invariant.jl")
 include("planner/handed.jl")
+include("planner/instances.jl")
 include("planner/planner.jl")
 include("planner/cache.jl")
 

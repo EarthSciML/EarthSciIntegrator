@@ -1,0 +1,657 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "handed_last_pass",
+    "description": "box_relax_last's Salt with an observed that reads the state its solve's last_pass writes (spec/plan.md §6.14): three maps read Salt.twice, two before the solve and one after it."
+  },
+  "index_sets": {
+    "cell": {
+      "kind": "interval",
+      "size": 3
+    }
+  },
+  "models": {
+    "Salt": {
+      "variables": {
+        "E": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "lb": 0.0,
+          "description": "the solid (algebraic unknown), from its guess E0"
+        },
+        "T": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            10.0,
+            1.0,
+            10.0
+          ],
+          "description": "the total"
+        },
+        "K": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            4.0,
+            2.0,
+            0.1
+          ],
+          "description": "the saturation amount"
+        },
+        "E0": {
+          "type": "parameter",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.0,
+            0.005,
+            0.0
+          ],
+          "description": "the starting solid"
+        },
+        "L": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "the liquid, T - E: relax's capacity"
+        },
+        "S": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "the saturation ratio L/K"
+        },
+        "g": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "S - 1, the same as E's residual 0 = (T - E)/K - 1"
+        },
+        "phi": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "the scaled residual (S - 1)/max(S, 1): relax's measure"
+        },
+        "small": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "1 for a solid that is undersaturated and under 1% of the total: relax's snap"
+        },
+        "full": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "1 for a solid holding 98% of the total: relax's stop"
+        },
+        "W": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "description": "a state with no tendency: the liquid at the start of each cell's last relax pass (last_pass)"
+        },
+        "twice": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "2 W: what the three maps read"
+        },
+        "A": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "description": "a state with no tendency, which the first map sets"
+        },
+        "A_src": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "1 + twice: the first map's source"
+        },
+        "B": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "description": "a state with no tendency, which the second map sets"
+        },
+        "B_src": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "10 + twice: the second map's source"
+        },
+        "C": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "description": "a state with no tendency, which the third map sets"
+        },
+        "C_src": {
+          "type": "unknown",
+          "shape": [
+            "cell"
+          ],
+          "description": "100 + twice: the third map's source"
+        }
+      },
+      "equations": [
+        {
+          "lhs": "L",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "T",
+                    "i"
+                  ]
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "E",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "S",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "/",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "L",
+                    "i"
+                  ]
+                },
+                {
+                  "op": "index",
+                  "args": [
+                    "K",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "g",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "S",
+                    "i"
+                  ]
+                },
+                1.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "phi",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "/",
+              "args": [
+                {
+                  "op": "index",
+                  "args": [
+                    "g",
+                    "i"
+                  ]
+                },
+                {
+                  "op": "max",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "S",
+                        "i"
+                      ]
+                    },
+                    1.0
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "small",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "ifelse",
+              "args": [
+                {
+                  "op": "and",
+                  "args": [
+                    {
+                      "op": ">",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "E",
+                            "i"
+                          ]
+                        },
+                        0.0
+                      ]
+                    },
+                    {
+                      "op": "<",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "S",
+                            "i"
+                          ]
+                        },
+                        1.0
+                      ]
+                    },
+                    {
+                      "op": "<",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "E",
+                            "i"
+                          ]
+                        },
+                        {
+                          "op": "*",
+                          "args": [
+                            0.01,
+                            {
+                              "op": "index",
+                              "args": [
+                                "T",
+                                "i"
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                1.0,
+                0.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "full",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "ifelse",
+              "args": [
+                {
+                  "op": ">=",
+                  "args": [
+                    {
+                      "op": "index",
+                      "args": [
+                        "E",
+                        "i"
+                      ]
+                    },
+                    {
+                      "op": "*",
+                      "args": [
+                        0.98,
+                        {
+                          "op": "index",
+                          "args": [
+                            "T",
+                            "i"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                1.0,
+                0.0
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "-",
+              "args": [
+                1.0,
+                {
+                  "op": "/",
+                  "args": [
+                    {
+                      "op": "-",
+                      "args": [
+                        {
+                          "op": "index",
+                          "args": [
+                            "T",
+                            "i"
+                          ]
+                        },
+                        {
+                          "op": "index",
+                          "args": [
+                            "E",
+                            "i"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "K",
+                        "i"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "W"
+            ],
+            "wrt": "t"
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": "twice",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "*",
+              "args": [
+                2.0,
+                {
+                  "op": "index",
+                  "args": [
+                    "W",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "A_src",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                1.0,
+                {
+                  "op": "index",
+                  "args": [
+                    "twice",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "A"
+            ],
+            "wrt": "t"
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": "B_src",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                10.0,
+                {
+                  "op": "index",
+                  "args": [
+                    "twice",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "B"
+            ],
+            "wrt": "t"
+          },
+          "rhs": 0.0
+        },
+        {
+          "lhs": "C_src",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "i"
+            ],
+            "args": [],
+            "ranges": {
+              "i": {
+                "from": "cell"
+              }
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                100.0,
+                {
+                  "op": "index",
+                  "args": [
+                    "twice",
+                    "i"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": {
+            "op": "D",
+            "args": [
+              "C"
+            ],
+            "wrt": "t"
+          },
+          "rhs": 0.0
+        }
+      ],
+      "guesses": {
+        "E": "E0"
+      }
+    }
+  },
+  "solver": {
+    "time_span": {
+      "start": 0,
+      "end": 1
+    }
+  }
+}
