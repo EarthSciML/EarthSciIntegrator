@@ -13,12 +13,112 @@
 
 use crate::static_block::{StaticBlockLu, StaticBlockPattern};
 use crate::Scalar;
-use std::sync::Arc;
+use std::any::{Any, TypeId};
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// The factors of any number of lanes' blocks over one pattern.
-#[derive(Debug, Clone)]
-pub struct StaticBlockLanes<T> {
+/// Storage of factors over a pattern, for the batches that take it in turn. It
+/// is the pattern's, not a thread's: it serves the next batch on any thread,
+/// and ends with the run that built the pattern.
+#[derive(Default)]
+pub(crate) struct Spares(Mutex<Vec<Spare>>);
+
+/// The storage for one scalar type.
+struct Spare {
+    scalar: TypeId,
+    /// How many there are, in use or not, and the lanes each has room for.
+    made: usize,
+    lanes: usize,
+    unused: Vec<Box<dyn Any + Send>>,
+}
+
+impl Spares {
+    /// Storage nothing is using, with room for `lanes` lanes. The first call
+    /// makes as much as `batches` batches at once need.
+    fn take<T: Scalar>(
+        &self,
+        pattern: &StaticBlockPattern,
+        batches: usize,
+        lanes: usize,
+    ) -> Box<Factors<T>> {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let scalar = TypeId::of::<T>();
+        let at = all
+            .iter()
+            .position(|s| s.scalar == scalar)
+            .unwrap_or_else(|| {
+                all.push(Spare {
+                    scalar,
+                    made: 0,
+                    lanes,
+                    unused: Vec::new(),
+                });
+                all.len() - 1
+            });
+        let s = &mut all[at];
+        fn of<T: Scalar>(f: &mut Box<dyn Any + Send>) -> &mut Factors<T> {
+            f.downcast_mut().expect("of its scalar type")
+        }
+        if lanes > s.lanes {
+            s.lanes = lanes;
+            let unused = s.unused.iter_mut();
+            unused.for_each(|f| of::<T>(f).reserve(pattern, lanes));
+        }
+        let missing = batches.saturating_sub(s.made);
+        for _ in 0..missing.max(usize::from(s.unused.is_empty())) {
+            s.unused.push(Box::new(Factors::<T>::new(pattern, s.lanes)));
+            s.made += 1;
+        }
+        // Room for every one to come back.
+        s.unused.reserve(s.made - s.unused.len());
+        let f = s.unused.pop().expect("just made");
+        let mut f = f.downcast::<Factors<T>>().expect("of its scalar type");
+        f.reserve(pattern, lanes);
+        f
+    }
+
+    fn give_back<T: Scalar>(&self, factors: Box<Factors<T>>) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let of = |s: &&mut Spare| s.scalar == TypeId::of::<T>();
+        if let Some(s) = all.iter_mut().find(of) {
+            s.unused.push(factors);
+        }
+    }
+}
+
+/// A copy of a pattern has storage of its own.
+impl Clone for Spares {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Storage is no part of what a pattern is.
+impl PartialEq for Spares {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Spares {}
+
+impl std::fmt::Debug for Spares {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Spares")
+    }
+}
+
+/// The factors of any number of lanes' blocks over one pattern. Their storage
+/// is taken from the pattern and given back at the end.
+#[derive(Debug)]
+pub struct StaticBlockLanes<T: Scalar> {
     pattern: Arc<StaticBlockPattern>,
+    /// `None` only while this is dropped.
+    factors: Option<Box<Factors<T>>>,
+}
+
+/// The storage of [`StaticBlockLanes`].
+#[derive(Debug)]
+struct Factors<T> {
     sixteens: Blocks<T, 16>,
     eight: Blocks<T, 8>,
     four: Blocks<T, 4>,
@@ -26,6 +126,36 @@ pub struct StaticBlockLanes<T> {
     one: Blocks<T, 1>,
     /// Per lane, whether its factorization succeeded.
     ok: Vec<bool>,
+    /// The caller's index of each lane.
+    index: Vec<usize>,
+}
+
+impl<T: Scalar> Factors<T> {
+    fn new(pattern: &StaticBlockPattern, lanes: usize) -> Self {
+        let mut f = Factors {
+            sixteens: Blocks::new(pattern),
+            eight: Blocks::new(pattern),
+            four: Blocks::new(pattern),
+            two: Blocks::new(pattern),
+            one: Blocks::new(pattern),
+            ok: Vec::new(),
+            index: Vec::new(),
+        };
+        f.reserve(pattern, lanes);
+        f
+    }
+
+    /// Room for `lanes` lanes and for any fewer, which can need smaller
+    /// blocks.
+    fn reserve(&mut self, pattern: &StaticBlockPattern, lanes: usize) {
+        self.sixteens.reserve(pattern, lanes / 16);
+        self.eight.reserve(pattern, (lanes / 8).min(1));
+        self.four.reserve(pattern, (lanes / 4).min(1));
+        self.two.reserve(pattern, (lanes / 2).min(1));
+        self.one.reserve(pattern, lanes.min(1));
+        self.ok.reserve(lanes.saturating_sub(self.ok.len()));
+        self.index.reserve(lanes.saturating_sub(self.index.len()));
+    }
 }
 
 /// Blocks of `W` lanes each.
@@ -42,6 +172,11 @@ impl<T: Scalar, const W: usize> Blocks<T, W> {
             lu: Vec::new(),
             x: vec![[T::zero(); W]; pattern.size()],
         }
+    }
+
+    fn reserve(&mut self, pattern: &StaticBlockPattern, blocks: usize) {
+        let more = (blocks * pattern.len()).saturating_sub(self.lu.len());
+        self.lu.reserve_exact(more);
     }
 
     fn factor<'a>(
@@ -106,15 +241,24 @@ impl<T: Scalar, const W: usize> Blocks<T, W> {
 
 impl<T: Scalar> StaticBlockLanes<T> {
     pub fn new(pattern: Arc<StaticBlockPattern>) -> Self {
-        StaticBlockLanes {
-            sixteens: Blocks::new(&pattern),
-            eight: Blocks::new(&pattern),
-            four: Blocks::new(&pattern),
-            two: Blocks::new(&pattern),
-            one: Blocks::new(&pattern),
-            ok: Vec::new(),
-            pattern,
-        }
+        Self::for_batches(pattern, 1, 0)
+    }
+
+    /// For one of up to `batches` batches at once, of up to `lanes` lanes:
+    /// the first makes the storage of them all.
+    pub fn for_batches(pattern: Arc<StaticBlockPattern>, batches: usize, lanes: usize) -> Self {
+        let factors = Some(pattern.spares.take(&pattern, batches, lanes));
+        StaticBlockLanes { pattern, factors }
+    }
+
+    fn parts(&mut self) -> (&StaticBlockPattern, &mut Factors<T>) {
+        let factors = self.factors.as_mut().expect("held until dropped");
+        (&self.pattern, factors)
+    }
+
+    /// The caller's index of each lane, kept with the factors.
+    pub(crate) fn index(&mut self) -> &mut Vec<usize> {
+        &mut self.parts().1.index
     }
 
     /// The pattern the factors follow.
@@ -134,60 +278,64 @@ impl<T: Scalar> StaticBlockLanes<T> {
         n: usize,
         mut lanes: impl Iterator<Item = (&'a [T], T)>,
     ) {
-        let (p, ok) = (&*self.pattern, &mut self.ok);
+        let (p, f) = self.parts();
+        f.reserve(p, n);
+        let ok = &mut f.ok;
         ok.clear();
-        self.sixteens.factor(p, n / 16 * 16, &mut lanes, ok);
-        self.eight.factor(p, n & 8, &mut lanes, ok);
-        self.four.factor(p, n & 4, &mut lanes, ok);
-        self.two.factor(p, n & 2, &mut lanes, ok);
-        self.one.factor(p, n & 1, &mut lanes, ok);
+        f.sixteens.factor(p, n / 16 * 16, &mut lanes, ok);
+        f.eight.factor(p, n & 8, &mut lanes, ok);
+        f.four.factor(p, n & 4, &mut lanes, ok);
+        f.two.factor(p, n & 2, &mut lanes, ok);
+        f.one.factor(p, n & 1, &mut lanes, ok);
     }
 
     /// Copies lane `i`'s factors of the last factorization into `out`, over the
     /// same pattern: what `out` would hold had it factored the lane itself.
     pub fn lane_into(&self, i: usize, out: &mut StaticBlockLu<T>) {
-        let (n, len) = (self.ok.len(), self.pattern.len());
-        let lu = out.set_factors(self.ok[i]);
+        let f = self.factors.as_ref().expect("held until dropped");
+        let (n, len) = (f.ok.len(), self.pattern.len());
+        let lu = out.set_factors(f.ok[i]);
         assert_eq!(lu.len(), len, "one block over the same pattern");
         // The lanes lie in order in sixteens, then an eight, a four, a two
         // and a one, each present when the count has that bit.
         let after = |w: usize| i - n / (2 * w) * (2 * w);
         match i {
-            _ if i < n / 16 * 16 => self.sixteens.lane(len, i, lu),
-            _ if i < n / 8 * 8 => self.eight.lane(len, after(8), lu),
-            _ if i < n / 4 * 4 => self.four.lane(len, after(4), lu),
-            _ if i < n / 2 * 2 => self.two.lane(len, after(2), lu),
-            _ => self.one.lane(len, 0, lu),
+            _ if i < n / 16 * 16 => f.sixteens.lane(len, i, lu),
+            _ if i < n / 8 * 8 => f.eight.lane(len, after(8), lu),
+            _ if i < n / 4 * 4 => f.four.lane(len, after(4), lu),
+            _ if i < n / 2 * 2 => f.two.lane(len, after(2), lu),
+            _ => f.one.lane(len, 0, lu),
         }
-    }
-
-    /// Where the factors lie, for tests of their reuse.
-    #[cfg(test)]
-    pub(crate) fn storage(&self) -> [usize; 2] {
-        let (a, b) = (self.sixteens.lu.as_ptr(), self.two.x.as_ptr());
-        [a as usize, b as usize]
     }
 
     /// Per lane, whether its factorization succeeded.
     pub fn ok(&self) -> &[bool] {
-        &self.ok
+        &self.factors.as_ref().expect("held until dropped").ok
     }
 
     /// Solves the systems of the lanes given, `b` holding for every lane of
     /// the last factorization its right-hand side in leaf order, or `None`
     /// for one that has left. A failed lane's result is unspecified.
     pub fn solve(&mut self, b: &mut [Option<&mut [T]>]) {
-        assert_eq!(b.len(), self.ok.len());
+        assert_eq!(b.len(), self.ok().len());
         self.solve_iter(b.iter_mut().map(Option::as_deref_mut));
     }
 
     pub(crate) fn solve_iter<'a>(&mut self, mut b: impl Iterator<Item = Option<&'a mut [T]>>) {
-        let p = &*self.pattern;
-        self.sixteens.solve(p, &mut b);
-        self.eight.solve(p, &mut b);
-        self.four.solve(p, &mut b);
-        self.two.solve(p, &mut b);
-        self.one.solve(p, &mut b);
+        let (p, f) = self.parts();
+        f.sixteens.solve(p, &mut b);
+        f.eight.solve(p, &mut b);
+        f.four.solve(p, &mut b);
+        f.two.solve(p, &mut b);
+        f.one.solve(p, &mut b);
+    }
+}
+
+impl<T: Scalar> Drop for StaticBlockLanes<T> {
+    fn drop(&mut self) {
+        if let Some(factors) = self.factors.take() {
+            self.pattern.spares.give_back(factors);
+        }
     }
 }
 

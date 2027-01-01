@@ -26,6 +26,7 @@ use earthsci_integrator_solvers::implicit::Implicit;
 use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
 use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
+use earthsci_integrator_solvers::ros_lanes::StaticLanes;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::static_block::StaticBlockPattern;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
@@ -5319,6 +5320,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 _ => cap,
             };
             let batches: Vec<&[usize]> = order.chunks(size).collect();
+            let workers = threads.min(batches.len()).max(1);
+            let factors = || StaticLanes::for_batches(workers, cap);
             let limit = limits.map(|k| &self.sched.limits[k]);
             let spec = || limit.expect("checked by lockstep_leaves");
             let run_batch = || {
@@ -5344,6 +5347,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t0,
                             t1,
                             &first_failed,
+                            factors(),
                         ),
                         lockstep::Lockstep::Nodes => lockstep::node_batch(
                             &seed,
@@ -5375,6 +5379,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t0,
                             t1,
                             &first_failed,
+                            factors(),
                         ),
                         lockstep::Lockstep::Direct { compact } => {
                             let batch: Vec<_> = batch.iter().map(|&g| (0, g)).collect();
@@ -5414,7 +5419,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                 }
             };
-            let workers = threads.min(batches.len()).max(1);
             if workers == 1 {
                 // D248: one thread runs every batch on the calling thread.
                 run_batch();

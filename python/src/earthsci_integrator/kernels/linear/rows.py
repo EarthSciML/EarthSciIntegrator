@@ -148,6 +148,16 @@ def by_position(layout: BlockLayout, usable: jax.Array) -> jax.Array:
     return jnp.broadcast_to(usable, (layout.block_size, layout.cells)).ravel()
 
 
+def finite_blocks(layout: BlockLayout, matrix: jax.Array) -> jax.Array:
+    """Return for each block whether all its entries are finite, as a solver returns whether its
+    factors can be used."""
+    if isinstance(layout, CellBlockLayout):
+        return finite_blocks(layout.blocks, matrix)
+    if isinstance(layout, DenseLayout):
+        return jnp.all(jnp.isfinite(matrix))
+    return jnp.all(jnp.isfinite(matrix), axis=tuple(range(matrix.ndim - 1)))
+
+
 def meets_transposed(
     layout: BlockLayout | DecoupledLayout,
     matrix: jax.Array,

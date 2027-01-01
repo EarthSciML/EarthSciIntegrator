@@ -873,42 +873,6 @@ impl<'a> Stages<'a> {
     }
 }
 
-thread_local! {
-    /// The [`StaticLanes`] no batch of the thread is using, by scalar type.
-    static FACTORS: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A batch's [`StaticLanes`], the thread's from one batch to the next: once
-/// every pattern and batch size has come, a batch asks the allocator for no
-/// storage of factors.
-pub(crate) struct KeptFactors<T: Scalar>(Option<Box<StaticLanes<T>>>);
-
-impl<T: Scalar> KeptFactors<T> {
-    pub(crate) fn take() -> Self {
-        let kept = FACTORS.with_borrow_mut(|f| {
-            let last = f.iter().rposition(|f| f.is::<StaticLanes<T>>())?;
-            f.remove(last).downcast().ok()
-        });
-        KeptFactors(Some(kept.map_or_else(Box::default, |mut f: Box<_>| {
-            StaticLanes::drop_ended(&mut f);
-            f
-        })))
-    }
-
-    pub(crate) fn get(&mut self) -> &mut StaticLanes<T> {
-        self.0.as_mut().expect("held until dropped")
-    }
-}
-
-impl<T: Scalar> Drop for KeptFactors<T> {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            // The thread's storage is gone when the thread is ending.
-            let _ = FACTORS.try_with(|kept| kept.borrow_mut().push(f));
-        }
-    }
-}
-
 /// The host's lock-step execution of a Rosenbrock attempt over a batch of
 /// [`LaneLeaf`]s (D232): each evaluation is one round of the batch
 /// ([`crate::lanes::round`]), every lane's evaluation at its cells served
@@ -1222,25 +1186,4 @@ fn wide_stages_require_a_program_for_every_document_and_room_for_each_bit() {
     assert!(eligible(leaf));
     leaf.ops.push(op);
     assert!(!eligible(leaf));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A batch has the storage of the thread's batch before it, and a batch
-    /// within another its own.
-    #[test]
-    fn a_thread_keeps_its_factors() {
-        let at = |f: &mut KeptFactors<f64>| std::ptr::from_ref(f.get()) as usize;
-        let mut a = KeptFactors::<f64>::take();
-        let outer = at(&mut a);
-        let inner = at(&mut KeptFactors::take());
-        assert_ne!(inner, outer);
-        KeptFactors::<f32>::take();
-        drop(a);
-        assert_eq!(at(&mut KeptFactors::take()), outer);
-        let (mut a, mut b) = (KeptFactors::take(), KeptFactors::take());
-        assert_eq!([at(&mut a), at(&mut b)], [outer, inner]);
-    }
 }

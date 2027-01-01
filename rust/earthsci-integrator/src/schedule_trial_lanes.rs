@@ -25,7 +25,7 @@
 
 use super::*;
 use crate::lanes::LeafFaultScope;
-use crate::leaf::lanes::{HostLanes, KeptFactors, LaneLeaf, LaneNext, Stages};
+use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
 use crate::planned::wide::{WidePoint, WideResults, WideScope, WideState};
 use crate::planned::{invariant_docs, GroupScope, InvariantScope, PlannedFrozen, PlannedMap};
 use crate::trials::Phase;
@@ -170,6 +170,7 @@ struct Places<'t, 'p: 't, 'm, T: Scalar> {
     u0: &'t [T],
     first_failed: &'m AtomicUsize,
     compact: bool,
+    factors: StaticLanes<T>,
     lanes: Vec<Option<Lane<'t, 'p, T>>>,
     parked: Vec<RefCell<Parked>>,
     done: Vec<(usize, GroupDone<T>, u64)>,
@@ -487,7 +488,6 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         let LeafMethod::Ros(method, _) = &seed.sched.leaves[of[0].idx].method else {
             unreachable!("checked by lockstep_trials")
         };
-        let mut factors = KeptFactors::take();
         let stages = Stages::default();
         loop {
             let mut attempting = Vec::with_capacity(places.len());
@@ -506,7 +506,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             while !trying.is_empty() {
                 let host = &mut HostLanes {
                     lanes: &mut runs,
-                    factors: factors.get(),
+                    factors: &mut self.factors,
                     scope: &scope,
                     stages: &stages,
                     group: &|n| (gs[n], &groups[gs[n]].cells),
@@ -551,7 +551,8 @@ fn first_of_solve<T: Scalar>(solve: &SolveSpec<T>) -> Option<&PlannedFrozen> {
 /// the state `u0` and the persistent state `persist0`. `model` is the
 /// thread's copy of `u0`. Returns each group's run as D208's threads leave
 /// it, with its runs of nodes. A group after the first failed one
-/// (`first_failed`) stops at its next trial or never starts.
+/// (`first_failed`) stops at its next trial or never starts. `factors` is for
+/// the batch's `static_block_lu` lanes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn trial_batch<'m, T: Scalar>(
     seed: &'m ExecSeed<'m, T>,
@@ -569,6 +570,7 @@ pub(super) fn trial_batch<'m, T: Scalar>(
     t0: f64,
     t1: f64,
     first_failed: &'m AtomicUsize,
+    factors: StaticLanes<T>,
 ) -> Vec<(usize, GroupDone<T>, u64)> {
     let mut persists: Vec<(usize, Vec<LeafPersist>)> = (batch.iter())
         .map(|&g| lockstep::node_persist(persist0, &groups[g].leaves))
@@ -594,6 +596,7 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         u0,
         first_failed,
         compact,
+        factors,
         lanes: (0..places).map(|_| None).collect(),
         parked: (0..places).map(|_| RefCell::default()).collect(),
         done: Vec::with_capacity(batch.len()),
