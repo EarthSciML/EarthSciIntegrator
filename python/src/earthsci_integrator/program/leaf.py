@@ -279,6 +279,7 @@ def _step_if(
     carried: Carried,
     held: Lasting,
     searching: jax.Array | None = None,
+    prepared: tuple[Equations, Lasting, DocumentFault] | None = None,
 ) -> tuple[StepResult, Lasting, jax.Array | None]:
     """Return a method's step if `taken` holds, and otherwise one that leaves `u` as it is.
 
@@ -293,7 +294,11 @@ def _step_if(
     """
 
     def whole(using: StepMethod) -> tuple[StepResult, Lasting, jax.Array | None]:
-        own, now, fault = start.equations(equations, u, t, h, held)
+        if prepared is None:
+            own, now, fault = start.equations(equations, u, t, h, held)
+        else:
+            own, now, fault = prepared
+            own = replace(own, mode=equations.mode)
         made = using.step(own, u, t, h, carried)
         added = None if own.mode is None else own.added
         return made._replace(fault=first_failed(fault, made.fault)), now, added
@@ -857,19 +862,30 @@ def _with_chosen_steps(
                 code = jnp.where(sizes.searching, ReturnCode.Success, code)
             allowed = code == ReturnCode.Success
             status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
+            short = lands & (h < eps(jnp, lane.t))
+            prepared = None
             if system.decides_by_size:
                 assert watcher is not None and watch is not None and sizes is not None
                 # The steps that locate a crossing are taken in the mode of the one that crossed.
-                frozen = system.frozen(equations, lane.u, lane.t, h, lane.held)
+                deciding = lane.undecided & allowed & ~sizes.searching
+                prepared = system.start.equations(
+                    equations, lane.u, lane.t, h, lane.held, needed=deciding | (allowed & ~short)
+                )
+                own, _, failed = prepared
+
+                def frozen() -> tuple[jax.Array, DocumentFault]:
+                    assert own.added is not None
+                    return own.added, failed
+
                 watch, hindrance = lax.cond(
-                    lane.undecided & allowed & ~sizes.searching,
+                    deciding,
                     partial(watcher.decide_again, watch, lane.u, lane.t, frozen),
                     lambda watch=watch: (watch, Hindrance.none()),
                 )
                 status = watcher.recorded(status, hindrance, **where, node_t=lane.t)
                 allowed = status.code == ReturnCode.Success
             # A stop step this short is accepted without computing it.
-            skipped = allowed & lands & (h < eps(jnp, lane.t))
+            skipped = allowed & short
             computed = allowed & ~skipped
 
             made, held, added = _step_if(
@@ -883,6 +899,7 @@ def _with_chosen_steps(
                 lane.carried,
                 lane.held,
                 None if sizes is None else sizes.searching,
+                prepared,
             )
             status = first_document_fault(status, made.fault, **where, node_t=lane.t)
             computed = computed & (status.code == ReturnCode.Success)

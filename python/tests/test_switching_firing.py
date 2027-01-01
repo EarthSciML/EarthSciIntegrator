@@ -240,3 +240,56 @@ def test_only_a_sum_that_depends_on_the_size_decides_again(frozen, decides_again
         assert 2 < decisions <= 1 + result.rejected
     else:
         assert decisions == 1
+
+
+def test_first_attempt_locates_another_surface(monkeypatch):
+    """The full step starts above x=1. Short steps rest on the strict surface."""
+    from earthsci_integrator.program.switching import Watcher
+
+    trials = []
+    ending = Watcher.ending
+
+    def observed(self, watch, sizes, t, *args):
+        def record(start, searching, bounded, side, known):
+            attempts.append(1)
+            if start == 0:
+                trials.append((bool(searching), bool(bounded), int(side), bool(known)))
+
+        jax.debug.callback(
+            record, t, sizes.searching, sizes.bounded, watch.mode.side[0], watch.bracket.known
+        )
+        return ending(self, watch, sizes, t, *args)
+
+    monkeypatch.setattr(Watcher, "ending", observed)
+    operator = Switching(
+        lambda xp, u, t, side: xp.stack([0.0 * t, 1.0 + 0.0 * t]),
+        lambda xp, u, t: u - xp.array([1.0, 0.25]),
+        2,
+        2,
+        strict=[0],
+    )
+    attempts = []
+    calls = []
+
+    def push(u, p, t):
+        jax.debug.callback(lambda: calls.append(1))
+        return jnp.maximum(p[:1] - 0.75, 0.0)
+
+    spec = spec_for(
+        operator,
+        [1.0, 0.0],
+        Formula("push", [0], push),
+        dt=1.0,
+        tf=1.0,
+        dt0=1.0,
+        frozen=(FrozenOperator("push"),),
+        bind_dt={"p0": "leaf"},
+    )
+    result = run(spec)
+    jax.effects_barrier()
+    assert result.succeeded
+    assert abs(steps_of(result)[0, 1] - 0.25) < LOCATED
+    assert any(searching for searching, *_ in trials)
+    assert all(side == 1 for searching, _, side, _ in trials if searching)
+    assert (False, True, -1, True) in trials
+    assert len(calls) == len(attempts)
