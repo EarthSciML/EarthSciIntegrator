@@ -322,7 +322,7 @@ def restored(carry: Carry, start: Carry, which: jax.Array) -> Carry:
     def back[T](new: T, old: T) -> T:
         return jax.tree.map(lambda x, y: jnp.where(which, y, x), new, old)
 
-    names = ("u", "p", "leaves", "held", "warm", "integrals", "cursors", "invocations")
+    names = ("u", "p", "leaves", "held", "warm", "integrals", "cursors", "invocations", "jacobians")
     records, full = carry.records, carry.records.full
     counts = carry.counts
     return carry._replace(
