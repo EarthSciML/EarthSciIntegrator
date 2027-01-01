@@ -62,6 +62,8 @@ struct Scratch {
     du: Vec<f64>,
     p: Vec<f64>,
     cells: Vec<i32>,
+    /// The times of a call's lanes.
+    ts: Vec<f64>,
 }
 
 /// The inputs that the lanes of a call have of their own, and per lane which
@@ -145,6 +147,7 @@ impl LaneDoc {
             du: vec![0.0; self.u_len],
             p: vec![0.0; self.p_of.len()],
             cells: vec![1; d.max(1) * self.lanes.capacity()],
+            ts: Vec::new(),
         })
     }
 
@@ -589,6 +592,14 @@ pub(crate) enum Doc {
     Ft,
 }
 
+/// The memory of `v`, emptied, for elements of the same size and alignment,
+/// as references with another lifetime are: a vector collected from a
+/// vector's own elements takes its memory.
+pub(crate) fn emptied<A, B>(mut v: Vec<A>) -> Vec<B> {
+    v.clear();
+    v.into_iter().map(|_| unreachable!("cleared")).collect()
+}
+
 /// One cell's evaluation, made by the cell's own integration and served
 /// together with the other lanes of its pool ([`Batcher`]).
 pub(crate) struct Request {
@@ -658,6 +669,24 @@ impl Inputs {
             || self.fs.epoch() == other.fs.epoch()
                 && self.p.len() == other.p.len()
                 && (self.p.iter().zip(&other.p)).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    /// Whether these are, in the sense of [`Self::same`], the [`Inputs::new`]
+    /// of the same arguments.
+    pub(crate) fn are(
+        &self,
+        n: usize,
+        p: impl Fn(usize) -> f64,
+        reads: Option<&Arc<[usize]>>,
+        fs: &earthsci_ast::ForcingSet,
+    ) -> bool {
+        let same = |(k, x): (usize, &f64)| p(k).to_bits() == x.to_bits();
+        self.fs.epoch() == fs.epoch()
+            && self.p.len() == reads.map_or(n, |r| r.len())
+            && match reads {
+                Some(reads) => reads.iter().copied().zip(&self.p).all(same),
+                None => self.p.iter().enumerate().all(same),
+            }
     }
 
     /// Writes the values into a program's parameters `to`, whose other places
@@ -1013,7 +1042,7 @@ impl LaneDoc {
         }
         let cap = self.lanes.capacity();
         let nb = chunk.len();
-        let mut ts = Vec::with_capacity(nb);
+        s.ts.clear();
         for (l, r) in chunk.iter().enumerate() {
             for (k, &(off, _)) in self.u_fill.iter().enumerate() {
                 s.u[off * cap + l] = r.u[k];
@@ -1022,7 +1051,7 @@ impl LaneDoc {
                 s.aux[off * cap + l] = r.aux[k];
             }
             s.cells[l * d..(l + 1) * d].copy_from_slice(r.target.coords());
-            ts.push(r.t);
+            s.ts.push(r.t);
         }
         // Padding lanes hold a copy of the first lane's inputs (spec/
         // partitioning.md §3.1 rule 2); the program repeats its cell and
@@ -1046,7 +1075,7 @@ impl LaneDoc {
                     &s.u,
                     &s.aux,
                     &s.p,
-                    &ts,
+                    &s.ts,
                     &chunk[0].inputs.fs,
                     &s.cells[..d * nb],
                     nb,
@@ -1059,7 +1088,7 @@ impl LaneDoc {
                 &s.aux,
                 own,
                 &s.p,
-                &ts,
+                &s.ts,
                 &s.cells[..d * nb],
                 nb,
                 &mut s.du,
@@ -2353,19 +2382,23 @@ impl CellLanes {
             while at < end {
                 let n = doc.lanes.capacity().min(end - at);
                 let mut s = doc.scratch(d);
-                // Per lane of the call its request.
+                let first = at;
+                // Per lane of the call its request, where it is not the next.
                 let (done, lanes) = match &mut placing {
                     Some(placing) => {
                         let lanes = placing.call(doc, n);
-                        (placing.run(doc, &mut s, &lanes, d), lanes)
+                        (placing.run(doc, &mut s, &lanes, d), Some(lanes))
                     }
                     None => {
                         let done = doc.call_chunk(&mut s, &reqs[at..at + n], None, n, d);
-                        (done, (at..at + n).map(Some).collect())
+                        (done, None)
                     }
                 };
                 at += n;
-                let served = (lanes.iter().enumerate()).filter_map(|(l, e)| Some((l, (*e)?)));
+                let served = (0..lanes.as_ref().map_or(n, Vec::len)).filter_map(|l| {
+                    let e = lanes.as_ref().map_or(Some(first + l), |lanes| lanes[l]);
+                    Some((l, e?))
+                });
                 match &done {
                     Ok(()) => {
                         served.for_each(|(l, e)| sink(e, Ok((&s.du, doc.lanes.capacity(), l))))

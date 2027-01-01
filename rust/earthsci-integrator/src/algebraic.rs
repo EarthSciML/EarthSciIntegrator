@@ -1914,7 +1914,7 @@ pub struct SolveEntries {
 
 /// Buffers a node's solves have let go of, which its next solves take: as
 /// many as were ever in use at once.
-struct Spare<B>(Mutex<Vec<B>>);
+pub(crate) struct Spare<B>(Mutex<Vec<B>>);
 
 impl<B> Default for Spare<B> {
     fn default() -> Self {
@@ -1954,7 +1954,7 @@ pub(crate) struct Lent<B: Refilled> {
 }
 
 impl<B: Refilled> Lent<B> {
-    fn of(home: Option<&Arc<Spare<B>>>) -> Self {
+    pub(crate) fn of(home: Option<&Arc<Spare<B>>>) -> Self {
         Lent {
             of: Some(home.map(|h| h.take()).unwrap_or_default()),
             home: home.cloned(),
@@ -1999,7 +1999,7 @@ impl<B: Refilled> Drop for Lent<B> {
 }
 
 /// Fills `v` with `values`, in the memory it has when that is enough.
-fn refill<T>(v: &mut Vec<T>, values: impl IntoIterator<Item = T>) {
+pub(crate) fn refill<T>(v: &mut Vec<T>, values: impl IntoIterator<Item = T>) {
     v.clear();
     v.extend(values);
 }
