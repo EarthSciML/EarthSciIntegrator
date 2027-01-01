@@ -2298,6 +2298,30 @@ fn section_blocks_converge_on_their_own() {
 }
 
 #[test]
+fn block_probe_is_not_a_group_evaluation() {
+    let config = variant_config("section_blocks", "newton_block", "block_probe", |_, _| {});
+    let dir = config.with_file_name("plan");
+    plan(&config, &Options::default(), &AstDiffBands)
+        .unwrap()
+        .write(&dir)
+        .unwrap();
+    // Keep the section blocks, but spell the section index equivalently
+    // in a form the cell compiler cannot prove is local.
+    let path = dir.join("derived/phase.residual.esm");
+    let doc = std::fs::read_to_string(&path).unwrap();
+    let doc = doc.replace(
+        r#"["Phase.w","_r1","_r2"]"#,
+        r#"["Phase.w","_r1",{"op":"max","args":[1,"_r2"]}]"#,
+    );
+    std::fs::write(path, doc).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let info = &spec.schedule.solves[0].info;
+    assert!(!info.block_cells.as_ref().unwrap().evaluable);
+    assert!(lp.passes.whole_in_groups().is_empty());
+}
+
+#[test]
 fn section_blocks_with_restricted_jacobian() {
     let config = variant_config(
         "section_blocks",
