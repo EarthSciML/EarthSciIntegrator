@@ -191,3 +191,25 @@ fn an_indeterminate_lock_stops_the_search() {
     );
     assert_eq!(res.version.as_deref(), Some("0.5.0"));
 }
+
+#[test]
+fn planner_and_ast_share_jsonschema() {
+    let lock =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")).unwrap();
+    let schema = |me, my_version| {
+        listing(
+            &lock,
+            &Query {
+                me,
+                my_version,
+                dep: "jsonschema",
+            },
+        )
+    };
+    let planner = schema(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    assert!(matches!(planner, Listing::Version(_)));
+    assert_eq!(
+        planner,
+        schema("earthsci-ast", earthsci_ast::LIBRARY_VERSION)
+    );
+}

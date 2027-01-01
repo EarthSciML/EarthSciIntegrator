@@ -6,7 +6,7 @@ using Test
 check_parameter_scopes!(true)
 EarthSciIntegrator.GROUP_WRITE_CHECK[] = true
 
-@testset verbose = true "Planner and grouped runtime tests" begin
+@testset verbose = true "Planner and runtime tests" begin
     for file in (
             "planner_pure.jl",
             "planner.jl",
@@ -21,6 +21,9 @@ EarthSciIntegrator.GROUP_WRITE_CHECK[] = true
             "group_state_scaling_runtime.jl",
             "profile_runtime.jl",
             "pure_outputs_runtime.jl",
+            "held_runtime.jl",
+            "kept_observeds_runtime.jl",
+            "solve_invariants_runtime.jl",
         )
         @testset "$file" begin
             include(file)
