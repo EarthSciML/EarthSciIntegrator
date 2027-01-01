@@ -1016,6 +1016,7 @@ fn unit_replays<T: Scalar>(
 /// the model's cotangents. Each shard sums its parameter cotangents by
 /// itself, and its contributions to a forcing gradient; they are added in shard
 /// order, so the thread count changes no bit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn adjoint<T: Scalar>(
     leaf: &LeafSpec<T>,
     plan: &ScopePlan<T>,
