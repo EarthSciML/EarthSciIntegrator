@@ -44,6 +44,10 @@ same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
             grad = gradient(run)
             @test all(isfinite, grad[2]) && all(isfinite, grad[3][run.wrt_p])
             check_kept_steps(run, grad)
+            # Every reverse product is evaluated at the shards' own cells.
+            scopes = [l.scope for l in values(run.leaves) if l.scope !== nothing]
+            @test length(scopes) == 1 && !isempty(only(scopes).lanes[1].products)
+            @test isempty(EarthSciIntegrator.products_over_state(only(scopes)))
             case = Dict{String, Any}("id" => "shard.$fixture")
             check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
             check_replay(case, run, Dict())

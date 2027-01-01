@@ -219,6 +219,67 @@ impl<T: Scalar> UnitOperator<T> {
         }
     }
 
+    /// The reverse product `kind` at the unit's cells by its lanes, each value
+    /// handed to `add` (see [`LaneOps::product`]): `None` when it has none,
+    /// `false` after a failure, which is recorded on the unit.
+    fn by_lanes(
+        &self,
+        kind: &str,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: &[MuPair<'_, T>],
+        add: &mut dyn FnMut(usize, usize, f64),
+    ) -> Option<bool> {
+        let l = self.lanes.as_ref().filter(|l| l.has_product(kind))?;
+        let mut tg = self.target.lock().expect("unit target");
+        match l.product(kind, &tg.cells, u, &tg.bg, pairs, p, t, add) {
+            Ok(()) => Some(true),
+            Err(e) => {
+                self.record(&mut tg, e);
+                Some(false)
+            }
+        }
+    }
+
+    /// [`by_lanes`](Self::by_lanes) into the unit's rows; whether it has lanes.
+    fn rows_by_lanes(
+        &self,
+        kind: &str,
+        out: &mut [T],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: &[MuPair<'_, T>],
+    ) -> bool {
+        let m = self.m;
+        let ok = self.by_lanes(kind, u, p, t, pairs, &mut |i, k, v| {
+            out[i * m + k] += T::from_f64(v);
+        });
+        if ok == Some(false) {
+            out.iter_mut().for_each(|o| *o = T::from_f64(f64::NAN));
+        }
+        ok.is_some()
+    }
+
+    /// [`by_lanes`](Self::by_lanes) into the parameters, each the sum of the
+    /// unit's cells' shares in their order; whether it has lanes.
+    fn totals_by_lanes(
+        &self,
+        kind: &str,
+        out: &mut [f64],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: &[MuPair<'_, T>],
+    ) -> bool {
+        let ok = self.by_lanes(kind, u, p, t, pairs, &mut |q, _, v| out[q] += v);
+        if ok == Some(false) {
+            out.fill(f64::NAN);
+        }
+        ok.is_some()
+    }
+
     /// The key of this operator's Jacobian values among those a step keeps.
     fn bands_key(l: &Arc<LaneOps>) -> usize {
         Arc::as_ptr(l) as usize
@@ -349,24 +410,38 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
         })
     }
     fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
-        self.whole_with(u, &[w], |full, v| self.base.vjp_p(out, full, p, t, &v[0]))
+        if !self.totals_by_lanes("vjp", out, u, p, t, &[(w, &[])]) {
+            self.whole_with(u, &[w], |full, v| self.base.vjp_p(out, full, p, t, &v[0]))
+        }
     }
     fn hess_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
+        if self.rows_by_lanes("hess_u", out, u, p, t, mu) {
+            return;
+        }
         self.whole_rows(out, u, &flat(mu), |o, full, v| {
             self.base.hess_u(o, full, p, t, &paired(v))
         })
     }
     fn hess_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
+        if self.totals_by_lanes("hess_p", out, u, p, t, mu) {
+            return;
+        }
         self.whole_with(u, &flat(mu), |full, v| {
             self.base.hess_p(out, full, p, t, &paired(v))
         })
     }
     fn ft_vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, nu: &[T]) {
+        if self.rows_by_lanes("ft_vjp_u", out, u, p, t, &[(nu, &[T::from_f64(1.0)])]) {
+            return;
+        }
         self.whole_rows(out, u, &[nu], |o, full, v| {
             self.base.ft_vjp_u(o, full, p, t, &v[0])
         })
     }
     fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
+        if self.totals_by_lanes("ft_vjp_p", out, u, p, t, &[(nu, &[T::from_f64(1.0)])]) {
+            return;
+        }
         self.whole_with(u, &[nu], |full, v| {
             self.base.ft_vjp_p(out, full, p, t, &v[0])
         })

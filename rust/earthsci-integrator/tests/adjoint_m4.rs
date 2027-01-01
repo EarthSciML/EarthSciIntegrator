@@ -662,6 +662,11 @@ fn shard_scope_gradient() {
             lp.timeline.refresh_times(),
         )
         .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
+        assert_eq!(
+            spec.unit_products_over_state(),
+            Vec::<String>::new(),
+            "{case}: reverse products without lanes"
+        );
         let (u0, p) = (spec.u0(), spec.problem.p.clone());
         let run = spec
             .forward(&u0, &p)

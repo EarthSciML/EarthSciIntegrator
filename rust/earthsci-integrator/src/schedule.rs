@@ -3486,7 +3486,7 @@ fn scope_plan<T: Scalar>(
             .and_then(|a| a.downcast_ref::<crate::planned::PlannedOperator>());
         sources.push(match planned {
             Some(p) => UnitSource::Lanes(Arc::new(
-                crate::lanes::LaneOps::new(p, &species, capacity)
+                crate::lanes::LaneOps::new(p, &species, capacity, x.needs.adjoint)
                     .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?,
             )),
             None => UnitSource::Whole,
@@ -7970,6 +7970,24 @@ impl<T: Scalar> RunSpec<T> {
                     .store(whole, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    /// The reverse products of `dt_scope: shard` leaves that have no form per
+    /// cell, each with the reason: a unit evaluates these over the whole model
+    /// state, which costs the same for a shard as for the whole leaf.
+    pub fn unit_products_over_state(&self) -> Vec<String> {
+        self.schedule
+            .leaves
+            .iter()
+            .filter_map(|l| l.scope.as_ref())
+            .flat_map(|sc| &sc.template.sources)
+            .flat_map(|s| match s {
+                crate::scope::UnitSource::Lanes(l) => l.refused.clone(),
+                crate::scope::UnitSource::Whole | crate::scope::UnitSource::_T(_) => {
+                    vec!["an operator without lanes".into()]
+                }
+            })
+            .collect()
     }
 
     /// The initial state in `T`.
