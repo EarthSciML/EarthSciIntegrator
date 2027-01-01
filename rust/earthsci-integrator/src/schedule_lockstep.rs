@@ -169,8 +169,15 @@ pub(super) fn batch<'m, T: Scalar>(
         .map(|(pp, &g)| seed.exec(std::slice::from_mut(pp), Some((first_failed, g))))
         .collect();
     let mut runs: Vec<Option<LaneLeaf<'_, T>>> = (0..nl).map(|_| None).collect();
-    let scope =
-        |l: usize| crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone());
+    let faults: Vec<_> = (0..nl)
+        .map(|_| crate::lanes::LeafFaults::default())
+        .collect();
+    let scope = |l: usize| {
+        (
+            crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone()),
+            faults[l].enter(),
+        )
+    };
     let stages = Stages::new(
         batch.iter().map(|&g| &sched.leaves[leaves[g].1]),
         sets,
@@ -256,6 +263,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     let (out, persist) = run.end(&mut owns[l]);
                     ex.persist[0] = persist;
                     let path = std::mem::take(&mut lane.path);
+                    let _faults = faults[l].enter();
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
                             lane.a = lane.b;
