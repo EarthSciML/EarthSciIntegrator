@@ -508,8 +508,8 @@ end
 @testset "static_block_lu refuses cells that are not innermost" begin
     swap!(x) = nothing
     function swap!(x::AbstractVector)
-        x == ["r", "l", "b"] && return (x[2], x[3] = "b", "l")
-        x == ["l", "b"] && return (x[1], x[2] = "b", "l")
+        x == ["r", "l", "b"] && return reverse!(view(x, 2:3))
+        x == ["l", "b"] && return reverse!(x)
         return foreach(swap!, x)
     end
     swap!(x::AbstractDict) = foreach(swap!, values(x))
