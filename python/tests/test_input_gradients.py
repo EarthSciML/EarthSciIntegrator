@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import zarr
 
-from differentiated_plans import FIXTURES
+from differentiated_plans import FIXTURES, fixture_config, make_plan
 from earthsci_integrator import (
     ConfigError,
     DataOptions,
@@ -25,7 +25,7 @@ from earthsci_integrator.conformance.adjoint_checks import dot_product_mismatch
 from earthsci_integrator.forcing import DataBuffer
 from earthsci_integrator.operators.interface import DataWindow
 from earthsci_integrator.schedule import GradientOutput, MapNode, SequenceNode
-from planner import needs_compiler
+from planner import needs_compiler, needs_planner
 
 pytestmark = needs_compiler
 
@@ -142,6 +142,32 @@ def test_every_input_of_the_initial_state():
     close(of_records(made, "Decay.F_k"), derivatives(lambda rates: value(c, g, s, rates), rates))
     assert np.isnan(of["Decay.dtrec"])
     assert [r.time for r in made.forcing["Decay.F_k"]] == [79200.0 + 3600 * i for i in range(5)]
+    assert_identity(plan, made)
+
+
+@needs_planner
+def test_data_that_only_the_initial_state_document_reads(tmp_path):
+    """u' = -k u with u(0) = s, where s is data. The document of the operator holds s as a
+    constant, and the run starts from the document of the initial state."""
+    config = fixture_config("initial_state/data")
+    config["schedule"]["control"] = {"dt_scope": "global"}
+    config["adjoint"] = {
+        "functional": {"sum": "Store.u", "over": "final"},
+        "wrt": ["u0", "forcing:Store.s"],
+    }
+    plan = load_plan(
+        make_plan(tmp_path, config),
+        data=DataOptions(model=config["model"]),
+        adjoint=config["adjoint"],
+    )
+    made = gradient(plan)
+    start = np.array([1.0, 1.25, 1.5])
+    np.testing.assert_array_equal(plan.spec.problem.u0[:3], start)
+    # The equation is linear, so u shrinks by one factor, up to rounding.
+    factor = made.functional / start.sum()
+    assert 0 < factor < 1
+    np.testing.assert_allclose(made.u0, np.repeat([factor, 0.0], [3, 6]), rtol=1e-13)
+    np.testing.assert_allclose(of_records(made, "Store.s")[0], np.full(3, factor), rtol=1e-13)
     assert_identity(plan, made)
 
 

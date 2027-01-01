@@ -100,6 +100,8 @@ def compile_document(
 
     document = json.loads(content)
     own_fields = sorted(array_parameters(document) & set(fields))
+    initial_names = _initial_names(document)
+    unset: list[str] = []
 
     def build(u0: dict[str, float] | None) -> Any:
         return earthsci_ast.esm_problem(
@@ -115,7 +117,11 @@ def compile_document(
         try:
             problem = build(None)
         except MissingInitialValueError as error:
-            problem = build(dict.fromkeys(error.names, float("nan")))
+            if initial_names & set(error.names):
+                raise
+            # The compiler takes NaN for no value, so the program is built with another number.
+            unset = error.names
+            problem = build(dict.fromkeys(unset, 0.0))
         program = earthsci_ast.rhs_program(problem)
     except earthsci_ast.CompilerRefusedRuleError as error:
         raise UnsupportedError(f"a rule of {path} ({error})") from error
@@ -124,13 +130,14 @@ def compile_document(
     parts = np.split(state, np.cumsum(sizes)[:-1])
     names = [block.name for block in program.state_layout]
     start = dict(zip(names, parts, strict=False))
+    start |= {name: np.full_like(start[name], np.nan) for name in unset}
     held = zip(program.forcing_slots, program.source.default_forcing.buffers, strict=True)
     return CompiledDocument(
         path,
         program,
         start,
         _index_sets(document),
-        _initial_names(document),
+        initial_names,
         {slot.name: np.asarray(values) for slot, values in held if slot.name in own_fields},
     )
 
