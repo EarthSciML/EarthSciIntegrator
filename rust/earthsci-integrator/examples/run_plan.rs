@@ -65,7 +65,7 @@
 //! never in memory.
 //! `--history` does not take one. `--chunk <n>` takes `n` cells at a time
 //! through a macro step's schedule, meeting at its solves and grouped subcycles
-//! (default 16); it changes no result.
+//! (default 1); it changes no result.
 //!
 //! `--serve` loads the plan once and runs it once per line of standard
 //! input (D218), each line a JSON object `{"values": {name: value, ...},
