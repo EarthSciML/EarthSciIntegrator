@@ -752,7 +752,7 @@ dependencies = [
  "earthsci-integrator-planner",
  "earthsci-integrator-solvers",
  "earthsciio",
- "lru 0.16.4",
+ "lru 0.19.2",
  "ndarray",
  "rmp-serde",
  "serde",
