@@ -196,7 +196,7 @@ struct LeafLists<'m, T: Scalar> {
 /// One lane's invocation of a leaf.
 struct LeafRun {
     idx: usize,
-    path: String,
+    path: Invocation,
     t: f64,
     to: f64,
 }
@@ -514,13 +514,14 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         of.clear();
         for (n, &place) in places.iter().enumerate() {
             let lane = self.lanes[place].as_mut().expect("a lane at the position");
-            let SNode::Leaf { idx, .. } = lane.trials.set.nodes().0[i] else {
+            let SNode::Leaf { id, idx } = &lane.trials.set.nodes().0[i] else {
                 unreachable!("the groups' children are alike");
             };
+            let idx = *idx;
             let leaf = &seed.sched.leaves[idx];
             let (t, to) = lane.trials.d.span();
             let ex = &mut lane.ex;
-            let path = ex.path(&leaf.id);
+            let path = ex.path(id);
             crate::profile::invoked(&leaf.id);
             let _a = scope(n);
             x.clear();

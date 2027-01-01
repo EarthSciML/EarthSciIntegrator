@@ -24,6 +24,8 @@ pub mod config;
 pub mod conformance;
 pub mod conformance_m2;
 pub mod conformance_m3;
+#[doc(hidden)]
+pub mod debug_checks;
 pub mod forcing;
 pub mod forcing_adjoint;
 pub mod handed;

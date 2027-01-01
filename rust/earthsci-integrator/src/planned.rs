@@ -3816,7 +3816,9 @@ impl Document {
                 // The evaluation the group makes alone has the same bits.
                 if cfg!(debug_assertions) {
                     let mut same = false;
-                    let done = alone(&mut |du| same = results[k].matches(lane, cells, du));
+                    let done = crate::debug_checks::run(|| {
+                        alone(&mut |du| same = results[k].matches(lane, cells, du))
+                    });
                     if let Err(e) = done {
                         return Ok(Err(e));
                     }
@@ -4301,6 +4303,34 @@ fn scan_scoped_entries(all: usize, count: usize, groups: usize) -> bool {
     groups > 1 && count.saturating_mul(groups.ilog2() as usize) >= all
 }
 
+/// Where `index` has the entries of a cell, given by its 1-based indices:
+/// its column-major position over the axes.
+fn cell_position(index: &crate::operator::CellEntries, cell: &[i32]) -> Option<usize> {
+    let (mut pos, mut stride) = (0usize, 1usize);
+    for (&i, &n) in cell.iter().zip(&index.extents) {
+        pos += (i as usize).checked_sub(1)? * stride;
+        stride *= n;
+    }
+    Some(pos)
+}
+
+/// The entries at a scope's cells.
+enum ScopedEntries<'a> {
+    /// Those of one cell, at its position in the index.
+    Cell(Arc<crate::operator::CellEntries>, usize),
+    Cells(Cow<'a, [JacobianEntry]>),
+}
+
+impl std::ops::Deref for ScopedEntries<'_> {
+    type Target = [JacobianEntry];
+    fn deref(&self) -> &[JacobianEntry] {
+        match self {
+            Self::Cell(index, pos) => &index.cells[pos],
+            Self::Cells(entries) => entries,
+        }
+    }
+}
+
 /// Select the entries at these cells in point order. The cell buckets are
 /// disjoint and each is already in point order.
 fn entries_at_cells<'a>(
@@ -4313,12 +4343,7 @@ fn entries_at_cells<'a>(
     let mut groups = Vec::new();
     let mut count = 0;
     for cell in cells.chunks(d) {
-        // The cell's 1-based indices, column-major over the axes.
-        let (mut pos, mut stride) = (0usize, 1usize);
-        for (&i, &n) in cell.iter().zip(&index.extents) {
-            pos += (i as usize).checked_sub(1)? * stride;
-            stride *= n;
-        }
+        let pos = cell_position(index, cell)?;
         if let Some(entries) = index.cells.get(&pos) {
             // Repeated cells overwrite the same slots in the document.
             if cells.len() <= d || seen.insert(pos) {
@@ -4907,7 +4932,7 @@ impl PlannedOperator {
         all: &'a [JacobianEntry],
         kept: Option<&crate::operator::EntrySelection>,
         (scope, cells): &ResolvedScope,
-    ) -> Option<Cow<'a, [JacobianEntry]>> {
+    ) -> Option<ScopedEntries<'a>> {
         let sets = &scope.sets;
         let build = || -> Option<Arc<crate::operator::CellEntries>> {
             let extents = self.cell_extents(sets)?;
@@ -4935,7 +4960,13 @@ impl PlannedOperator {
             }
             None => build(),
         }?;
-        entries_at_cells(all, &index, cells)
+        if cells.len() == index.extents.len() {
+            let pos = cell_position(&index, cells)?;
+            if index.cells.contains_key(&pos) {
+                return Some(ScopedEntries::Cell(index, pos));
+            }
+        }
+        entries_at_cells(all, &index, cells).map(ScopedEntries::Cells)
     }
 
     /// The extents along the cell axes `axes` of the operator's states that
@@ -10323,28 +10354,47 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<crate::algebraic::ValuesWithResidual, String> {
-        let gather = |du: &[f64]| -> Vec<Vec<f64>> {
-            held.elements
-                .iter()
-                .zip(&self.fslots)
-                .map(|(es, slots)| es.iter().map(|&e| du[slots[e]]).collect())
-                .collect()
+        let (mut vals, mut g) = (Vec::new(), Vec::new());
+        let given = self.values_held_into(held, x, residual, p, t, &mut vals, &mut g)?;
+        Ok((vals, given.then_some(g)))
+    }
+
+    fn values_held_into(
+        &self,
+        held: &crate::algebraic::HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+        vals: &mut Vec<Vec<f64>>,
+        g: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        let n = held.elements.len().min(self.fslots.len());
+        // Lists no longer than those held before keep their buffers.
+        vals.resize_with(n, Vec::new);
+        let mut gather = |du: &[f64]| {
+            for ((v, es), slots) in vals.iter_mut().zip(&held.elements).zip(&self.fslots) {
+                v.clear();
+                v.extend(es.iter().map(|&e| du[slots[e]]));
+            }
         };
         if let (Some(dofs), Some(gs)) = (residual, &self.gslots) {
             let read = |j| read_frozen_state(&self.fromf, j, x);
             let out = self
                 .resid
                 .eval_by(read, self.nf, &self.scratch, p, t, |du| {
+                    gather(du);
                     // As the residual operator accumulates its rows.
-                    let g = dofs.iter().map(|&d| 0.0 + du[gs[d]]).collect();
-                    (gather(du), Some(g))
+                    g.clear();
+                    g.extend(dofs.iter().map(|&d| 0.0 + du[gs[d]]));
                 });
             // As `values_with_residual`: the observeds alone may succeed.
             if out.is_ok() {
-                return out;
+                return Ok(true);
             }
         }
-        Ok((self.eval_by(x, p, t, gather)?, None))
+        self.eval_by(x, p, t, gather)?;
+        Ok(false)
     }
 
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
