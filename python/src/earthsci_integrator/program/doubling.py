@@ -35,7 +35,7 @@ from .context import BuildContext
 from .leaf import LeafSystem, tolerances_of
 from .limits import StepLimits
 from .records import IntervalRecords, Records, append_interval
-from .status import ReturnCode, first_document_fault
+from .status import ReturnCode, Status, first_document_fault, no_fault
 
 if TYPE_CHECKING:
     from .composite import Passed, Staged
@@ -61,6 +61,8 @@ class Pair(NamedTuple):
     """int32"""
     accepted: jax.Array
     """bool: whether the last trial was."""
+    failure: Status
+    """The fault that ended the last trial, if a leaf could not take its step."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -77,6 +79,8 @@ class StepDoubling:
     tolerances: Tolerances
     order: int
     """That of the error of a substep, less one."""
+    fixed: tuple[int, ...]
+    """The node numbers of the leaves that cannot shorten their own steps."""
 
     @classmethod
     def of(
@@ -97,6 +101,7 @@ class StepDoubling:
             positions=positions,
             tolerances=tolerances_of(node.tolerance, positions, context),
             order=_order(parts, node.tolerance.hold),
+            fixed=tuple(context.node_numbers[leaf.id] for leaf in leaves if not leaf.is_adaptive),
         )
 
     def first_size(
@@ -146,9 +151,6 @@ class StepDoubling:
             most,
             1e-6 * most,
         )
-        end = t + found.h
-        middle = midpoint(jnp, t, end)
-        usable = jnp.isfinite(found.h) & (t < middle) & (middle < end)
         counts = carry.counts
         for leaf in self.leaves:
             number = self.context.leaf_numbers[leaf.node]
@@ -161,8 +163,14 @@ class StepDoubling:
             macro_t=carry.clock.t,
             node_t=t,
         )
-        size = jnp.where(usable, found.h, most)
-        return carry._replace(counts=counts, status=status), size
+        return carry._replace(counts=counts, status=status), found.h
+
+    def usable_first_size(self, size: jax.Array, t: jax.Array, most: jax.Array) -> jax.Array:
+        """Return the size for the first trial from `t`: `most` in place of one that cannot be
+        halved."""
+        end = t + jnp.minimum(size, most)
+        middle = midpoint(jnp, t, end)
+        return jnp.where(jnp.isfinite(size) & (t < middle) & (middle < end), size, most)
 
     def accepted_pair(
         self,
@@ -194,32 +202,61 @@ class StepDoubling:
             end = jnp.where(lands & ~again, interval.t1, t + h)
             middle = midpoint(jnp, t, end)
             stuck = ~((t < middle) & (middle < end)) | (again & (end >= pair.end))
-            before = self.limits.fault(pair.carry, t, stuck, ReturnCode.DtLessThanMin)
+            before = self.stopped(pair.carry, t, stuck, pair.failure)
             after, error = self._trial(
                 before, local, passed, (t, middle, end), interval.macro_dt, inputs
             )
-            divisor = jnp.clip(
-                error ** (1 / (self.order + 1)) / _SAFETY, _LEAST_DIVISOR, _LARGEST_DIVISOR
-            )
-            size = end - t
+            after, failure = self.without_unstable_step(after, before)
+            error = jnp.where(failure.code == ReturnCode.Success, error, jnp.nan)
             accepted = error <= 1.0
             last = end >= interval.t1
             records = lax.cond(
                 accepted,
-                lambda records: self._recorded(records, (t, middle, end), last),
+                lambda records: self.recorded(records, (t, middle, end), last),
                 lambda records: records,
                 after.records,
             )
             return Pair(
-                _restored(after._replace(records=records), before, ~accepted),
+                restored(after._replace(records=records), before, ~accepted),
                 end,
-                jnp.where(jnp.isfinite(error), size / divisor, size * _REJECTED_BY_NAN),
+                self.next_size(end - t, error),
                 pair.trials + 1,
                 accepted,
+                failure,
             )
 
-        start = Pair(carry, t, proposal, jnp.int32(0), jnp.bool_(False))
+        start = Pair(carry, t, proposal, jnp.int32(0), jnp.bool_(False), no_fault())
         return lax.while_loop(keep_going, attempt, start)
+
+    def without_unstable_step(self, carry: Carry, before: Carry) -> tuple[Carry, Status]:
+        """Return the carry after a trial from `before` without the fault of a leaf whose step gave a state
+        that is not finite, and that fault.
+
+        The leaf cannot shorten its step, but a shorter trial does.
+        """
+        status = carry.status
+        unstable = before.status.code == ReturnCode.Success
+        unstable &= status.code == ReturnCode.Unstable
+        unstable &= jnp.any(status.node == jnp.array(self.fixed, jnp.int32))
+
+        def where(which: jax.Array) -> Status:
+            return jax.tree.map(lambda x, y: jnp.where(which, x, y), status, no_fault())
+
+        return carry._replace(status=where(~unstable)), where(unstable)
+
+    def stopped(self, carry: Carry, t: jax.Array, stuck: jax.Array, failure: Status) -> Carry:
+        """Return the carry with a fault if the search is `stuck` because no shorter trial can
+        be made: the `failure` of the last trial, if it had one."""
+        shown = stuck & (carry.status.code == ReturnCode.Success)
+        status = jax.tree.map(lambda x, y: jnp.where(shown, x, y), failure, carry.status)
+        return self.limits.fault(carry._replace(status=status), t, stuck, ReturnCode.DtLessThanMin)
+
+    def next_size(self, size: jax.Array, error: jax.Array) -> jax.Array:
+        """Return the size to try after a trial of a `size` with an `error`."""
+        divisor = jnp.clip(
+            error ** (1 / (self.order + 1)) / _SAFETY, _LEAST_DIVISOR, _LARGEST_DIVISOR
+        )
+        return jnp.where(jnp.isfinite(error), size / divisor, size * _REJECTED_BY_NAN)
 
     def _trial(
         self,
@@ -240,7 +277,7 @@ class StepDoubling:
             carry: Carry, which: tuple[jax.Array, jax.Array, jax.Array]
         ) -> tuple[Carry, jax.Array]:
             number, begin, end = which
-            carry = _restored(carry, start, number == 1)
+            carry = restored(carry, start, number == 1)
             carry, own = lax.cond(
                 number == 2,
                 lambda carry: self.staged.lead(carry, local, begin, inputs),
@@ -258,7 +295,7 @@ class StepDoubling:
         error = error_norm(halves - whole, start.u[self.positions], halves, self.tolerances)
         return after, error
 
-    def _recorded(
+    def recorded(
         self, records: Records, times: tuple[jax.Array, jax.Array, jax.Array], last: jax.Array
     ) -> Records:
         """Return the records with the two halves of an accepted trial."""
@@ -275,7 +312,7 @@ class StepDoubling:
         return records
 
 
-def _restored(carry: Carry, start: Carry, which: jax.Array) -> Carry:
+def restored(carry: Carry, start: Carry, which: jax.Array) -> Carry:
     """Return `carry` with all that a trial changes as it is in `start`, if `which` holds.
 
     The work done remains, and so do the values that leaves hold over the trial, the first fault
@@ -326,7 +363,6 @@ def _check(node: SubcycleNode, leaves: list[LeafNode], context: BuildContext) ->
     tolerance = node.tolerance
     assert tolerance is not None
     for construct, present in {
-        "a subcycle with tolerance.locate": bool(tolerance.locate),
         "a subcycle with tolerance.reuse_jacobian 'trial'": tolerance.reuse_jacobian == "trial",
         "an abstol that names a model value": names_a_value(tolerance.abstol),
         "uses_increment of a leaf in a subcycle with tolerance": any(

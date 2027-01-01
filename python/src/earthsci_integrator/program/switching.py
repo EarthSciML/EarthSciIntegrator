@@ -843,7 +843,7 @@ class Watcher:
     ) -> tuple[Watch, Hindrance]:
         """Return the mode and the monitors at the start of the invocation.
 
-        `frozen` evaluates the leaf's frozen tendencies there, if it has any.
+        `frozen` evaluates the frozen tendencies of the first step, if the leaf has any.
         """
         value, fault = self.located.functions(self.equations, u, t)
         added = None
@@ -860,6 +860,20 @@ class Watcher:
         monitors, failed = self.located.monitors(equations, mode, u, t)
         fault = first_failed(first_failed(fault, hindrance.fault), failed)
         return Watch(mode, monitors, Bracket.none(), added), hindrance._replace(fault=fault)
+
+    def decide_again(
+        self,
+        watch: Watch,
+        u: jax.Array,
+        t: jax.Array,
+        frozen: Callable[[], tuple[jax.Array, DocumentFault]] | None,
+    ) -> tuple[Watch, Hindrance]:
+        """Return the same as `begin` for another attempt at the first step.
+
+        What is known of a crossing from there stays.
+        """
+        begun, hindrance = self.begin(u, t, frozen)
+        return begun._replace(bracket=watch.bracket), hindrance
 
     def size(self, watch: Watch, t: jax.Array, size: jax.Array, stop: jax.Array) -> Sizes:
         """Return the size of the next step, for which the controller asks for `size`."""
