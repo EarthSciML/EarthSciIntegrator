@@ -78,6 +78,26 @@ impl Room {
     }
 }
 
+/// The bytes this thread's room has left.
+pub(crate) fn room() -> usize {
+    ROOM.get()
+}
+
+impl Room {
+    /// Room for `bytes`: a shard's part of its macro step's, on the thread
+    /// that replays it.
+    pub(crate) fn of(bytes: usize) -> Room {
+        ROOM.set(bytes);
+        FULL.set(false);
+        Room(())
+    }
+}
+
+/// Takes what the shards of an invocation kept from this thread's room.
+pub(crate) fn take_room(bytes: usize) {
+    ROOM.set(ROOM.get().saturating_sub(bytes));
+}
+
 impl Drop for Room {
     fn drop(&mut self) {
         ROOM.set(0);
@@ -99,6 +119,11 @@ pub(crate) fn open() -> bool {
 pub(crate) fn collect<R>(f: impl FnOnce() -> R) -> R {
     COLLECTED.set(Some(Vec::new()));
     f()
+}
+
+/// Whether Jacobian values are being collected on this thread.
+pub(crate) fn collecting() -> bool {
+    COLLECTED.with_borrow(Option::is_some)
 }
 
 /// The values collected since the last [`collect`]; collecting ends.

@@ -104,6 +104,7 @@ impl CallArgs {
             stops: &[],
             no_reuse: &[],
             replay: None,
+            replay_shards: None,
             record_stages: false,
             tight_newton: self.tight_newton,
             macro_step: self.macro_step,
