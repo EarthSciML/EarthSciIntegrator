@@ -212,8 +212,9 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
     /// whose run `r` was an error, leaves its place.
     fn go_on(&mut self, place: usize, r: Result<(), Error>) {
         let on = r.and_then(|()| {
-            let (r, _) = self.visit(place, (&Rc::default(), 0), Lane::advance);
-            r
+            let lane = self.lanes[place].as_mut().expect("a lane at the position");
+            let _active = Active::enter(&self.parked[place], self.sets, self.groups, lane.g);
+            lane.advance(&mut self.model.borrow_mut())
         });
         match on {
             Ok(false) => {}

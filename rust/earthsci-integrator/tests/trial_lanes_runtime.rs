@@ -24,6 +24,9 @@ use std::sync::atomic::Ordering;
 mod trial_toy;
 use trial_toy::{config, toy};
 
+// TEST_REFUSE_CELL affects every run in this process.
+static RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const CELLS: usize = 7;
 
 thread_local! {
@@ -38,6 +41,7 @@ fn record(width: usize, _: usize, _: usize) {
 
 #[test]
 fn every_number_of_places_gives_each_group_alone() {
+    let _guard = RUN_LOCK.lock().unwrap();
     let model = toy(CELLS);
     // The same with a rate that depends on the length of the leaf's step.
     let mut stepped = model.clone();
@@ -229,6 +233,7 @@ fn every_number_of_places_gives_each_group_alone() {
 /// batch failed earlier in time.
 #[test]
 fn the_first_groups_own_fault_is_reported() {
+    let _guard = RUN_LOCK.lock().unwrap();
     let mut model = toy(CELLS);
     model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
     let b = &mut model["models"]["Box"];

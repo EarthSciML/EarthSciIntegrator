@@ -239,6 +239,7 @@ pub(super) struct TrialLane<'t, 'p: 't, T: Scalar> {
     regime: Option<Regime>,
     lim: f64,
     pair: f64,
+    pair_scales: Option<Rc<Tolerances>>,
     /// The run in progress ended without a finite state, and why the
     /// last trial did, when it did.
     failed: Option<Error>,
@@ -291,6 +292,7 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
             regime: None,
             lim: f64::INFINITY,
             pair: f64::NAN,
+            pair_scales: None,
             failed: None,
             unstable: None,
             r0: 0,
@@ -625,6 +627,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 let room = lane.d.room(lane.lim);
                 let scales = self.trial_scales(lane, u)?;
                 lane.pair = self.first_pair(gr, u, from, room, &scales, tol.order);
+                lane.pair_scales = Some(scales);
                 Ok(())
             }
             At::Close => Ok(()),
@@ -787,7 +790,10 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         u: &mut [T],
         regime: Option<Regime>,
     ) -> Result<(), Error> {
-        let scales = self.trial_scales(lane, u)?;
+        let scales = match lane.pair_scales.take() {
+            Some(scales) => scales,
+            None => self.trial_scales(lane, u)?,
+        };
         let (history, records, regime) = match lane.carried.take() {
             Some(c) => (c.history, c.records, Some(c.regime)),
             None => {
