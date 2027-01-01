@@ -1012,7 +1012,7 @@ function _block_residuals!(g, du, blocks, sel, perm, dofs)
 end
 
 """The entries of [`residual_jacobian`](@ref) in the rows of the blocks `sel`, evaluated at their cells only (D256)."""
-function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, dofs, u, z, p, t)
+function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, dofs, u, z, p, t; any_order = false)
     op = only(ops)::PlannedOperator
     J = EntryJacobian(Dict{Int, Int}(), Dict{Tuple{Int, Int}, Float64}())
     entries = lock(bc.lock) do
@@ -1027,6 +1027,7 @@ function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, 
             ]
         end
     end
+    any_order && sizehint!(J.A, sum(length, entries; init = 0))
     with_z(u, dofs, z) do x
         _evaluate_blocks(bc, op, 2, sel, x, p, t) do du
             for e in entries, (s, r, c) in e
@@ -1668,6 +1669,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     # newton.chord (D220): the last formed Jacobian (scaled), and whether
     # this iteration forms a new one.
     chord = m.chord !== :off && m.kind === :newton
+    # A direct solve places each entry by its position; a Krylov step sums
+    # them in the table's order, which its size changes.
+    any_order = m.gmres === nothing && !m.inexact
     kept = nothing
     fresh = true
     # D256: a block can stop independently only when its residual reads
@@ -1731,7 +1735,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             if any(need)
                 _profile_solve_count(:jacobians)
                 formed = bc === nothing ? residual_jacobian(ops, dofs, u, z, p, t) :
-                    block_residual_jacobian(bc, info.blocks, findall(need), ops, dofs, u, z, p, t)
+                    block_residual_jacobian(bc, info.blocks, findall(need), ops, dofs, u, z, p, t; any_order)
                 bc === nothing && filter!(e -> need[grp[e[1][1]]], formed)
                 chord && chord_node !== nothing && keep_chords!(chord_node, grp, need, formed)
                 for (rc, v) in formed

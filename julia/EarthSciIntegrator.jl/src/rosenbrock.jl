@@ -475,6 +475,15 @@ function _trial_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, reuse
     return start.J, ft, F
 end
 
+# Whether the first run of a pair left the factors `F` for the second (D273).
+function _trial_keeps(F)
+    role = get(task_local_storage(), :esi_trial_role, nothing)
+    (role === nothing || role[1] !== :first) && return false
+    cache = get(task_local_storage(), :esi_jac_reuse, nothing)
+    cache === nothing && return false
+    return any(kept -> any(entry -> first(entry) === F, values(kept)), values(cache.factors))
+end
+
 _stage_violation(ctx::RosenbrockContext, U) = any(j -> U[j] < 0, ctx.check_stages)
 
 """
@@ -616,6 +625,12 @@ function rosenbrock_step(
         ψ = nothing, estimate::Bool = adaptive, workspace = nothing, end_value::Bool = true, kept = nothing
     )
     st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace, kept)
+    result = _rosenbrock_result(m, ctx, st, u, p, t, h, adaptive, tol, ψ, estimate, workspace, end_value)
+    _trial_keeps(st.F) || release_factors!(ctx.ls, st.F)
+    return result
+end
+
+function _rosenbrock_result(m, ctx, st, u, p, t, h, adaptive, tol, ψ, estimate, workspace, end_value)
     if st.singular
         return StepResult(u, 2.0, nothing, st.nf, true, false)
     end
