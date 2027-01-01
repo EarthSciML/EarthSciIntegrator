@@ -260,6 +260,15 @@ def test_a_leaf_locates_the_surfaces_of_its_group(tmp_path, slides, elementwise)
     assert groups_of(result) == [[2] * 4] * 2
 
 
+def test_a_document_without_a_program_for_one_cell_is_named(tmp_path):
+    """With EarthSciAST's reason, once."""
+    with pytest.warns(RuntimeWarning, match="relax.rhs.esm is evaluated over the whole") as found:
+        loaded(tmp_path, cases.crossing([0.0, 0.45]))
+    messages = [str(each.message) for each in found if "whole domain" in str(each.message)]
+    assert len(messages) == len(set(messages))
+    assert all("subcycle over cell: " in each for each in messages)
+
+
 def test_a_surface_that_a_method_cannot_slide_along(tmp_path):
     """The refusal names the surface of the first cell that meets one."""
     model, config = cases.crossing([-5.0, 0.3, 0.8], slides=True, elementwise=True)

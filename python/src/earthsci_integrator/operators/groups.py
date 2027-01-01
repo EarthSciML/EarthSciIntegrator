@@ -9,6 +9,7 @@ state at the start of the node's interval.
 That state and the group's cell follow the buffers of data that every operator takes.
 """
 
+import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
@@ -316,17 +317,27 @@ class GroupDocument:
 
 
 def _cell_program(document: BoundDocument, sets: Sequence[str]) -> Any | None:
-    """Return EarthSciAST's program of a document at one cell, or `None` if it refuses one."""
+    """Return EarthSciAST's program of a document at one cell, or `None` if it refuses one, with a
+    warning that says why."""
     import earthsci_ast
     from earthsci_ast.errors import SimulationError
 
     try:
         program = earthsci_ast.lanes(document.program, "columns", sets, capacity=1)
-    except SimulationError:
-        return None
-    written = {state.name for state in program.state_layout}
-    # It leaves out a state without the sets, whose derivative is then zero.
-    return program if written >= document.blocks.keys() else None
+        # It leaves out a state without the sets, whose derivative is then zero.
+        left_out = sorted(document.blocks.keys() - {state.name for state in program.state_layout})
+        if not left_out:
+            return program
+        reason = f"its program for one cell has no {', '.join(left_out)}"
+    except SimulationError as refusal:
+        reason = str(refusal)
+    warnings.warn(
+        f"{document.path} is evaluated over the whole domain in every group of a subcycle over "
+        f"{', '.join(sets)}: {reason}",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return None
 
 
 # Operators
