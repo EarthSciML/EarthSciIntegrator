@@ -659,38 +659,36 @@ impl<'a> Stages<'a> {
     }
 }
 
-thread_local! {
-    /// The [`StaticLanes`] no batch of the thread is using, by scalar type.
-    static FACTORS: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
+/// Idle factors belong to the schedule, so scoped workers can reuse them
+/// after the threads that filled them have exited.
+pub(crate) type FactorPool<T> = Mutex<Vec<Box<StaticLanes<T>>>>;
+
+/// Each concurrent or nested batch borrows its own storage.
+pub(crate) struct KeptFactors<'a, T: Scalar> {
+    pool: &'a FactorPool<T>,
+    factors: Option<Box<StaticLanes<T>>>,
 }
 
-/// A batch's [`StaticLanes`], the thread's from one batch to the next: once
-/// every pattern and batch size has come, a batch asks the allocator for no
-/// storage of factors.
-pub(crate) struct KeptFactors<T: Scalar>(Option<Box<StaticLanes<T>>>);
-
-impl<T: Scalar> KeptFactors<T> {
-    pub(crate) fn take() -> Self {
-        let kept = FACTORS.with_borrow_mut(|f| {
-            let last = f.iter().rposition(|f| f.is::<StaticLanes<T>>())?;
-            f.remove(last).downcast().ok()
-        });
-        KeptFactors(Some(kept.map_or_else(Box::default, |mut f: Box<_>| {
-            StaticLanes::drop_ended(&mut f);
-            f
-        })))
+impl<'a, T: Scalar> KeptFactors<'a, T> {
+    pub(crate) fn take(pool: &'a FactorPool<T>) -> Self {
+        let kept = pool.lock().expect("factor pool").pop();
+        let mut factors = kept.unwrap_or_default();
+        factors.drop_ended();
+        Self {
+            pool,
+            factors: Some(factors),
+        }
     }
 
     pub(crate) fn get(&mut self) -> &mut StaticLanes<T> {
-        self.0.as_mut().expect("held until dropped")
+        self.factors.as_mut().expect("held until dropped")
     }
 }
 
-impl<T: Scalar> Drop for KeptFactors<T> {
+impl<T: Scalar> Drop for KeptFactors<'_, T> {
     fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            // The thread's storage is gone when the thread is ending.
-            let _ = FACTORS.try_with(|kept| kept.borrow_mut().push(f));
+        if let Some(f) = self.factors.take() {
+            self.pool.lock().expect("factor pool").push(f);
         }
     }
 }
@@ -964,19 +962,20 @@ fn wide_stages_require_a_program_for_every_document_and_room_for_each_bit() {
 mod tests {
     use super::*;
 
-    /// A batch has the storage of the thread's batch before it, and a batch
+    /// A batch has the storage of the schedule's batch before it, and a batch
     /// within another its own.
     #[test]
-    fn a_thread_keeps_its_factors() {
+    fn a_schedule_keeps_its_factors() {
+        let pool = FactorPool::default();
         let at = |f: &mut KeptFactors<f64>| std::ptr::from_ref(f.get()) as usize;
-        let mut a = KeptFactors::<f64>::take();
+        let mut a = KeptFactors::<f64>::take(&pool);
         let outer = at(&mut a);
-        let inner = at(&mut KeptFactors::take());
+        let inner = at(&mut KeptFactors::take(&pool));
         assert_ne!(inner, outer);
-        KeptFactors::<f32>::take();
+        KeptFactors::<f32>::take(&FactorPool::default());
         drop(a);
-        assert_eq!(at(&mut KeptFactors::take()), outer);
-        let (mut a, mut b) = (KeptFactors::take(), KeptFactors::take());
+        assert_eq!(at(&mut KeptFactors::take(&pool)), outer);
+        let (mut a, mut b) = (KeptFactors::take(&pool), KeptFactors::take(&pool));
         assert_eq!([at(&mut a), at(&mut b)], [outer, inner]);
     }
 }

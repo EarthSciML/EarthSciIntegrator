@@ -19,6 +19,12 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct StaticBlockLanes<T> {
     pattern: Arc<StaticBlockPattern>,
+    factors: Factors<T>,
+}
+
+/// Numerical storage can outlive the pattern in a batch cache.
+#[derive(Debug, Clone)]
+pub(crate) struct Factors<T> {
     sixteens: Blocks<T, 16>,
     eight: Blocks<T, 8>,
     four: Blocks<T, 4>,
@@ -41,6 +47,12 @@ impl<T: Scalar, const W: usize> Blocks<T, W> {
         Blocks {
             lu: Vec::new(),
             x: vec![[T::zero(); W]; pattern.size()],
+        }
+    }
+
+    fn reserve(&mut self, pattern: &StaticBlockPattern, n: usize) {
+        if n >= W && self.lu.capacity() == 0 {
+            self.lu.reserve_exact(pattern.len());
         }
     }
 
@@ -100,13 +112,8 @@ impl<T: Scalar, const W: usize> Blocks<T, W> {
 
 impl<T: Scalar> StaticBlockLanes<T> {
     pub fn new(pattern: Arc<StaticBlockPattern>) -> Self {
-        StaticBlockLanes {
-            sixteens: Blocks::new(&pattern),
-            eight: Blocks::new(&pattern),
-            four: Blocks::new(&pattern),
-            two: Blocks::new(&pattern),
-            one: Blocks::new(&pattern),
-            ok: Vec::new(),
+        Self {
+            factors: Factors::new(&pattern),
             pattern,
         }
     }
@@ -120,15 +127,49 @@ impl<T: Scalar> StaticBlockLanes<T> {
     /// `σ`, each entry rounded once. A lane fails when a pivot of it is zero
     /// or not finite, or a factor is not finite ([`Self::ok`]).
     pub fn factor(&mut self, lanes: &[(&[T], T)]) {
-        self.factor_iter(lanes.len(), lanes.iter().copied());
+        self.factors
+            .factor_iter(&self.pattern, lanes.len(), lanes.iter().copied());
+    }
+
+    /// Per lane, whether its factorization succeeded.
+    pub fn ok(&self) -> &[bool] {
+        self.factors.ok()
+    }
+
+    /// Solves the systems of the lanes given, `b` holding for every lane of
+    /// the last factorization its right-hand side in leaf order, or `None`
+    /// for one that has left. A failed lane's result is unspecified.
+    pub fn solve(&mut self, b: &mut [Option<&mut [T]>]) {
+        assert_eq!(b.len(), self.ok().len());
+        self.factors
+            .solve_iter(&self.pattern, b.iter_mut().map(Option::as_deref_mut));
+    }
+}
+
+impl<T: Scalar> Factors<T> {
+    pub(crate) fn new(pattern: &StaticBlockPattern) -> Self {
+        Self {
+            sixteens: Blocks::new(pattern),
+            eight: Blocks::new(pattern),
+            four: Blocks::new(pattern),
+            two: Blocks::new(pattern),
+            one: Blocks::new(pattern),
+            ok: Vec::new(),
+        }
     }
 
     pub(crate) fn factor_iter<'a>(
         &mut self,
+        p: &StaticBlockPattern,
         n: usize,
         mut lanes: impl Iterator<Item = (&'a [T], T)>,
     ) {
-        let (p, ok) = (&*self.pattern, &mut self.ok);
+        // A smaller active set may need any of the remainder widths.
+        self.eight.reserve(p, n);
+        self.four.reserve(p, n);
+        self.two.reserve(p, n);
+        self.one.reserve(p, n);
+        let ok = &mut self.ok;
         ok.clear();
         self.sixteens.factor(p, n / 16 * 16, &mut lanes, ok);
         self.eight.factor(p, n & 8, &mut lanes, ok);
@@ -145,20 +186,15 @@ impl<T: Scalar> StaticBlockLanes<T> {
     }
 
     /// Per lane, whether its factorization succeeded.
-    pub fn ok(&self) -> &[bool] {
+    pub(crate) fn ok(&self) -> &[bool] {
         &self.ok
     }
 
-    /// Solves the systems of the lanes given, `b` holding for every lane of
-    /// the last factorization its right-hand side in leaf order, or `None`
-    /// for one that has left. A failed lane's result is unspecified.
-    pub fn solve(&mut self, b: &mut [Option<&mut [T]>]) {
-        assert_eq!(b.len(), self.ok.len());
-        self.solve_iter(b.iter_mut().map(Option::as_deref_mut));
-    }
-
-    pub(crate) fn solve_iter<'a>(&mut self, mut b: impl Iterator<Item = Option<&'a mut [T]>>) {
-        let p = &*self.pattern;
+    pub(crate) fn solve_iter<'a>(
+        &mut self,
+        p: &StaticBlockPattern,
+        mut b: impl Iterator<Item = Option<&'a mut [T]>>,
+    ) {
         self.sixteens.solve(p, &mut b);
         self.eight.solve(p, &mut b);
         self.four.solve(p, &mut b);

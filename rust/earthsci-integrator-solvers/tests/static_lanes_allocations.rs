@@ -54,6 +54,8 @@ fn a_later_batch_allocates_no_factors() {
         assert!(ok.len() == w.len() && ok.iter().all(|&ok| ok));
         CALLS.get() - before
     };
+    assert!(batch(&a[..16]) > 0);
+    assert_eq!(batch(&a[..15]), 0);
     assert!(
         batch(&a) > 0 && batch(&b) > 0,
         "the first makes the storage"

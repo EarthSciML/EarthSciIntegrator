@@ -27,9 +27,9 @@
 use crate::linalg::{LinearSolver, MatrixStorage};
 use crate::rosenbrock::{RosForm, RosWork, Rosenbrock};
 use crate::static_block::StaticBlockPattern;
-use crate::static_lanes::StaticBlockLanes;
+use crate::static_lanes::Factors;
 use crate::Scalar;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// The operations a lock-step Rosenbrock attempt needs from a backend,
 /// each over the lanes `lanes` (indices into the backend's batch,
@@ -60,14 +60,15 @@ pub trait RosLanes {
 /// The linear algebra of a batch whose lanes all solve one block each over the
 /// same `static_block_lu` pattern (spec/methods.md §4.2): every lane's
 /// factorization, and every lane's stage solve, as one pass over the pattern
-/// with the lanes innermost ([`StaticBlockLanes`]). Each lane's result is that
+/// with the lanes innermost ([`crate::static_lanes::StaticBlockLanes`]).
+/// Each lane's result is that
 /// of [`Rosenbrock::factor_formed`] and [`Rosenbrock::stage_solve`] bit for
 /// bit. Keep one from batch to batch: its buffers, one set for each pattern it
 /// has met, are used again.
 #[derive(Debug)]
 pub struct StaticLanes<T> {
     /// The factors' storage, by pattern.
-    lu: Vec<StaticBlockLanes<T>>,
+    lu: Vec<(Weak<StaticBlockPattern>, Factors<T>)>,
     /// The place in `lu` of the last factorization.
     at: usize,
     /// The lanes of the last factorization, ascending.
@@ -125,13 +126,18 @@ impl<T: Scalar> StaticLanes<T> {
             self.lanes.push(l);
         }
         let pattern = pattern?;
-        let met = |lu: &StaticBlockLanes<T>| Arc::ptr_eq(lu.pattern(), pattern);
-        self.at = self.lu.iter().position(met).unwrap_or_else(|| {
-            self.lu.push(StaticBlockLanes::new(pattern.clone()));
-            self.lu.len() - 1
-        });
-        let lu = &mut self.lu[self.at];
+        self.at = self
+            .lu
+            .iter()
+            .position(|(p, _)| p.as_ptr() == Arc::as_ptr(pattern))
+            .unwrap_or_else(|| {
+                self.lu
+                    .push((Arc::downgrade(pattern), Factors::new(pattern)));
+                self.lu.len() - 1
+            });
+        let (_, lu) = &mut self.lu[self.at];
         lu.factor_iter(
+            pattern,
             self.lanes.len(),
             works.map(|(_, w, h)| {
                 let (_, jac) = static_lane(w).expect("validated above");
@@ -146,7 +152,7 @@ impl<T: Scalar> StaticLanes<T> {
     /// Drops the storage of patterns that nothing else holds: those of runs
     /// that have ended.
     pub fn drop_ended(&mut self) {
-        self.lu.retain(|lu| Arc::strong_count(lu.pattern()) > 1);
+        self.lu.retain(|(p, _)| p.strong_count() != 0);
         self.serves = false;
     }
 
@@ -160,18 +166,24 @@ impl<T: Scalar> StaticLanes<T> {
         i: usize,
         works: impl Iterator<Item = (usize, &'w mut RosWork<T>, f64, bool)>,
     ) -> bool {
-        let (true, Some(lu)) = (self.serves, self.lu.get_mut(self.at)) else {
+        let (true, Some((pattern, lu))) = (self.serves, self.lu.get_mut(self.at)) else {
+            return false;
+        };
+        let Some(pattern) = pattern.upgrade() else {
             return false;
         };
         // By place in the factorization; a lane that has left has none.
         let mut works = works.peekable();
-        lu.solve_iter(self.lanes.iter().map(|l| {
-            let (_, w, h, has_ft) = works.next_if(|(index, ..)| index == l)?;
-            m.stage_rhs(w, i, h, has_ft);
-            // Solve directly in the destination stage.
-            w.k[i].copy_from_slice(&w.r);
-            Some(&mut w.k[i][..])
-        }));
+        lu.solve_iter(
+            &pattern,
+            self.lanes.iter().map(|l| {
+                let (_, w, h, has_ft) = works.next_if(|(index, ..)| index == l)?;
+                m.stage_rhs(w, i, h, has_ft);
+                // Solve directly in the destination stage.
+                w.k[i].copy_from_slice(&w.r);
+                Some(&mut w.k[i][..])
+            }),
+        );
         true
     }
 }
@@ -409,14 +421,18 @@ mod tests {
         let of = |w: &'_ [RosWork<f64>], lanes: &mut StaticLanes<f64>| {
             let works = w.iter().enumerate().map(|(l, w)| (l, w, 0.1));
             assert_eq!(lanes.factor(&m, works).unwrap(), vec![true; w.len()]);
-            lanes.lu[lanes.at].storage()
+            lanes.lu[lanes.at].1.storage()
         };
         let (first, other) = (of(&wa, &mut lanes), of(&wb, &mut lanes));
         assert_ne!(first, other);
         assert_eq!(of(&wa[..17], &mut lanes), first);
         assert_eq!(of(&wb, &mut lanes), other);
         assert_eq!(of(&wa, &mut lanes), first);
+        let mut second = StaticLanes::default();
+        of(&wa, &mut second);
         drop((a, wa));
+        second.drop_ended();
+        assert!(second.lu.is_empty());
         lanes.drop_ended();
         assert_eq!(lanes.lu.len(), 1);
         assert_eq!(of(&wb, &mut lanes), other);

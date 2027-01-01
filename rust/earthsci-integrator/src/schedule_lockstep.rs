@@ -182,7 +182,7 @@ pub(super) fn batch<'m, T: Scalar>(
         sets,
         batch.iter().map(|&g| groups[g].cells.as_ref()),
     );
-    let mut factors = KeptFactors::take();
+    let mut factors = KeptFactors::take(&sched.factors);
     let fail = |lane: &mut Lane, e: Error| {
         first_failed.fetch_min(lane.g, Ordering::Relaxed);
         lane.res = Some(Err(e));

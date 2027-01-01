@@ -1167,6 +1167,7 @@ pub struct Schedule<T: Scalar> {
     /// The residual outputs of the solves in groups, which work on the
     /// model state in place.
     solve_outputs: OutputPool<T>,
+    factors: crate::leaf::lanes::FactorPool<T>,
     /// While building a grouped subcycle's child at a group (D196): the
     /// group's DOFs, to which its leaves, solves and maps are restricted.
     restrict: Option<Arc<BTreeSet<usize>>>,
@@ -1235,6 +1236,7 @@ impl<T: Scalar> Schedule<T> {
             split_hold_first: Vec::new(),
             group_threads: std::sync::atomic::AtomicUsize::new(1),
             solve_outputs: OutputPool::default(),
+            factors: Default::default(),
             group_lanes: std::sync::atomic::AtomicUsize::new(DEFAULT_GROUP_LANES),
             group_pooled: std::sync::atomic::AtomicBool::new(false),
             group_nodes: std::sync::atomic::AtomicU8::new(NodeRounds::default() as u8),
