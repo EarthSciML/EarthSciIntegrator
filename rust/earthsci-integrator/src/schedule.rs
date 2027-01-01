@@ -2501,7 +2501,9 @@ fn build_leaf_at<T: Scalar>(
                         id,
                         has_w,
                     ),
-                    Ok(LinsolveKind::BlockLu { .. } | LinsolveKind::SparseBlockLu)
+                    Ok(LinsolveKind::BlockLu { .. }
+                        | LinsolveKind::SparseBlockLu
+                        | LinsolveKind::StaticBlockLu)
                 );
             let mut cell_err = None;
             if asks_block && !matches!(structure, Structure::BlockDiagonal { .. }) {
@@ -2530,6 +2532,20 @@ fn build_leaf_at<T: Scalar>(
                     }
                 })?
             };
+            // D246: static_block_lu factors blocks that all have one pattern,
+            // the cell innermost. Cell blocks of one shape are such blocks,
+            // where a DOF's place gives its cell.
+            if has_w && matches!(ls, LinsolveKind::StaticBlockLu) {
+                if let Some(layout) = cell_layout.take() {
+                    structure = same_blocks(&layout).ok_or_else(|| {
+                        Error::Config(format!(
+                            "leaf {id}: static_block_lu on cell_block storage needs every \
+                             state of the leaf to hold the cell axes as its first axes, and \
+                             every block the same elements (spec/methods.md §4.2)"
+                        ))
+                    })?;
+                }
+            }
             // D131: a banded W holds the couplings inside each column only,
             // so every operator it differentiates is pointwise or column.
             if matches!(ls, LinsolveKind::Banded) {
@@ -3956,7 +3972,7 @@ fn linsolve(
             "leaf {id}: sparse_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
         (LinsolveKind::StaticBlockLu, false) if has_w => Err(Error::Config(format!(
-            "leaf {id}: static_block_lu needs a block_diagonal leaf (operator-interface.md §8.3, D246)"
+            "leaf {id}: static_block_lu needs block_diagonal or cell_block storage (operator-interface.md §8.3)"
         ))),
         _ => Ok(kind),
     }
@@ -3965,8 +3981,19 @@ fn linsolve(
 type StaticBlockPatterns =
     BTreeMap<(usize, Vec<usize>, BTreeSet<(usize, usize)>), Arc<StaticBlockPattern>>;
 
-/// `static_block_lu`'s symbolic factorization of a `block_diagonal` leaf
-/// over `dofs` (`ncells` blocks of `n` variables) whose Jacobian the
+/// The blocks of `layout` as `block_diagonal` storage of their elements: DOF
+/// `i` of the leaf in block `i % ncells`. `None` when they are not laid out so.
+fn same_blocks(layout: &CellBlockLayout) -> Option<Structure> {
+    let blocks = layout.blocks();
+    let (ncells, n) = (blocks.len(), blocks.first()?.len());
+    let strided = |(c, b): (usize, &Vec<usize>)| {
+        b.len() == n && b.iter().enumerate().all(|(k, &i)| i == k * ncells + c)
+    };
+    (blocks.iter().enumerate().all(strided)).then_some(Structure::BlockDiagonal { ncells, n })
+}
+
+/// `static_block_lu`'s symbolic factorization of a leaf over `dofs` of
+/// `ncells` blocks of `n` variables or elements each, whose Jacobian the
 /// operators `ops` form (D246, spec/methods.md §4.2): the entries of a
 /// cell's block that their Jacobians can fill, eliminated in the order the
 /// plan records for their `structure.block`. Every operator must record
@@ -3989,8 +4016,8 @@ fn static_block_pattern<T: Scalar>(
             .and_then(|p| p.static_block(dofs, ncells))
         else {
             return Err(Error::Config(format!(
-                "leaf {id}: static_block_lu needs every operator it factors to record a \
-                 block_diagonal elimination order (structure.block), and operator {} does not \
+                "leaf {id}: static_block_lu needs every operator it factors to record an \
+                 elimination order (structure.block), and operator {} does not \
                  (spec/methods.md §4.2, D246)",
                 o.name()
             )));

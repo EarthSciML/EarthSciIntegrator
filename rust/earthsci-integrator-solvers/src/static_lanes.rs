@@ -11,7 +11,7 @@
 //!
 //! [`StaticBlockLu`]: crate::static_block::StaticBlockLu
 
-use crate::static_block::StaticBlockPattern;
+use crate::static_block::{StaticBlockLu, StaticBlockPattern};
 use crate::Scalar;
 use std::sync::Arc;
 
@@ -68,6 +68,12 @@ impl<T: Scalar, const W: usize> Blocks<T, W> {
             }
             ok.extend(pattern.factor_block(lu));
         }
+    }
+
+    /// The factors of the block's lane `i` in slot order.
+    fn lane(&self, len: usize, i: usize, out: &mut [T]) {
+        let lu = &self.lu[i / W * len..][..len];
+        out.iter_mut().zip(lu).for_each(|(o, v)| *o = v[i % W]);
     }
 
     fn solve<'a>(
@@ -137,6 +143,24 @@ impl<T: Scalar> StaticBlockLanes<T> {
         self.one.factor(p, n & 1, &mut lanes, ok);
     }
 
+    /// Copies lane `i`'s factors of the last factorization into `out`, over the
+    /// same pattern: what `out` would hold had it factored the lane itself.
+    pub fn lane_into(&self, i: usize, out: &mut StaticBlockLu<T>) {
+        let (n, len) = (self.ok.len(), self.pattern.len());
+        let lu = out.set_factors(self.ok[i]);
+        assert_eq!(lu.len(), len, "one block over the same pattern");
+        // The lanes lie in order in sixteens, then an eight, a four, a two
+        // and a one, each present when the count has that bit.
+        let after = |w: usize| i - n / (2 * w) * (2 * w);
+        match i {
+            _ if i < n / 16 * 16 => self.sixteens.lane(len, i, lu),
+            _ if i < n / 8 * 8 => self.eight.lane(len, after(8), lu),
+            _ if i < n / 4 * 4 => self.four.lane(len, after(4), lu),
+            _ if i < n / 2 * 2 => self.two.lane(len, after(2), lu),
+            _ => self.one.lane(len, 0, lu),
+        }
+    }
+
     /// Per lane, whether its factorization succeeded.
     pub fn ok(&self) -> &[bool] {
         &self.ok
@@ -163,7 +187,6 @@ impl<T: Scalar> StaticBlockLanes<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::static_block::StaticBlockLu;
 
     /// Any number of lanes gives each lane the bits it has alone, and a lane
     /// with a zero pivot or an infinite entry fails alone.
@@ -233,6 +256,8 @@ mod tests {
                     };
                 }
                 let mut one = StaticBlockLu::<f64>::new(1, p.clone());
+                let mut own = one.clone();
+                w.lane_into(l, &mut own);
                 assert_eq!(one.factor(&a), l != 3 && l != 5, "lane {l}");
                 assert_eq!(w.ok()[l], l != 3 && l != 5, "lane {l} of {lanes}");
                 if l == 6 {
@@ -240,6 +265,9 @@ mod tests {
                 } else if w.ok()[l] {
                     let mut x: Vec<f64> = (0..n).map(|i| rhs(l, i)).collect();
                     one.solve(&mut x);
+                    let mut y: Vec<f64> = (0..n).map(|i| rhs(l, i)).collect();
+                    own.solve(&mut y);
+                    assert!(x == y, "lane {l}'s own factors");
                     for i in 0..n {
                         assert_eq!(b[l][i].to_bits(), x[i].to_bits(), "{l} of {lanes}");
                     }

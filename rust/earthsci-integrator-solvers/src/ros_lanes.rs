@@ -140,6 +140,14 @@ impl<T: Scalar> StaticLanes<T> {
         Some(lu.ok())
     }
 
+    /// Copies the factors of the `i`-th lane of the last
+    /// [`StaticLanes::factor`], which served it, into its own workspace.
+    pub fn give(&self, i: usize, w: &mut RosWork<T>) {
+        if let (Some(lu), LinearSolver::StaticBlock(own)) = (&self.lu, &mut w.lu) {
+            lu.lane_into(i, own);
+        }
+    }
+
     /// The lanes' next factorizations are their own.
     pub fn leave(&mut self) {
         self.serves = false;

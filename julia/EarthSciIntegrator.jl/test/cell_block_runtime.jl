@@ -486,6 +486,48 @@ _largest_relative_difference(a, b) = maximum(
 end
 
 
+# The same factorization on `cell_block` storage whose blocks all hold the same
+# elements, in the order the plan records for them: to roundoff of dense_lu.
+@testset "static_block_lu over cell blocks: $fixture $case" for (fixture, case, ref) in (
+        ("cell_block_leaf", "rodas4", "rodas4_dense"),
+        ("cell_block_leaf", "trbdf2_nopivot", "trbdf2_dense"),
+        ("cell_block_wide", "rodas4", "rodas4_dense"),
+    )
+    run = _cell_block_run(case; fixture, solver = "static_block_lu")
+    dense = _cell_block_run(ref; fixture)
+    @test run.retcode == dense.retcode == "Success"
+    leaf = only(_cb_leaves(run.root))
+    @test leaf.linsolve.kind === :static_block_lu
+    @test CB.structure(leaf.ops) == CB.BlockDiagonalStructure(3, leaf.linsolve.pattern.n)
+    @test length(run.outputs) == length(dense.outputs)
+    @test run.outputs[end][2] != run.outputs[1][2]
+    @test run.outputs[end][2] ≈ dense.outputs[end][2] rtol = 1.0e-12
+end
+
+# A state that holds the cell axis after another one has its cells apart.
+@testset "static_block_lu refuses cells that are not innermost" begin
+    swap!(x) = nothing
+    function swap!(x::AbstractVector)
+        x == ["r", "l", "b"] && return (x[2], x[3] = "b", "l")
+        x == ["l", "b"] && return (x[1], x[2] = "b", "l")
+        return foreach(swap!, x)
+    end
+    swap!(x::AbstractDict) = foreach(swap!, values(x))
+    function configure!(model, config)
+        cond = model["models"]["Cond"]
+        cond["variables"]["r"]["shape"] = ["bin", "lev"]
+        return swap!(cond["equations"])
+    end
+    err = try
+        _cell_block_run("rodas4"; solver = "static_block_lu", configure!)
+        nothing
+    catch e
+        e
+    end
+    @test err isa CB.ConfigError
+    @test occursin("cell axes as its first axes", err.msg)
+end
+
 @testset "static_block_lu Theta endpoint" begin
     for theta in (0.0, 0.5)
         statik = _network_run("static_block_lu"; theta, n = 2)

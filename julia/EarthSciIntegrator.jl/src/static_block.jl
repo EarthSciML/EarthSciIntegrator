@@ -297,7 +297,7 @@ lu_solve_transpose(F::StaticBlockLU, b::AbstractVector) =
 """
     static_block_pattern(jac_ops, st::BlockDiagonalStructure, id, patterns) -> StaticBlockPattern
 
-`static_block_lu`'s symbolic factorization of a `block_diagonal` leaf whose
+`static_block_lu`'s symbolic factorization of a leaf of equal blocks whose
 Jacobian the bound planned operators `jac_ops` form (D246): the entries of a
 cell's block that their Jacobians can fill, eliminated in the order the plan
 records for their `structure.block`. Every operator must record one, and each,
@@ -311,13 +311,11 @@ function static_block_pattern(jac_ops, st::BlockDiagonalStructure, id, patterns)
     edges = Set{Tuple{Int, Int}}()
     for o in jac_ops
         (o isa LeafOperator && !isempty(o.op.block_order)) || throw(
-            ConfigError("leaf $id: static_block_lu needs every operator it factors to record a block_diagonal elimination order (structure.block), and operator $(opname(o)) does not (spec/methods.md §4.2, D246)")
+            ConfigError("leaf $id: static_block_lu needs every operator it factors to record an elimination order (structure.block), and operator $(opname(o)) does not (spec/methods.md §4.2, D246)")
         )
-        L, dofs = o.op.layout, o.leaf.dofs
+        dofs = o.leaf.dofs
         oo = Int[]
-        for x in o.op.block_order
-            haskey(L.offset, x) || continue
-            range = _var_dofs(L, x)
+        for range in _element_dofs(o.op)
             k = searchsortedfirst(dofs, first(range))
             k <= length(dofs) && dofs[k] <= last(range) || continue
             push!(oo, (k - 1) ÷ nc)

@@ -1042,24 +1042,35 @@ impl<T: Scalar, S> RosLanes for HostLanes<'_, '_, T, S> {
         }
     }
     fn factor(&mut self, ls: &[usize]) -> Vec<bool> {
-        // A pair's runs hand factors on, which are a lane's own.
-        let own = ls.iter().any(|&l| self.lane(l).role.is_some());
-        if !own {
-            let m = self.lane(ls[0]).m;
-            let works = ls.iter().map(|&l| {
-                let lane = self.lanes[l].as_ref().expect("an active lane");
-                (l, lane.ros_ref(), lane.cur().h)
-            });
-            if let Some(ok) = self.factors.factor(m, works) {
-                let ok = ok.to_vec();
-                for &l in ls {
-                    self.lane(l).count_factorization();
-                    self.within(l, |lane| lane.keep_start_jacobian());
+        // The second run of a trial's pair has the factors of the first's.
+        let lanes = &*self.lanes;
+        let lane = |l: usize| lanes[l].as_ref().expect("an active lane");
+        let forming = || (ls.iter().copied()).filter(|&l| lane(l).matrix != Matrix::Factors);
+        let works = forming().map(|l| (l, lane(l).ros_ref(), lane(l).cur().h));
+        let m = lane(ls[0]).m;
+        if let Some(ok) = self.factors.factor(m, works) {
+            let mut ok = ok.to_vec();
+            let formed: Vec<usize> = forming().collect();
+            // Lanes that solve with factors of their own solve apart, and the
+            // first run of a pair hands its factors on.
+            let apart = formed.len() < ls.len();
+            for (i, &l) in formed.iter().enumerate() {
+                let lane = self.lanes[l].as_mut().expect("an active lane");
+                if apart || matches!(lane.role, Some((TrialRole::First(_), _))) {
+                    self.factors.give(i, lane.ros());
                 }
-                return ok;
+                lane.count_factorization();
+                self.within(l, |lane| lane.keep_start_jacobian());
             }
-        } else {
-            self.factors.leave();
+            if apart {
+                self.factors.leave();
+                let mut of = formed.iter().zip(&ok).peekable();
+                let all = ls
+                    .iter()
+                    .map(|&l| of.next_if(|f| *f.0 == l).is_none_or(|f| *f.1));
+                ok = all.collect();
+            }
+            return ok;
         }
         ls.iter()
             .map(|&l| self.within(l, LaneLeaf::factor))
