@@ -1062,11 +1062,6 @@ _NOT_SUPPORTED: tuple[
     (CoupledNode, GMRES_OF_COUPLED, lambda node, _: solved_by_gmres(node)),
     (
         SubcycleNode,
-        "a subcycle with tolerance.locate",
-        lambda node, _: node.tolerance is not None and bool(node.tolerance.locate),
-    ),
-    (
-        SubcycleNode,
         "a subcycle with tolerance.reuse_jacobian 'trial'",
         lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
     ),

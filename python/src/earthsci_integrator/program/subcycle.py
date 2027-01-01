@@ -20,6 +20,7 @@ from .context import BuildContext
 from .doubling import StepDoubling
 from .kept_jacobians import KeptJacobians, hand_on
 from .limits import StepLimits
+from .locating import Begin, Locating
 from .split_rules import observeds_of
 from .status import ReturnCode
 
@@ -65,6 +66,9 @@ def _with_table_substeps(
 ) -> NodeFunction:
     """Return the function of a `subcycle` node whose substeps the host has."""
     tolerance = node.tolerance
+    if tolerance is not None and tolerance.locate:
+        # The run held the regimes at each trial's start, which a tape does not have.
+        raise UnsupportedError("the replay of a subcycle with tolerance.locate", node.id)
     earlier = False
     for leaf in walk(node.child) if tolerance is not None and tolerance.hold else ():
         if isinstance(leaf, StepOptions) and {"leaf", "node"} & set(leaf.bind_dt.values()):
@@ -145,6 +149,8 @@ class Substeps(NamedTuple):
     """int32"""
     proposal: jax.Array | float = jnp.nan
     """f64: the size that the last pair of halves proposes for the next, NaN before the first."""
+    begin: Begin | None = None
+    """What the next starts from in a node that locates regime switches."""
 
 
 def run_substeps(
@@ -179,7 +185,7 @@ def _with_limited_substeps(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
         def substep(state: Substeps) -> Substeps:
-            carry, t, taken, _ = state
+            carry, t, taken, *_ = state
             carry, passed = staged.lead(carry, local, t, inputs)
             carry, passed, handed = staged.before_limits(carry, passed, t, inputs)
             carry, end = limits.next_end(carry, t, interval.t1, inputs, handed)
@@ -200,14 +206,16 @@ def _with_doubled_substeps(
     limits = StepLimits.of(node.limits, node.resolution, node.id, context)
     doubling = StepDoubling.of(node, context, staged, limits)
     assert node.tolerance is not None
+    locating = Locating.of(node, doubling) if node.tolerance.locate else None
     first = node.tolerance.first_step
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
         def pair(state: Substeps) -> Substeps:
-            carry, t, taken, proposal = state
-            carry, passed = staged.lead(carry, local, t, inputs)
+            carry, t, taken, proposal, begin = state
+            if locating is None:
+                carry, passed = staged.lead(carry, local, t, inputs)
             # Every run of a trial starts with those of the trial's start.
             carry = hand_on(carry)
             carry, least, _ = limits.smallest(carry, t, inputs, {})
@@ -218,16 +226,37 @@ def _with_doubled_substeps(
                 lambda carry: (carry, jnp.asarray(proposal)),
                 carry,
             )
-            made = doubling.accepted_pair(
-                carry, size, local, passed, t, most, interval, inputs, MOST_SUBSTEPS - taken
-            )
+            is_first = taken == 0
+            size = jnp.where(is_first, doubling.usable_first_size(size, t, most), size)
+            left = MOST_SUBSTEPS - taken
+            if locating is None:
+                made = doubling.accepted_pair(
+                    carry, size, local, passed, t, most, interval, inputs, left
+                )
+            else:
+                assert begin is not None
+                made, begin = locating.accepted_pair(
+                    carry,
+                    size,
+                    local,
+                    begin,
+                    t,
+                    most,
+                    interval,
+                    inputs,
+                    left,
+                    is_first=is_first,
+                )
             reached = jnp.where(made.accepted, made.end, t)
             # After a rejection they are those of the start again.
             after = hand_on(made.carry)
-            return Substeps(after, reached, taken + made.trials, made.proposal)
+            return Substeps(after, reached, taken + made.trials, made.proposal, begin)
 
         proposal = jnp.float64(jnp.nan if first is None else first)
-        start = Substeps(carry, interval.t0, jnp.int32(0), proposal)
+        begin = None
+        if locating is not None:
+            carry, begin = locating.begin(carry, local, interval.t0, inputs)
+        start = Substeps(carry, interval.t0, jnp.int32(0), proposal, begin)
         return run_substeps(pair, start, interval.t1, limits), local
 
     return advance

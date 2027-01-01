@@ -8,6 +8,9 @@ macro step.
 
 from dataclasses import dataclass
 
+import jax
+
+from ..kernels.algebraic import KeptRows
 from ..schedule import Newton, ScheduleNode, SolveNode, SubcycleNode, children
 from .carry import Carry, KeptJacobian
 from .context import BuildContext
@@ -44,6 +47,21 @@ def hand_on(carry: Carry) -> Carry:
     return carry._replace(
         jacobians={
             name: KeptJacobian(kept.latest, kept.latest) for name, kept in carry.jacobians.items()
+        }
+    )
+
+
+def given_up(carry: Carry, which: jax.Array) -> Carry:
+    """Return the carry in which each solve forms its own Jacobian again, if `which` holds: the
+    regime has switched, and the equations with it."""
+
+    def own(kept: KeptRows) -> KeptRows:
+        return kept._replace(has=kept.has & ~which)
+
+    return carry._replace(
+        jacobians={
+            name: KeptJacobian(own(kept.start), own(kept.latest))
+            for name, kept in carry.jacobians.items()
         }
     )
 
