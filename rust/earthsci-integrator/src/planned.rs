@@ -1837,7 +1837,7 @@ impl Invariant {
             return *b;
         }
         let progs = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-        let b = progs.iter().all(|p| p.cell_program(sets, 1).is_some());
+        let b = progs.iter().all(|p| p.cell_program(sets, 1).is_ok());
         by.push((sets.to_vec(), b));
         b
     }
@@ -2506,7 +2506,7 @@ pub(crate) struct Document {
     /// The lifted values it reads that follow the state (§7.8).
     following: Option<FollowingSlots>,
     /// Its evaluations at cells, by cell sets, built on first use inside a
-    /// [`CellScope`] (D196); `None` for sets it has no cell program over.
+    /// [`CellScope`] (D196), or why it has none.
     at_cells: ScopePrograms,
     /// Its lane programs over cell sets for the relaxation's evaluations in
     /// node rounds (D252), by sets, shared by every group's solve: built on
@@ -2542,9 +2542,9 @@ type Scope = (Arc<[String]>, Arc<[i32]>);
 /// A resolved cell program and the cells it will evaluate.
 type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
 
-/// A document's evaluations at cells, by cell sets; `None` for sets it has
-/// no cell program over.
-type ScopePrograms = Mutex<Vec<(Arc<[String]>, Option<Arc<ScopeCells>>)>>;
+/// A document's evaluations at cells, by cell sets; for sets it has no cell
+/// program over, why.
+type ScopePrograms = Mutex<Vec<(Arc<[String]>, Result<Arc<ScopeCells>, Arc<str>>)>>;
 type CellsTogether = (CellProgram, Mutex<Vec<CellScratch>>);
 type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 
@@ -2701,8 +2701,8 @@ fn cell_programs(prog: &RhsProgram, cell_sets: &[Vec<String>]) -> BuiltCells {
     cell_sets
         .iter()
         .filter_map(|sets| {
-            p.cell_program(sets, SCOPE_CELL_CAPACITY)
-                .map(|cp| (sets.clone(), cp))
+            let cp = p.cell_program(sets, SCOPE_CELL_CAPACITY).ok()?;
+            Some((sets.clone(), cp))
         })
         .collect()
 }
@@ -3384,6 +3384,20 @@ impl Document {
 
     /// The document's cell program over `sets`, built once.
     fn cells_over(&self, sets: &[String]) -> Option<Arc<ScopeCells>> {
+        self.cells_or_why(sets).ok()
+    }
+
+    /// Why an evaluation over the whole domain here is not at the cells of
+    /// the current [`CellScope`]; `None` outside one (spec/profile.md §3.5).
+    fn whole_in_group(&self) -> Option<Arc<str>> {
+        let (sets, _) = cell_scope()?;
+        let beyond = || Arc::from(crate::profile::BEYOND_THE_GROUP);
+        Some(self.cells_or_why(&sets).err().unwrap_or_else(beyond))
+    }
+
+    /// [`Self::cells_over`], or why the document has none, which the plan's
+    /// record keeps ([`PassTally::whole_in_groups`]).
+    fn cells_or_why(&self, sets: &[String]) -> Result<Arc<ScopeCells>, Arc<str>> {
         let mut built = self.at_cells.lock().expect("cell programs");
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
             return c.clone();
@@ -3392,7 +3406,12 @@ impl Document {
         let c = self
             .prog
             .cell_program(&sets, SCOPE_CELL_CAPACITY)
-            .map(|cp| ScopeCells::new(cp, Arc::clone(&sets)));
+            .map(|cp| ScopeCells::new(cp, Arc::clone(&sets)))
+            .map_err(Arc::<str>::from);
+        if let Err(why) = &c {
+            let whole = &self.timeline.whole_in_groups;
+            whole.push(&self.label, &sets, why);
+        }
         built.push((sets, c.clone()));
         c
     }
@@ -3405,7 +3424,7 @@ impl Document {
             if built.iter().all(|(s, _)| s[..] != sets[..]) {
                 let sets: Arc<[String]> = Arc::from(sets);
                 let c = ScopeCells::new(cp, Arc::clone(&sets));
-                built.push((sets, Some(c)));
+                built.push((sets, Ok(c)));
             }
         }
     }
@@ -3515,7 +3534,10 @@ impl Document {
         }
         let several = (cells.len() > sc.sets.len()).then(|| {
             let build = || {
-                let cp = self.prog.cell_program(&sc.sets, SCOPE_CELLS_TOGETHER)?;
+                let cp = self
+                    .prog
+                    .cell_program(&sc.sets, SCOPE_CELLS_TOGETHER)
+                    .ok()?;
                 Some((cp, Mutex::default()))
             };
             sc.several.get_or_init(build).as_ref()
@@ -3608,7 +3630,8 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        crate::profile::document(&self.label, crate::profile::At::Domain, 0, || {
+        let whole = || self.whole_in_group();
+        crate::profile::whole_document(&self.label, whole, || {
             let fs = self.inputs(Some(u), p, t)?;
             let mut keep = Vec::new();
             self.handed.values(false, &mut keep)?;
@@ -3663,14 +3686,14 @@ impl Document {
         if !crate::profile::enabled() || crate::lanes::round_collecting() {
             return self.eval_with_scope_inner(u, p, t, scoped, g);
         }
-        let (at, served) = match &scoped {
-            Some((sc, cells)) => (
-                crate::profile::At::Cells,
-                cells.len() / sc.sets.len().max(1),
-            ),
-            None => (crate::profile::At::Domain, 0),
+        let Some((sc, cells)) = &scoped else {
+            let whole = || self.whole_in_group();
+            return crate::profile::whole_document(&self.label, whole, || {
+                self.eval_with_scope_inner(u, p, t, None, g)
+            });
         };
-        crate::profile::document(&self.label, at, served, || {
+        let served = cells.len() / sc.sets.len().max(1);
+        crate::profile::document(&self.label, crate::profile::At::Cells, served, || {
             self.eval_with_scope_inner(u, p, t, scoped, g)
         })
     }
@@ -8741,6 +8764,7 @@ fn load_plan_impl<T: Scalar>(
         timeline.name_array_inputs(names.clone(), declared.clone());
         timeline.check_array_inputs(names)?;
     }
+    let whole_in_groups = timeline.whole_in_groups.clone();
     let plan = LoadedPlan {
         problem,
         run_config,
@@ -8748,7 +8772,7 @@ fn load_plan_impl<T: Scalar>(
         state_dofs,
         timeline,
         initial,
-        passes: files.builds.tally(),
+        passes: files.builds.tally().with_whole_in_groups(whole_in_groups),
     };
     Ok(LoadedSide { plan, crossings })
 }
@@ -9744,7 +9768,7 @@ impl Document {
             return c.clone();
         }
         let c = self.plain_copy().and_then(|doc| {
-            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
+            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY).ok()?;
             #[cfg(test)]
             RELAX_CELL_BUILDS.with(|count| count.set(count.get() + 1));
             Some(Arc::new(DocCells {
@@ -12869,7 +12893,7 @@ mod tests {
         }
         // If a shifted document cannot use a cell program, it may still
         // read shifts at other cells, so keep monitoring every surface.
-        shifted.at_cells.lock().unwrap()[0].1 = None;
+        shifted.at_cells.lock().unwrap()[0].1 = Err("none here".into());
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
         assert!(sw.scoped_cells().is_none());
     }
@@ -13097,7 +13121,7 @@ mod tests {
         assert!(matches!(jac.held, Some((_, HeldBinding::State(_)))));
         let cells = {
             let built = jac.at_cells.lock().unwrap();
-            let [(sets, Some(cells))] = built.as_slice() else {
+            let [(sets, Ok(cells))] = built.as_slice() else {
                 panic!("expected a prebuilt Jacobian cell program");
             };
             assert_eq!(sets.as_ref(), ["x"]);
