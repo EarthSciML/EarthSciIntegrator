@@ -97,12 +97,15 @@ fn threads_that_end_with_a_call_leave_the_storage() {
 fn the_first_batch_makes_storage_for_all_at_once() {
     let workers = 4;
     let run = Run::new(workers, 16);
-    // One worker alone took every batch of the first call.
-    assert!(run.batch(16, || ()) > 0);
+    // One worker alone took every batch of the first step, and none was as
+    // large as the scheduler allows.
+    assert!(run.batch(3, || ()) > 0);
+    assert_eq!(run.batch(2, || ()), 0);
+    // In a later step every worker has the largest batch at the same time.
     let all = Barrier::new(workers);
     std::thread::scope(|s| {
         let batch = || {
-            run.batch(15, || {
+            run.batch(16, || {
                 all.wait();
             })
         };
