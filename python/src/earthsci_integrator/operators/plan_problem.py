@@ -770,7 +770,6 @@ def _kept(values: Sampler, size: int, t0: float) -> KeptObserveds:
     """Return the kept observeds of a plan. Their document reads the parameters alone, so it is
     evaluated at a state of zeros."""
 
-    @jax.jit
     def evaluate(p: jax.Array) -> tuple[Forcing, DocumentFault]:
         made = values(jnp.zeros(size), p, jnp.float64(t0), ())
         return tuple(made.values.values()), made.fault

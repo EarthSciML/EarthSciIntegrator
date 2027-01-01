@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -11,6 +12,7 @@ from earthsci_integrator import ConfigError, Spans, gradient, replay, run
 from earthsci_integrator.conformance import runner
 from earthsci_integrator.conformance.cases import Suite, load_cases
 from earthsci_integrator.conformance.checks import check_case, rounding_of
+from earthsci_integrator.operators.interface import KeptObserveds, no_document_fault
 from earthsci_integrator.program.segment import compiler_options
 from exact_operators import cell_problem
 from hand_built import leaf
@@ -42,9 +44,9 @@ def _unknowns():
     return differentiating(spec_of(problem, coupled("TRBDF2"), (0.0, 1.0), 0.25), "y", "final")
 
 
-@pytest.mark.parametrize("rounding", ROUNDINGS)
-@pytest.mark.parametrize("made", [lambda: one_leaf("BS3", "final"), _unknowns], ids=["a leaf", "unknowns"])
-def test_every_program_of_a_run_is_compiled_with_it(monkeypatch, made, rounding):
+@pytest.fixture
+def asked(monkeypatch):
+    """What the compiler is told for each program that the test has compiled."""
     asked = []
     original = jax.stages.Lowered.compile
 
@@ -53,6 +55,14 @@ def test_every_program_of_a_run_is_compiled_with_it(monkeypatch, made, rounding)
         return original(self, compiler_options)
 
     monkeypatch.setattr(jax.stages.Lowered, "compile", compiled)
+    return asked
+
+
+@pytest.mark.parametrize("rounding", ROUNDINGS)
+@pytest.mark.parametrize(
+    "made", [lambda: one_leaf("BS3", "final"), _unknowns], ids=["a leaf", "unknowns"]
+)
+def test_every_program_of_a_run_is_compiled_with_it(asked, made, rounding):
     spec = made()
     spec = replace(spec, options=replace(spec.options, history=True, rounding=rounding))
     result = run(spec)
@@ -65,6 +75,16 @@ def test_every_program_of_a_run_is_compiled_with_it(monkeypatch, made, rounding)
     wanted = compiler_options(jax.default_backend(), rounding)
     assert all(options == wanted for options in asked)
     assert (result.rounding, result.device) == (rounding, jax.default_backend())
+
+
+@pytest.mark.parametrize("rounding", ROUNDINGS)
+def test_the_kept_observeds_are_compiled_with_it(asked, rounding):
+    spec = one_leaf("BS3", "final")
+    kept = KeptObserveds({"k": 2}, lambda p: (((p[0] * jnp.arange(2.0)),), no_document_fault()))
+    options = replace(spec.options, rounding=rounding)
+    run(replace(spec, problem=replace(spec.problem, kept=kept), options=options))
+    # Their program and that of the macro steps.
+    assert asked == [compiler_options(jax.default_backend(), rounding)] * 2
 
 
 def test_what_the_compiler_is_told():

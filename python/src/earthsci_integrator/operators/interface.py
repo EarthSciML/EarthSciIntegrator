@@ -801,7 +801,7 @@ class KeptObserveds:
     sizes: Mapping[str, int]
     """The observeds, in the order of their buffers, and the elements of each."""
     evaluate: Callable[[jax.Array], tuple[Forcing, DocumentFault]]
-    """The compiled program that computes the buffers, column-major, from the parameters."""
+    """Computes the buffers, column-major, from the parameters. The run compiles it."""
 
 
 class MapProducts(NamedTuple):
