@@ -240,15 +240,23 @@ The bounds of `info` at the parameter vector `p` and the frozen observeds'
 values `obs`: `(l, u)` with `-Inf`/`Inf` for an unbounded side.
 """
 function bound_values(info::AlgebraicInfo, p, obs = Dict{String, Vector{Float64}}())
-    function val(b, inf)
-        b === nothing && return inf
-        b[1] === :const && return Float64(b[2])
-        b[1] === :param && return Float64(p[b[2]])
-        b[1] === :stored && return b[2].values[b[3]]
-        v = obs[b[2]]
-        return length(v) == 1 ? v[1] : v[b[3]]
+    return Float64[_bound_value(b, p, obs, -Inf) for b in info.lower], Float64[_bound_value(b, p, obs, Inf) for b in info.upper]
+end
+
+# One bound from its source; the sources of a vector differ in type, so each
+# kind is narrowed before it is read.
+function _bound_value(b, p, obs, inf::Float64)::Float64
+    b === nothing && return inf
+    if b isa Tuple{Symbol, Float64}
+        return b[2]
+    elseif b isa Tuple{Symbol, Int}
+        return b[1] === :param ? p[b[2]] : b[2]
+    elseif b isa Tuple{Symbol, StoredArray, Int}
+        return b[2].values[b[3]]
     end
-    return Float64[val(b, -Inf) for b in info.lower], Float64[val(b, Inf) for b in info.upper]
+    name, e = b[2]::String, b[3]::Int
+    v = obs[name]
+    return length(v) == 1 ? v[1] : v[e]
 end
 
 """
@@ -692,13 +700,15 @@ _written_rows(op::PlannedOperator) = op.writes
 _written_rows(o::LeafOperator) = o.writes
 _written_rows(op) = nothing
 
-function _owned_residual_at(ops, dofs, u, z, p, t)
+function _residual_out(n)
     tls = task_local_storage()
     out = get(tls, _RESIDUAL_OUT, nothing)::Union{Nothing, Vector{Float64}}
-    if out === nothing || length(out) != length(u)
-        out = zeros(length(u))
-        tls[_RESIDUAL_OUT] = out
-    end
+    out !== nothing && length(out) == n && return out
+    return tls[_RESIDUAL_OUT] = zeros(n)
+end
+
+function _owned_residual_at(ops, dofs, u, z, p, t)
+    out = _residual_out(length(u))
     try
         with_z(u, dofs, z) do x
             for op in ops
@@ -730,9 +740,9 @@ is the elements of the frozen observeds an evaluation takes
 ([`TakenElements`](@ref)), `nothing` for all of them.
 """
 mutable struct SolveEvals
-    z::Any
-    g::Any
-    vals::Any
+    z::Union{Nothing, Vector{Float64}}
+    g::Union{Nothing, Vector{Float64}}
+    vals::Any                        # its element type follows the frozen documents
     take::Union{Nothing, TakenElements}
 end
 SolveEvals(take = nothing) = SolveEvals(nothing, nothing, nothing, take)
@@ -975,25 +985,30 @@ blocks whose unknowns differ from the invocation's last evaluation; the other
 blocks keep its values (D256, D245).
 """
 function eval_block_residual!(E::SolveEvals, bc::BlockCells, blocks, ops, dofs, u, z, p, t)
-    if E.z === nothing || E.g === nothing
-        g, sel = zeros(length(z)), collect(eachindex(blocks))
-    else
-        last = E.z
-        g = copy(E.g)
-        sel = Int[b for (b, P) in enumerate(blocks) if any(i -> !isequal(last[i], z[i]), P)]
-    end
+    lastz, lastg = E.z, E.g
+    known = lastz !== nothing && lastg !== nothing
+    g = known ? copy(lastg) : zeros(length(z))
+    sel = known ? _changed_blocks(blocks, lastz, z) : collect(eachindex(blocks))
     isempty(sel) && return g
     op = only(ops)::PlannedOperator
     perm = op.rhs.perm
     with_z(u, dofs, z) do x
         _evaluate_blocks(bc, op, 1, sel, x, p, t) do du
-            for b in sel, i in blocks[b]
-                g[i] = 0.0 + du[perm[dofs[i]]]
-            end
+            _block_residuals!(g, du, blocks, sel, perm, dofs)
         end
     end
     _evals_keep!(E, z, copy(g), nothing)
     return g
+end
+
+_changed_blocks(blocks, last, z) =
+    Int[b for (b, P) in enumerate(blocks) if any(i -> !isequal(last[i], z[i]), P)]
+
+function _block_residuals!(g, du, blocks, sel, perm, dofs)
+    for b in sel, i in blocks[b]
+        g[i] = 0.0 + du[perm[dofs[i]]]
+    end
+    return nothing
 end
 
 """The entries of [`residual_jacobian`](@ref) in the rows of the blocks `sel`, evaluated at their cells only (D256)."""
@@ -1462,6 +1477,20 @@ _proj(z, l, h) = Float64[_mid(l[i], z[i], h[i]) for i in eachindex(z)]
 _R(z, G, l, h) = Float64[z[i] - _mid(l[i], z[i] + G[i], h[i]) for i in eachindex(z)]
 _ninf(v) = isempty(v) ? 0.0 : maximum(abs, v)
 
+# The loops of an attempt over the unknowns. The attempt assigns its iterate
+# and residual again at every iteration, and Julia keeps such a variable in an
+# untyped box once an inner function or a comprehension captures it, so they
+# are passed as arguments here.
+_scaled_residual(g::Vector{Float64}, d::Vector{Float64}) = g .* d
+_trial_iterate(len, z, s, on, grp, l, h) =
+    Float64[on[grp[i]] ? _mid(l[i], z[i] + len(i) * s[i], h[i]) : z[i] for i in eachindex(z)]
+# Whether each row of R is the identity's: `mid` takes a bound (§15.3).
+_bound_held(z, g, l, h) = BitVector([z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i] for i in eachindex(z)])
+_bound_held_changed(held, z, g, l, h) =
+    any(i -> held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]), eachindex(z))
+# Whether an outward rate holds each component at its bound (§15.4).
+_rate_held(z, g, l, h) = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
+
 
 """The model state `u` with the unknowns `dofs` set to `z`."""
 function _with_z(u, dofs, z)
@@ -1584,10 +1613,10 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     # D256: only the blocks whose unknowns changed are evaluated, when the
     # documents have an evaluation at the blocks' cells.
     bc = converges_per_block(m) && info.independent ? usable_block_cells(info, ops, u, p) : nothing
-    G(z) = (
+    G(z) = _scaled_residual(
         bc === nothing ? eval_residual!(evals, ops, dofs, u, z, p, t) :
-            eval_block_residual!(evals, bc, info.blocks, ops, dofs, u, z, p, t)
-    ) .* d
+            eval_block_residual!(evals, bc, info.blocks, ops, dofs, u, z, p, t), d
+    )
     conv(z, g) = _ninf(_R(z, g ./ d, l, h))
     active = m.relchange == 0 ? nothing : group_convergence_elements(F, m.relchange)
     jac_observeds(z, x) = m.relchange == 0 ? frozen_values(F, x, p, t) : eval_frozen!(evals, ops, F, dofs, u, z, p, t)
@@ -1648,7 +1677,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     blockwise = converges_per_block(m) && ng > 1 && info.independent
     gconv(z, g) = gmax(_R(z, g ./ d, l, h))
     on = blockwise ? gconv(z, g) .> m.tol : trues(ng)
-    trial(z, i, step) = on[grp[i]] ? _mid(l[i], z[i] + step, h[i]) : z[i]
+    # The projected iterate after the step `s`, unknown `i`'s by the length `len(i)`.
+    trial(len, z, s) = _trial_iterate(len, z, s, on, grp, l, h)
     fresh_b = trues(ng)
     # D310: the Jacobians the subcycle holds, scaled by this solve's `d`.
     held_blocks = chord && chord_node !== nothing && start_held ? held_chords(chord_node, blockwise ? ng : 1) : nothing
@@ -1673,15 +1703,17 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         gk, rk = g, r
         if m.kind === :picard && !isempty(frelax)
             prev_obar = obar
-            A, Ao, obar = with_z(u, dofs, z) do x
-                ov = jac_observeds(z, x)
-                ob = deepcopy(ov)
-                if prev_obar !== nothing
-                    for (i, w) in frelax
-                        ob[i] = w .* ov[i] .+ (1 - w) .* prev_obar[i]
+            A, Ao, obar = let z = z
+                with_z(u, dofs, z) do x
+                    ov = jac_observeds(z, x)
+                    ob = deepcopy(ov)
+                    if prev_obar !== nothing
+                        for (i, w) in frelax
+                            ob[i] = w .* ov[i] .+ (1 - w) .* prev_obar[i]
+                        end
                     end
+                    frozen_jacobian(F, x, length(z), p, t; vals = ob), frozen_jacobian(F, x, length(z), p, t; vals = ov), ob
                 end
-                frozen_jacobian(F, x, length(z), p, t; vals = ob), frozen_jacobian(F, x, length(z), p, t; vals = ov), ob
             end
             _profile_solve_count(:jacobians, 2)
             sh = zeros(length(z))
@@ -1721,8 +1753,10 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         else
             _profile_solve_count(:jacobians)
             if m.kind === :picard
-                A = with_z(u, dofs, z) do x
-                    frozen_jacobian(F, x, length(z), p, t; vals = jac_observeds(z, x))
+                A = let z = z
+                    with_z(u, dofs, z) do x
+                        frozen_jacobian(F, x, length(z), p, t; vals = jac_observeds(z, x))
+                    end
                 end
             else
                 A = residual_jacobian(ops, dofs, u, z, p, t)
@@ -1737,7 +1771,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         end
         if m.kind === :ptc
             # A component held at a bound by an outward rate does not move (§15.4).
-            held = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
+            held = _rate_held(z, g, l, h)
             b = copy(g)
             b[held] .= 0.0
             # D313: under step_limit a group with a finite box takes its σ
@@ -1765,7 +1799,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             # row-scaled LU leaves a roundoff step on its identity row.
             s[held] .= 0.0
             limited && _limit_step!(s, share, width, grp, g, d, held, limit, along, long)
-            znew = Float64[trial(z, i, ω * s[i]) for i in eachindex(z)]
+            znew = trial(i -> ω, z, s)
             gnew = G(znew)
             if blockwise
                 # D256: a stopped block keeps its values.
@@ -1790,7 +1824,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         else
             # The generalized Jacobian of R (§15.3): an identity row where
             # `mid` takes a bound, else -G_z's row.
-            held = BitVector([(z[i] + gk[i] <= l[i] || z[i] + gk[i] >= h[i]) for i in eachindex(z)])
+            held = _bound_held(z, gk, l, h)
             b = -rk
             # D235: (D + σI) s = -R on the free rows, σ tied to the residual;
             # 0 without newton.shift.
@@ -1852,7 +1886,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                         step = shifted
                     end
                     a = 2.0^-(j % trials)
-                    zt = Float64[trial(z, i, (done[grp[i]] ? α[grp[i]] : a) * step[i]) for i in eachindex(z)]
+                    zt = trial(i -> done[grp[i]] ? α[grp[i]] : a, z, step)
                     gt = G(zt)
                     if j == trials - 1
                         minimum_eval = (evals.z, evals.g, evals.vals)
@@ -1896,10 +1930,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                     for j in 1:trials
                         trying = Bool[!done[k] && j <= length(breaks[k]) for k in 1:ng]
                         any(trying) || break
-                        zt = Float64[
-                            trial(z, i, (done[grp[i]] ? α[grp[i]] : trying[grp[i]] ? breaks[grp[i]][j] : 0.0) * s[i])
-                                for i in eachindex(z)
-                        ]
+                        zt = trial(i -> done[grp[i]] ? α[grp[i]] : trying[grp[i]] ? breaks[grp[i]][j] : 0.0, z, s)
                         gt = G(zt)
                         if blockwise
                             idle = .!trying[grp]
@@ -1916,7 +1947,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                     α[.!done] .= smallest
                 end
             end
-            z = Float64[trial(z, i, α[grp[i]] * s[i]) for i in eachindex(z)]
+            z = trial(i -> α[grp[i]], z, s)
             nb_prev = blockwise ? gmax(r) : nothing
             # D245: reuse a trial's G at the iterate it evaluated.
             if minimum_eval !== nothing && !_evals_at(evals, z) && _same_values(minimum_eval[1], z)
@@ -1949,7 +1980,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             else
                 fresh = chord && (
                     any(!=(1.0), α) || !(n <= CHORD_RATE * n_prev) ||
-                        any(i -> held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]), eachindex(z))
+                        _bound_held_changed(held, z, g, l, h)
                 )
             end
         end
@@ -2101,7 +2132,7 @@ function relax_attempt(ops, info::AlgebraicInfo, F, u, z0, p, t, m::SolveMethod,
             k > 1 && ((vals, g) = eval_both!(evals, ops, F, dofs, u, z, p, t))
         else
             xz === nothing && !_state_owned(u) && (xz = Float64.(u))
-            let g = g, vals = vals
+            let g = g, vals = vals, act = act
                 with_z(u, dofs, z; scratch = xz) do x
                     if both_at_cells
                         relax_both!(g, vals, cells, x, p, t, act)
@@ -2313,22 +2344,23 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     # A relax node in a group takes its own elements of the frozen observeds.
     evals = SolveEvals(take)
     function box(pv)
-        F = info.frozen
-        F === nothing || _profile_frozen_eval(evals, warm, :start_evaluations)
+        # Names of its own: one it shared with the solve would be boxed.
+        info.frozen === nothing || _profile_frozen_eval(evals, warm, :start_evaluations)
         obs = box_observeds(evals, ops, info, m, u, warm, pv, t)
-        l, h = bound_values(info, pv, obs)
-        d = scale_values(info, m, pv, pnames, obs, id)
-        any(i -> l[i] > h[i], eachindex(l)) && throw(
-            ConfigError("solve: the lower bound of $(info.names[findfirst(i -> l[i] > h[i], eachindex(l))]) exceeds its upper bound")
+        lo, hi = bound_values(info, pv, obs)
+        crossed = findfirst(i -> lo[i] > hi[i], eachindex(lo))
+        scale = scale_values(info, m, pv, pnames, obs, id)
+        crossed === nothing || throw(
+            ConfigError("solve: the lower bound of $(info.names[crossed]) exceeds its upper bound")
         )
         if m.kind === :relax
             snap = m.relax["snap"]
-            bad = findfirst(i -> haskey(snap, info.names[i]) && !isfinite(l[i]), eachindex(l))
+            bad = findfirst(i -> haskey(snap, info.names[i]) && !isfinite(lo[i]), eachindex(lo))
             bad === nothing || throw(
                 RunFailure("SolveFailure", "solve node $id: relax.snap requires a finite lower bound for $(info.names[bad])")
             )
         end
-        return l, h, d
+        return lo, hi, scale
     end
     l, h, d = box(p)
     actions = String[]
@@ -2400,32 +2432,42 @@ function _run_solve(ops, info::AlgebraicInfo, u, p, t, m::SolveMethod, warm, ini
     end
     lower, upper, degenerate = Int[], Int[], Int[]
     if ok && m.kind === :relax
-        # A relax iterate is not moved: its active set is the elements at a
-        # bound, none degenerate (§15.9).
-        for i in eachindex(z)
-            if isfinite(l[i]) && z[i] <= l[i]
-                push!(lower, i)
-            elseif isfinite(h[i]) && z[i] >= h[i]
-                push!(upper, i)
-            end
-        end
+        _relax_active!(lower, upper, z, l, h)
     elseif ok
         # D245: G at the solution is the attempt's last evaluation.
         g = eval_residual!(evals, ops, info.dofs, u, z, pp, t)
-        ε = isfinite(m.tol) ? m.tol : 0.0
-        for i in eachindex(z)
-            (isfinite(l[i]) || isfinite(h[i])) || continue
-            atl = isfinite(l[i]) && (z[i] + g[i] <= l[i] || (z[i] - l[i] <= ε && abs(g[i]) <= ε))
-            atu = !atl && isfinite(h[i]) && (z[i] + g[i] >= h[i] || (h[i] - z[i] <= ε && abs(g[i]) <= ε))
-            if atl
-                z[i] = l[i]; push!(lower, i)
-            elseif atu
-                z[i] = h[i]; push!(upper, i)
-            end
-            (atl || atu) && abs(g[i]) <= ε && push!(degenerate, i)
-        end
+        _take_bounds!(lower, upper, degenerate, z, g, l, h, isfinite(m.tol) ? m.tol : 0.0)
     end
     return SolveOutcome(z, ok, it, actions, lower, upper, degenerate, ok ? last : Vector{Float64}[])
+end
+
+# A relax iterate is not moved: its active set is the elements at a bound,
+# none degenerate (§15.9).
+function _relax_active!(lower, upper, z, l, h)
+    for i in eachindex(z)
+        if isfinite(l[i]) && z[i] <= l[i]
+            push!(lower, i)
+        elseif isfinite(h[i]) && z[i] >= h[i]
+            push!(upper, i)
+        end
+    end
+    return nothing
+end
+
+# The active set of another method's solution; a component at a bound is set to it.
+function _take_bounds!(lower, upper, degenerate, z, g, l, h, ε)
+    for i in eachindex(z)
+        (isfinite(l[i]) || isfinite(h[i])) || continue
+        atl = isfinite(l[i]) && (z[i] + g[i] <= l[i] || (z[i] - l[i] <= ε && abs(g[i]) <= ε))
+        atu = !atl && isfinite(h[i]) && (z[i] + g[i] >= h[i] || (h[i] - z[i] <= ε && abs(g[i]) <= ε))
+        if atl
+            z[i] = l[i]; push!(lower, i)
+        elseif atu
+            z[i] = h[i]; push!(upper, i)
+        end
+        (atl || atu) && abs(g[i]) <= ε && push!(degenerate, i)
+    end
+    return nothing
 end
 
 # ---------------------------------------------------------------------------
@@ -2512,7 +2554,7 @@ function active_sets(info::AlgebraicInfo, o::SolveOutcome)
     eo = element_offsets(info)
     for (set, k) in ((o.lower, 1), (o.upper, 2), (o.degenerate, 3)), i in set
         z = info.names[i]
-        e = get!(out, z, (Int[], Int[], Int[]))
+        e = get!(() -> (Int[], Int[], Int[]), out, z)
         push!(e[k], eo[i])
     end
     return out

@@ -640,6 +640,16 @@ class ReadingLimit(StepLimitValue, Protocol):
         """Return the limit that reads these values of the observeds, column-major."""
 
 
+class SwitchingValues(Protocol):
+    """What a `subcycle` node that locates regime switches compares (spec/plan.md §6.10)."""
+
+    def __call__(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Samples:
+        """Return a value for each of the node's `SubcycleTolerance.switching_entries`.
+
+        A regime has as many elements, in the same order, as the operators that hold it read.
+        """
+
+
 class MapOperator(Protocol):
     """A map operator: new values for states and parameters."""
 
