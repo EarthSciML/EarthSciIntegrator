@@ -40,7 +40,7 @@ impl<T: Scalar> Exec<'_, '_, T> {
         after: usize,
         limits: &Option<usize>,
         tolerance: Option<&GroupTolerance>,
-    ) -> Option<Vec<(String, usize)>> {
+    ) -> Option<Vec<(NodeId, usize)>> {
         if tolerance.is_some()
             || limits.is_none()
             || after != 0
@@ -96,7 +96,7 @@ struct Lane {
     b: f64,
     progress: crate::profile::GroupProgress,
     /// The current invocation's tape path.
-    path: String,
+    path: Option<Invocation>,
     /// The group's result, once it has one.
     res: Option<Result<usize, Error>>,
     /// Step attempts, the lane's share of the batch's cost (D216).
@@ -119,7 +119,7 @@ struct Lane {
 pub(super) fn batch<'m, T: Scalar>(
     seed: &'m ExecSeed<'m, T>,
     groups: &[GroupRun],
-    leaves: &[(String, usize)],
+    leaves: &[(NodeId, usize)],
     batch: &[usize],
     sets: &Arc<[String]>,
     spec: &LimitSpec,
@@ -158,7 +158,7 @@ pub(super) fn batch<'m, T: Scalar>(
             a: t0,
             b: t0,
             progress: crate::profile::GroupProgress::new(g),
-            path: String::new(),
+            path: None,
             res: skipped[l].then_some(Ok(0)),
             attempts: 0,
         });
@@ -237,7 +237,7 @@ pub(super) fn batch<'m, T: Scalar>(
             match started {
                 Ok((b, path, run)) => {
                     lane.b = b;
-                    lane.path = path;
+                    lane.path = Some(path);
                     runs[l] = Some(run);
                 }
                 Err(e) => fail(lane, e),
@@ -261,7 +261,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     let idx = leaves[lane.g].1;
                     let (out, persist) = run.end(&mut owns[l]);
                     ex.persist[0] = persist;
-                    let path = std::mem::take(&mut lane.path);
+                    let path = lane.path.take().expect("running");
                     let _faults = LeafFaultScope::enter(l);
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
@@ -340,7 +340,7 @@ fn with_own<T: Scalar, R>(
 /// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes,
 /// or the direct driver's, of the same groups.
 pub(super) enum Lockstep {
-    Leaves(Vec<(String, usize)>),
+    Leaves(Vec<(NodeId, usize)>),
     Nodes,
     Direct { compact: bool },
 }
@@ -428,7 +428,7 @@ struct NodeLaneState {
 /// stopped at an evaluation gives back.
 struct Before<'a> {
     tape: usize,
-    occ: HashMap<String, usize>,
+    occ: Occurrences,
     p: ExecParams<'a>,
     rhs_calls: u64,
     integral: f64,

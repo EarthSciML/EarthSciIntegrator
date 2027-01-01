@@ -100,7 +100,7 @@ impl<T: Scalar> RunSpec<T> {
         for k in (0..ncp - 1).rev() {
             let cp = run.checkpoint(k)?.into_owned();
             add_obs(&mut lam, t1);
-            let (t0, delta) = match index.get(k.to_string().as_str()) {
+            let (t0, delta) = match index.get(&crate::tape::Invocation::macro_step(k)) {
                 Some(crate::tape::TapeRecord::Macro { t, dt, .. }) => (*t, *dt),
                 _ => return Err(Error::Run(format!("adjoint: no macro record {k}"))),
             };

@@ -831,7 +831,7 @@ pub fn check_replay(spec: &RunSpec<f64>, fwd: &ForwardRun<f64>, u0: &[f64], p: &
             (Ok(cp), Ok(expected)) => (cp, expected),
             (Err(e), _) | (_, Err(e)) => return Outcome::Fail(e.to_string()),
         };
-        let (t0, delta) = match index.get(k.to_string().as_str()) {
+        let (t0, delta) = match index.get(&crate::tape::Invocation::macro_step(k)) {
             Some(crate::tape::TapeRecord::Macro { t, dt, .. }) => (*t, *dt),
             _ => return Outcome::Fail(format!("no macro record {k}")),
         };
@@ -928,7 +928,7 @@ pub fn check_resume<T: crate::Scalar>(
             }
         }
         // The tape after macro step i - 1's record.
-        let prev = (cp.macro_index - 1).to_string();
+        let prev = crate::tape::Invocation::macro_step(cp.macro_index - 1);
         let from = fwd
             .tape
             .records
