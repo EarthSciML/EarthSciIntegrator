@@ -702,7 +702,9 @@ fn a_host_fed_by_data_has_the_bits_of_the_written_form() {
         if recorded {
             let loaded = load_lifted_plan::<f64>(&dir.join("plan"), &options);
             let loaded = loaded.map_err(|e| e.to_string())?;
-            let spec = LiftedSpec::new(loaded, Some(&save)).unwrap();
+            let mut spec = LiftedSpec::new(loaded, Some(&save)).unwrap();
+            // Every cell in one chunk.
+            spec.set_chunk(spec.cells());
             let run = spec.forward().unwrap();
             let states = spec.run_json(&run)["states"].clone();
             Ok((serde_json::from_value(states).unwrap(), Vec::new()))
@@ -863,7 +865,9 @@ fn a_host_that_starts_from_data_has_the_bits_of_the_written_form() {
         if recorded {
             assert!(dir.join("plan/derived/host.initial-state.esm").exists());
             let loaded = load_lifted_plan::<f64>(&dir.join("plan"), &options).unwrap();
-            let spec = LiftedSpec::new(loaded, Some(&SAVE)).unwrap();
+            let mut spec = LiftedSpec::new(loaded, Some(&SAVE)).unwrap();
+            // Every cell in one chunk.
+            spec.set_chunk(spec.cells());
             let run = spec.forward().unwrap();
             serde_json::from_value(spec.run_json(&run)["states"].clone()).unwrap()
         } else {

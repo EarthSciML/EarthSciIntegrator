@@ -1282,7 +1282,7 @@ fn scalars<T: Scalar>(x: &[f64]) -> Vec<T> {
 
 /// The cells a macro step takes through the schedule together unless
 /// [`LiftedSpec::set_chunk`] says otherwise (spec/plan.md §7.8).
-const DEFAULT_CHUNK: usize = 16;
+const DEFAULT_CHUNK: usize = 1;
 
 /// A run of a lifted plan. Its run-time options (threads, lanes) are those of
 /// [`spec`](Self::spec), one cell's run.
@@ -1848,7 +1848,7 @@ impl<T: Scalar> LiftedSpec<T> {
     }
 
     /// The number of cells a macro step takes through the schedule together
-    /// (at least one; 16 unless set). It changes no result. The cells of a chunk meet at its
+    /// (at least one; 1 unless set). It changes no result. The cells of a chunk meet at its
     /// solves and grouped subcycles.
     pub fn set_chunk(&mut self, cells: usize) {
         self.chunk = cells.max(1);
