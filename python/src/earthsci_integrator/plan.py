@@ -176,6 +176,9 @@ def load_plan(
     files = load_plan_files(directory)
     if "gradient_output" in files.raw:
         raise UnsupportedError("the plan entry gradient_output")
+    for name, entry in files.raw["operators"].items():
+        if "applied" in entry:
+            raise UnsupportedError(f"the plan entry operators.{name}.applied")
     if adjoint is not None:
         files = _with_adjoint(files, adjoint)
     require_supported(files.config)

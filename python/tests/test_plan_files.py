@@ -228,6 +228,17 @@ def test_a_plan_that_writes_gradients_by_data_is_refused(plan):
         load_plan(plan)
 
 
+def test_an_operator_evaluated_for_several_states_in_turn_is_refused(plan):
+    """One state of its documents stands for each of the states (spec/plan.md §7.8)."""
+    raw = json.loads((plan / "plan.json").read_text())
+    name = min(raw["operators"])
+    entry = {"state": "A_each.state", "states": ["A.x", "A.y"]}
+    edit(plan, lambda raw: raw["operators"][name].update(applied=entry))
+    load_plan_files(plan)
+    with pytest.raises(UnsupportedError, match=rf"operators\.{name}\.applied"):
+        load_plan(plan)
+
+
 def test_an_empty_interval_is_refused(plan):
     edit(plan, lambda raw: raw["time"].update(end=raw["time"]["start"]))
     with pytest.raises(ConfigError, match="interval"):
