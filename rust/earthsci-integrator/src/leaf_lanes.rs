@@ -20,6 +20,8 @@
 //! [`Rosenbrock`]: earthsci_integrator_solvers::rosenbrock::Rosenbrock
 
 use super::*;
+use crate::planned::wide::{self, WidePoint, WideResults, WideScope, WideState};
+use crate::planned::PlannedOperator;
 use earthsci_integrator_solvers::ros_lanes::{RosLanes, StaticLanes};
 
 /// What a lane does next ([`LaneLeaf::next`]).
@@ -467,6 +469,12 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
         self.lw = Some(lw);
     }
 
+    /// The time and the state of stage `i`'s evaluation.
+    fn stage(&self, i: usize) -> (f64, &[T]) {
+        let c = self.cur();
+        (self.m.stage_time(i, c.t, c.h), &self.ros_ref().y[i])
+    }
+
     /// Counts stage `i`'s evaluation, as the scalar step does after it.
     pub(crate) fn count_rhs(&mut self) {
         self.ros().nf += 1;
@@ -602,6 +610,55 @@ impl<'a, T: Scalar> LaneLeaf<'a, T> {
     }
 }
 
+/// Documents shared by all attempts of a batch, separately for each call.
+#[derive(Default)]
+pub(crate) struct Stages<'a> {
+    rhs: Option<Vec<wide::WideStage<'a>>>,
+    jac: Option<Vec<wide::WideStage<'a>>>,
+}
+
+impl<'a> Stages<'a> {
+    pub(crate) fn new<T: Scalar>(
+        mut leaves: impl Iterator<Item = &'a LeafSpec<T>>,
+        sets: &[String],
+        cells: impl Iterator<Item = &'a [i32]> + Clone,
+    ) -> Self {
+        let first = leaves.next().expect("nonempty batch");
+        if T::NAME != "f64"
+            || first.ops.len() > wide::MAX_DOCUMENTS
+            || !first.binds.is_empty()
+            || !leaves.all(|leaf| {
+                leaf.binds.is_empty()
+                    && leaf.ops.len() == first.ops.len()
+                    && leaf
+                        .ops
+                        .iter()
+                        .zip(&first.ops)
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
+            })
+        {
+            return Self::default();
+        }
+        let docs = |call| {
+            first
+                .ops
+                .iter()
+                .map(|op| {
+                    op.as_any()?.downcast_ref::<PlannedOperator>()?.wide_stage(
+                        call,
+                        sets,
+                        cells.clone(),
+                    )
+                })
+                .collect()
+        };
+        Self {
+            rhs: docs(Call::Rhs),
+            jac: docs(Call::Jac),
+        }
+    }
+}
+
 /// The host's lock-step execution of a Rosenbrock attempt over a batch of
 /// [`LaneLeaf`]s (D232): each evaluation is one round of the batch
 /// ([`crate::lanes::round`]), every lane's evaluation at its cells served
@@ -612,8 +669,13 @@ pub(crate) struct HostLanes<'l, 'a, T: Scalar> {
     pub lanes: &'l mut [Option<LaneLeaf<'a, T>>],
     /// The lanes' factors when `static_block_lu` serves them together.
     pub factors: &'l mut StaticLanes<T>,
-    /// Enters lane `l`'s cell scope for the duration of its evaluations.
-    pub scope: &'l dyn Fn(usize) -> crate::planned::CellScope,
+    /// Enters lane `l`'s cell and fault scopes for the duration of its evaluations.
+    pub scope: &'l dyn Fn(usize) -> (crate::planned::CellScope, crate::lanes::LeafFaultScope),
+    pub stages: &'l Stages<'l>,
+    /// Each lane's group and its cells.
+    pub group: &'l dyn Fn(usize) -> (usize, &'l [i32]),
+    /// The first lane whose evaluation failed in a shared call and not alone.
+    pub broken: Option<(usize, String)>,
 }
 
 impl<'a, T: Scalar> HostLanes<'_, 'a, T> {
@@ -628,6 +690,80 @@ impl<'a, T: Scalar> HostLanes<'_, 'a, T> {
             let _s = scope(l);
             f(lanes[l].as_mut().expect("an active lane"));
         });
+    }
+
+    /// Runs `f`, which makes the evaluation `call` of the leaf's operators at
+    /// the time and state `at`, for the lanes `ls`. Their documents are
+    /// evaluated first, for all of them in shared calls, and `f` takes each
+    /// lane's values ([`WideScope`]). Where a document cannot be, the
+    /// evaluation is a [`Self::round`], in which `f` runs twice.
+    fn evaluate(
+        &mut self,
+        ls: &[usize],
+        call: Call,
+        at: impl for<'r> Fn(&'r LaneLeaf<'a, T>) -> (f64, &'r [T]),
+        f: impl Fn(&mut LaneLeaf<'a, T>),
+    ) {
+        let Some(results) = self.wide(ls, call, at) else {
+            return self.round(ls, f);
+        };
+        let results = std::rc::Rc::new(results);
+        crate::profile::round(ls.len());
+        for (k, &l) in ls.iter().enumerate() {
+            let _s = (self.scope)(l);
+            let _wide = WideScope::enter(&results, k);
+            f(self.lane(l));
+            if let Some(e) = wide::take_broken() {
+                self.broken.get_or_insert((l, e));
+            }
+        }
+    }
+
+    /// The values of the operators' documents for the evaluation `call` of
+    /// the lanes `ls` at the times and states `at`, or `None` where one of
+    /// them is not to be evaluated ahead of the lanes.
+    fn wide(
+        &self,
+        ls: &[usize],
+        call: Call,
+        at: impl for<'r> Fn(&'r LaneLeaf<'a, T>) -> (f64, &'r [T]),
+    ) -> Option<Vec<WideResults>> {
+        let docs = match call {
+            Call::Jac => self.stages.jac.as_ref()?,
+            _ => self.stages.rhs.as_ref()?,
+        };
+        if crate::forcing::holds_pinned() {
+            return None;
+        }
+        let (_, model) = self.lanes[ls[0]].as_ref()?.b.step_over()?;
+        let model = model.borrow();
+        let store = crate::handed::Store::default();
+        let points: Vec<WidePoint<'_, T>> = ls
+            .iter()
+            .map(|&l| {
+                let lane = self.lanes[l].as_ref().expect("an active lane");
+                let (group, cell) = (self.group)(l);
+                let (t, own) = at(lane);
+                let u = WideState::Over {
+                    model: &model,
+                    dofs: &lane.leaf.dofs,
+                    own,
+                };
+                Some(WidePoint {
+                    column: 0,
+                    group,
+                    u,
+                    cell,
+                    p: lane.pb(),
+                    t,
+                    store: &store,
+                    invariants: None,
+                    own: &[],
+                    step: Some(lane.b.step_over()?.0),
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(docs.iter().map(|doc| doc.evaluate(&points)).collect())
     }
 }
 
@@ -655,7 +791,12 @@ impl<T: Scalar> RosLanes for HostLanes<'_, '_, T> {
             .filter(|&l| !self.lane(l).jac_kept)
             .collect();
         if !ls.is_empty() {
-            self.round(&ls, LaneLeaf::jac);
+            self.evaluate(
+                &ls,
+                Call::Jac,
+                |lane| (lane.cur().t, &lane.x),
+                LaneLeaf::jac,
+            );
         }
     }
     fn factor(&mut self, ls: &[usize]) -> Vec<bool> {
@@ -697,7 +838,7 @@ impl<T: Scalar> RosLanes for HostLanes<'_, '_, T> {
         }
     }
     fn rhs(&mut self, ls: &[usize], i: usize) {
-        self.round(ls, |lane| lane.rhs(i));
+        self.evaluate(ls, Call::Rhs, |lane| lane.stage(i), |lane| lane.rhs(i));
         for &l in ls {
             self.lane(l).count_rhs();
         }
@@ -723,4 +864,62 @@ impl<T: Scalar> RosLanes for HostLanes<'_, '_, T> {
             self.lane(l).finish();
         }
     }
+}
+
+#[test]
+fn wide_stages_require_a_program_for_every_document_and_room_for_each_bit() {
+    use crate::schedule::RunSpec;
+    use earthsci_integrator_planner::{astdiff::AstDiffBands, plan_in_memory, Options};
+    use serde_json::json;
+
+    let model = json!({
+        "esm":"1.3.0", "metadata":{"name":"stage-eligibility"},
+        "index_sets":{"cell":{"kind":"interval","size":2}},
+        "solver":{"time_span":{"start":0,"end":1}},
+        "models":{
+            "A":{"variables":{"u":{"type":"unknown","shape":["cell"],"default":1.0}},
+                 "equations":[{"lhs":{"op":"D","args":["u"],"wrt":"t"},"rhs":"u"}]},
+            "B":{"variables":{"v":{"type":"unknown","default":1.0}},
+                 "equations":[{"lhs":{"op":"D","args":["v"],"wrt":"t"},"rhs":"v"}]}
+        }
+    });
+    let config = json!({
+        "esm_integrator":"0.1.0","model":"model.esm",
+        "operators":{"a":{"select":{"components":"A"}},"b":{"select":{"components":"B"}}},
+        "schedule":{"sequence":[
+            {"leaf":"a","alg":"ForwardEuler","dt":"step"},
+            {"leaf":"b","alg":"ForwardEuler","dt":"step"}
+        ]},
+        "step":{"dt":1}
+    });
+    let plan = plan_in_memory(
+        "case.run.json",
+        &serde_json::to_vec(&config).unwrap(),
+        &serde_json::to_vec(&model).unwrap(),
+        &Options::default(),
+        &AstDiffBands,
+    )
+    .unwrap();
+    let plan = crate::planned::load_plan_files::<f64>(&plan.files().unwrap()).unwrap();
+    let mut spec = RunSpec::with_problem(plan.problem, &plan.run_config, plan.tspan, None).unwrap();
+    let scalar = spec.schedule.leaves[1].ops[0].clone();
+    let leaf = &mut spec.schedule.leaves[0];
+    let eligible = |leaf: &LeafSpec<f64>| {
+        Stages::new(
+            [leaf, leaf].into_iter(),
+            &["cell".into()],
+            [&[1][..], &[2][..]].into_iter(),
+        )
+        .rhs
+        .is_some()
+    };
+    assert!(eligible(leaf));
+    leaf.ops.push(scalar);
+    assert!(!eligible(leaf));
+    leaf.ops.pop();
+    let op = leaf.ops[0].clone();
+    leaf.ops.resize(64, op.clone());
+    assert!(eligible(leaf));
+    leaf.ops.push(op);
+    assert!(!eligible(leaf));
 }
