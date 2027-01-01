@@ -22,6 +22,7 @@ use crate::forcing::{
     plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
     PlanForcing, StartScope, StepScope, TrialHoldScope,
 };
+pub use crate::initial_states::InitialStates;
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
 };
@@ -86,7 +87,7 @@ fn build_input(
 
 /// [`build_input`]'s Problem without a program, for an initial state
 /// (`label` in the plan's pass tally).
-fn build_native_problem(
+pub(crate) fn build_native_problem(
     label: &str,
     input: ProblemInput<'_>,
     tspan: (f64, f64),
@@ -108,7 +109,7 @@ fn build_native_problem(
 /// The options of a plan document's Problem: built `native` (its program is
 /// compiled by the run's compiler), and an unknown the model gives no
 /// starting value starts from NaN: a run supplies it (D218, D229).
-fn native_options(
+pub(crate) fn native_options(
     runtime_array_parameters: RuntimeArrayParameters,
     base_path: Option<std::path::PathBuf>,
 ) -> impl FnMut() -> Result<ProblemOptions, String> {
@@ -185,7 +186,7 @@ impl ArraySlots {
 /// The shaped parameters with a value and no `update` that the document
 /// `doc` declares, by flattened name (`Model.Sub.x`): those
 /// EarthSciAST's `runtime_array_parameters` can keep in slots.
-fn declared_array_parameters(doc: &Value) -> BTreeSet<String> {
+pub(crate) fn declared_array_parameters(doc: &Value) -> BTreeSet<String> {
     fn walk(model: &Value, prefix: &str, out: &mut BTreeSet<String>) {
         for (name, v) in model["variables"].as_object().into_iter().flatten() {
             let shaped = v["shape"].as_array().is_some_and(|s| !s.is_empty());
@@ -6108,105 +6109,10 @@ pub(crate) struct LoadedSide<T: Scalar> {
     pub(crate) crossings: Crossings,
 }
 
-/// A loaded plan's initial state with other `default`s of its variables
-/// (D218): EarthSciAST's initial state of the initial-state document, or
-/// in a plan without one of the first operator's right-hand-side document
-/// (its defaults and `ic` equations, spec/operator-interface.md §8.2,
-/// §8.4.5), with those defaults replaced, as a plan whose documents'
-/// defaults were edited would start.
-#[derive(Clone)]
-pub struct InitialStates {
-    /// The document's file, or for a plan held in memory its path relative
-    /// to the plan directory.
-    path: std::path::PathBuf,
-    /// The document's text, for a plan held in memory; `None` reads `path`.
-    text: Option<Arc<[u8]>>,
-    tspan: (f64, f64),
-    dofs: Arc<Dofs>,
-    /// Why it is refused: an `ic` equation reads data (§8.4.5).
-    refused: Option<String>,
-    /// The names the `ic` equations read, themselves or through observeds.
-    pub(crate) ic_reads: Arc<BTreeSet<String>>,
-    doc: Arc<std::sync::OnceLock<Arc<Value>>>,
-    /// The plan's builds: the run's pass switches, and the tally this
-    /// build adds to (D249).
-    builds: Builds,
-}
-
-impl InitialStates {
-    /// The initial state in canonical order with each variable `"M.x"` of
-    /// `defaults` at the given `default` (a number, or nested arrays with
-    /// the first index outermost, as a document writes it). A name the
-    /// document declares as no state or parameter, and with no default, is
-    /// passed over; a state or parameter with no default takes the one
-    /// given (D229).
-    pub fn with_defaults(
-        &self,
-        defaults: &serde_json::Map<String, Value>,
-    ) -> Result<Vec<f64>, Error> {
-        let cfg = |m: String| Error::Config(format!("{}: {m}", self.path.display()));
-        if let Some(why) = &self.refused {
-            return Err(Error::Unimplemented(why.clone()));
-        }
-        // A stateless plan has no initial values to recompute. Its on-disk
-        // state document has no RHS for EarthSciAST to compile.
-        if self.dofs.n == 0 {
-            return Ok(Vec::new());
-        }
-        let doc = match self.doc.get() {
-            Some(d) => d.clone(),
-            None => {
-                let d: Value = match &self.text {
-                    Some(text) => serde_json::from_slice(text),
-                    None => {
-                        let text =
-                            std::fs::read_to_string(&self.path).map_err(|e| cfg(e.to_string()))?;
-                        serde_json::from_str(&text)
-                    }
-                }
-                .map_err(|e| cfg(e.to_string()))?;
-                self.doc.get_or_init(|| Arc::new(d)).clone()
-            }
-        };
-        let mut doc = Arc::unwrap_or_clone(doc);
-        for (name, value) in defaults {
-            let parts: Vec<_> = name.split('.').collect();
-            if let Some(var) = doc["models"].as_object_mut().and_then(|models| {
-                earthsci_integrator_planner::derived::declaration_mut(models, &parts)
-            }) {
-                if var.get("default").is_some()
-                    || matches!(
-                        var["type"].as_str(),
-                        Some("unknown" | "state" | "parameter")
-                    )
-                {
-                    var["default"] = value.clone();
-                }
-            }
-        }
-        // A plan held in memory has no directory to resolve against.
-        let base = self
-            .text
-            .is_none()
-            .then(|| self.path.parent().map(Path::to_path_buf))
-            .flatten();
-        let prob = build_native_problem(
-            "initial state",
-            ProblemInput::Json(&doc),
-            self.tspan,
-            RuntimeArrayParameters::None,
-            base,
-            &self.builds,
-        )
-        .map_err(cfg)?;
-        initial_state(&prob, &self.dofs).map_err(cfg)
-    }
-}
-
 /// The program's parameters that EarthSciAST baked into `prob`'s build
 /// (for example, because a join key reads them), with their build values and
 /// the reasons [`earthsci_ast::remake`] refuses to substitute them (D229).
-fn baked_parameters(
+pub(crate) fn baked_parameters(
     prob: &earthsci_ast::EsmProblem,
     prog: &RhsProgram,
 ) -> Result<Vec<(String, f64, String)>, String> {
@@ -7749,18 +7655,18 @@ fn load_plan_impl<T: Scalar>(
             files.get(initial_path).map(|b| Arc::from(b.as_slice())),
         ),
     };
-    let initial = Some(InitialStates {
+    let initial = Some(InitialStates::new(
         path,
         text,
         tspan,
-        dofs: Arc::new(m.dofs.clone()),
-        refused: ic_reads_data.then(|| {
+        &m.dofs,
+        &m.u0,
+        &m.ic_reads,
+        ic_reads_data.then(|| {
             "the initial state with other defaults where an ic equation reads data".to_string()
         }),
-        ic_reads: Arc::new(m.ic_reads.clone()),
-        doc: Arc::default(),
-        builds: files.builds.clone(),
-    });
+        &files.builds,
+    ));
 
     let mut operators: Vec<Arc<dyn Operator<T>>> = Vec::new();
     // §6.14: every reader's handed states, by document, checked against the
@@ -8878,7 +8784,10 @@ fn leaf_partitions(node: &mut Value, partition: &Value) {
 
 /// EarthSciAST's initial state of a right-hand-side document (defaults and
 /// `ic` equations), in canonical order (spec/plan.md §4, §6.1.2).
-fn initial_state(prob: &earthsci_ast::EsmProblem, dofs: &Dofs) -> Result<Vec<f64>, String> {
+pub(crate) fn initial_state(
+    prob: &earthsci_ast::EsmProblem,
+    dofs: &Dofs,
+) -> Result<Vec<f64>, String> {
     let u0 =
         earthsci_ast::initial_state(prob).map_err(|e| format!("EarthSciAST initial_state: {e}"))?;
     let names = prob.state_variable_names();
@@ -8938,7 +8847,7 @@ fn register_forcing_slots(
 
 /// The sizes of a derived document's index sets (spec/plan.md §6.1: every
 /// one an interval).
-fn index_set_sizes(doc: &Value) -> BTreeMap<String, usize> {
+pub(crate) fn index_set_sizes(doc: &Value) -> BTreeMap<String, usize> {
     doc["index_sets"]
         .as_object()
         .into_iter()

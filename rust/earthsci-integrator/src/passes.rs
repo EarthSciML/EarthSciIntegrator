@@ -124,6 +124,16 @@ impl Builds {
         }
     }
 
+    /// These builds with every program compiled by `native`, whatever
+    /// compiler the plan's documents take: an initial state is EarthSciAST's
+    /// own, bit for bit.
+    pub(crate) fn native(&self) -> Self {
+        Builds {
+            compiler: Compiler::Native,
+            ..self.clone()
+        }
+    }
+
     /// EarthSciAST's Problem of `input`, built with the options `opts`
     /// makes and the run's pass switches, which replace whatever `opts`
     /// set. With `fill`, an unknown nothing gives a starting value starts
