@@ -1117,7 +1117,9 @@ impl LaneDoc {
                 states.fill(self, cap, l, first);
             }
         }
-        LANES_KEPT.fetch_add(held, std::sync::atomic::Ordering::Relaxed);
+        if held != 0 {
+            LANES_KEPT.fetch_add(held, std::sync::atomic::Ordering::Relaxed);
+        }
         chunk[0].inputs.write(p);
         let (u, aux, cells) = (&states.u, &states.aux, &cells[..d * nb]);
         self.calls
@@ -1789,6 +1791,39 @@ struct Placing<'r> {
     fill: std::vec::IntoIter<usize>,
 }
 
+/// Stable counting sort, largest key first. Both placement keys are bounded
+/// by the number of lanes or buffers, so each pass takes linear work.
+fn descending_by_key<T>(items: &mut [T], max: usize, key: impl FnMut(&T) -> usize) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut dest: Vec<_> = items.iter().map(key).collect();
+    if dest.windows(2).all(|w| w[0] >= w[1]) {
+        return;
+    }
+    let mut next = vec![0; max + 1];
+    for &k in &dest {
+        next[k] += 1;
+    }
+    let mut start = 0;
+    for count in next.iter_mut().rev() {
+        start += std::mem::replace(count, start);
+    }
+    // Assign destinations in input order so ties keep their order.
+    for k in &mut dest {
+        let slot = &mut next[*k];
+        *k = *slot;
+        *slot += 1;
+    }
+    for i in 0..items.len() {
+        while dest[i] != i {
+            let j = dest[i];
+            items.swap(i, j);
+            dest.swap(i, j);
+        }
+    }
+}
+
 impl<'r> Placing<'r> {
     /// With `gathered`, each request's gathered inputs are found
     /// ([`ColumnPrograms::gather`]).
@@ -1831,26 +1866,25 @@ impl<'r> Placing<'r> {
         self.unchanged_at(b, l).or_else(|| self.own_at(b, l))
     }
 
+    fn held<'a>(&'a self, b: &'a OwnBuffers) -> impl Iterator<Item = usize> + 'a {
+        (0..b.states.held.len()).filter_map(move |l| self.held_at(b, l))
+    }
+
     /// Takes the buffers of `doc`, for the calls that follow.
     fn take(&mut self, doc: &LaneDoc) {
         self.calls = 0;
         let mut buffers = std::mem::take(&mut *doc.own.lock().expect("lane buffers"));
-        let held = |b: &OwnBuffers| {
-            (0..b.states.held.len())
-                .filter_map(|l| self.held_at(b, l))
-                .collect::<Vec<_>>()
-        };
-        buffers.sort_by_cached_key(|b| {
-            std::cmp::Reverse(held(b).iter().filter(|&&e| !self.placed[e]).count())
+        descending_by_key(&mut buffers, doc.lanes.capacity(), |b| {
+            self.held(b).filter(|&e| !self.placed[e]).count()
         });
-        let mut home = vec![usize::MAX; self.reqs.len()];
+        let mut home = vec![buffers.len(); self.reqs.len()];
         for (k, b) in buffers.iter().enumerate() {
-            for e in held(b) {
+            for e in self.held(b) {
                 home[e] = home[e].min(k);
             }
         }
         let mut fill: Vec<usize> = (0..self.reqs.len()).filter(|&e| !self.placed[e]).collect();
-        fill.sort_by_key(|&e| std::cmp::Reverse(home[e]));
+        descending_by_key(&mut fill, buffers.len(), |&e| home[e]);
         self.fill = fill.into_iter();
         self.buffers = buffers;
     }
@@ -3282,6 +3316,19 @@ impl CellLanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_keeps_ties_and_reads_each_key_once() {
+        let keys = [2, 0, 4, 2, 1, 4, 0];
+        let mut order = [0, 1, 2, 3, 4, 5, 6];
+        let mut reads = 0;
+        descending_by_key(&mut order, 4, |&i| {
+            reads += 1;
+            keys[i]
+        });
+        assert_eq!(order, [2, 5, 0, 3, 4, 1, 6]);
+        assert_eq!(reads, keys.len());
+    }
 
     /// The calls of `sizes` that serve `n` lanes, by size.
     fn calls(sizes: &[usize], n: usize) -> Vec<usize> {
