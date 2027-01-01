@@ -387,7 +387,7 @@ function erk_adjoint_step(m::ButcherERK, ops, u, p, t, h, λ; tk1 = t + m.c[1] *
         κ === nothing && continue
         τ = i == 1 ? tk1 : t + m.c[i] * h
         σ[i] = zeros(N)
-        vjp_u!(ops, σ[i], U[i], p, τ, κ)
+        state_product!(ops, σ[i], U[i], p, τ, κ)
         # With the integrated functional (q̄ = 1), Uᵢ's cotangent also has (h bᵢ)∇ψ.
         ψ === nothing || m.b[i] == 0 || _axpy!(σ[i], σ[i], h * m.b[i], ψ.w)
         pc[i] = zeros(P)
@@ -509,7 +509,7 @@ function erk_adjoint_step(m::ShuOsherERK, ops, u, p, t, h, λ; tk1 = t, ψ = not
         end
         if w !== nothing
             τ = t + m.c[j + 1] * h
-            vjp_u!(ops, acc, us[j + 1], p, τ, w)
+            state_product!(ops, acc, us[j + 1], p, τ, w)
             pc[j + 1] = zeros(P)
             vjp_p!(ops, pc[j + 1], us[j + 1], p, τ, w)
         end
