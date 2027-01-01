@@ -161,6 +161,13 @@ impl<T: Scalar> StaticBlockLanes<T> {
         }
     }
 
+    /// Where the factors lie, for tests of their reuse.
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> [usize; 2] {
+        let (a, b) = (self.sixteens.lu.as_ptr(), self.two.x.as_ptr());
+        [a as usize, b as usize]
+    }
+
     /// Per lane, whether its factorization succeeded.
     pub fn ok(&self) -> &[bool] {
         &self.ok
