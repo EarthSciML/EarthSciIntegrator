@@ -208,8 +208,6 @@ impl<T> Default for LeafJacobians<T> {
 /// reuse, by the leaf's node id, and dropped with the scope.
 struct TrialJacobians<T> {
     start: u64,
-    /// The trial setup shares one key across its successive starts.
-    owner: std::rc::Weak<GroupVaries>,
     /// What a kept Jacobian's key compares under `reuse_jacobian: true`.
     /// `None` under `"trial"`, which finds its Jacobian without a key:
     /// without a list no point matches, and none is kept.
@@ -229,7 +227,6 @@ impl<T> Default for TrialJacobians<T> {
     fn default() -> Self {
         TrialJacobians {
             start: 0,
-            owner: Default::default(),
             varies: None,
             trial: false,
             leaves: HashMap::new(),
@@ -297,12 +294,6 @@ impl JacReuseScope {
             .filter(|c| c.is::<TrialJacobians<T>>())
             .unwrap_or_else(|| Box::new(TrialJacobians::<T>::default()));
         let c = (cache.downcast_mut::<TrialJacobians<T>>()).expect("of this scalar type");
-        let owner = Rc::downgrade(&varies);
-        if !c.owner.ptr_eq(&owner) {
-            c.leaves.clear();
-            c.steps.clear();
-            c.owner = owner;
-        }
         c.start = start.to_bits();
         c.trial = mode == JacobianReuse::Trial;
         c.varies = (mode == JacobianReuse::Start).then_some(varies);
@@ -4204,9 +4195,9 @@ mod tests {
 
     #[test]
     fn successive_trial_starts_reuse_matrix_data() {
-        let varies = Rc::default();
+        // Each start is another group's.
         let save = |t| {
-            let _scope = JacReuseScope::enter::<f64>(t, JacobianReuse::Trial, Rc::clone(&varies));
+            let _scope = JacReuseScope::enter::<f64>(t, JacobianReuse::Trial, Rc::default());
             let mut jac = MatrixStorage::zeros(Structure::Dense, 2);
             jac.add(0, 0, t);
             save_trial_start_jacobian("leaf", t, &jac);
@@ -4217,20 +4208,27 @@ mod tests {
         assert_eq!(save(1.0), save(2.0));
     }
 
+    /// A scope takes the memory of one that ended, and nothing of what that
+    /// one found: no Jacobian, no factors and no count of steps.
     #[test]
-    fn recycled_scope_forgets_other_groups() {
+    fn a_recycled_scope_reads_nothing_of_another_group() {
+        use earthsci_integrator_solvers::linalg::{LinearSolver, LinsolveKind};
         {
-            let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
-            trial_role_step::<f64>("old");
+            let scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+            let _first = scope.first_run::<f64>().unwrap();
+            assert_eq!(trial_role_step::<f64>("leaf").unwrap().1, 0);
+            assert_eq!(trial_role_step::<f64>("leaf").unwrap().1, 1);
             let jac = MatrixStorage::<f64>::zeros(Structure::Dense, 1);
-            save_trial_start_jacobian("old", 0.0, &jac);
+            save_trial_start_jacobian("leaf", 0.0, &jac);
+            let lu = LinearSolver::new(LinsolveKind::DenseLu, Structure::Dense, 1).unwrap();
+            put_trial_factor::<f64>("leaf", 1, 0, (lu, 0.25, 0.0));
         }
-        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
-        with_trial::<f64, _>(|c| {
-            assert!(c.leaves.is_empty());
-            assert!(c.steps.is_empty());
-        })
-        .unwrap();
+        let scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        with_trial::<f64, _>(|c| assert!(c.leaves.contains_key("leaf"))).expect("its memory");
+        assert!(trial_start_jacobian::<f64>("leaf").is_none());
+        assert_eq!(trial_role_step::<f64>("leaf").unwrap().1, 0);
+        let _first = scope.first_run::<f64>().unwrap();
+        assert!(take_trial_factor::<f64>("leaf", 1, 0, 0.0, 0.25).is_none());
     }
 
     #[test]
