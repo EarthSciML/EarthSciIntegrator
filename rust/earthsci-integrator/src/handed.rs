@@ -161,7 +161,7 @@ impl Default for Buffers {
 }
 
 /// A span's values and whether they were evaluated at a group's cells.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Values {
     pub(crate) vals: Buffers,
     pub(crate) at_cells: bool,
@@ -193,9 +193,11 @@ impl Store {
 
 thread_local! {
     static STORE: RefCell<Store> = RefCell::new(Store::default());
-    // Closed spans' reusable buffers belong to the thread, including when
-    // it runs several lanes. Rollback snapshots only hold live span values.
-    static SPARE: RefCell<HashMap<usize, Buffers>> = RefCell::new(HashMap::new());
+    // Closed spans' values, whose buffers their next openings fill again.
+    // They belong to the thread: the lanes of a batch, which hold the open
+    // spans, are made anew for each batch. A span has as many as the lanes
+    // that had it open at once. Rollback snapshots only hold live span values.
+    static SPARE: RefCell<HashMap<usize, Vec<Arc<Values>>>> = RefCell::new(HashMap::new());
 }
 
 /// The values of span `key`, when it is open.
@@ -203,25 +205,27 @@ pub(crate) fn get(key: usize) -> Option<Arc<Values>> {
     STORE.with(|s| s.borrow().spans.get(&key).cloned())
 }
 
-/// The buffers span `key`'s values last had, if they are free.
-fn take_spare(key: usize) -> Buffers {
-    SPARE.with(|s| s.borrow_mut().remove(&key).unwrap_or_default())
+/// Values of span `key` that nothing holds any more, to be filled again.
+fn take_spare(key: usize) -> Arc<Values> {
+    let spare = SPARE.with(|s| s.borrow_mut().get_mut(&key).and_then(Vec::pop));
+    spare.unwrap_or_default()
 }
 
-/// Keeps `v`'s buffers for span `key`'s next opening when nothing else
-/// holds them.
+/// Keeps `v` for an opening of span `key` when nothing else holds it.
 fn keep_spare(key: usize, v: Option<Arc<Values>>) {
-    if let Some(Ok(v)) = v.map(Arc::try_unwrap) {
-        SPARE.with(|s| s.borrow_mut().insert(key, v.vals));
+    if let Some(mut v) = v {
+        if Arc::get_mut(&mut v).is_some() {
+            SPARE.with(|s| s.borrow_mut().entry(key).or_default().push(v));
+        }
     }
 }
 
 /// Opens span `key` with `v`; `pre` when it is evaluated before its entry.
-pub(crate) fn open(key: usize, v: Values, pre: bool) {
+pub(crate) fn open(key: usize, v: Arc<Values>, pre: bool) {
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         let runs = s.runs;
-        let old = s.spans.insert(key, Arc::new(v));
+        let old = s.spans.insert(key, v);
         keep_spare(key, old);
         if pre {
             s.pre.insert(key, runs);
@@ -427,12 +431,13 @@ impl HandedSchedule {
         let whole =
             crate::planned::cell_scope_sets().is_some_and(|sets| !r.readers.at_cells(&sets));
         let _scope = whole.then(|| crate::planned::CellScope::enter(Arc::from([]), Arc::from([])));
-        let mut vals = take_spare(key);
-        let at_cells = r
+        let mut v = take_spare(key);
+        let to = Arc::get_mut(&mut v).expect("nothing else holds a spare");
+        to.at_cells = r
             .eval
-            .handed_values_into(x, p, t, &mut vals)
+            .handed_values_into(x, p, t, &mut to.vals)
             .map_err(|e| format!("the handed document {}: {e}", r.spec.document))?;
-        open(key, Values { vals, at_cells }, pre);
+        open(key, v, pre);
         Ok(())
     }
 }
