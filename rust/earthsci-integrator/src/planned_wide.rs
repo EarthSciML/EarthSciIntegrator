@@ -511,6 +511,7 @@ impl WideDoc<'_> {
     ) -> Option<WideResults> {
         let doc = self.doc;
         if doc.remap.is_some()
+            || doc.whole_field().is_err()
             || !doc.shifts.is_empty()
             || doc.held.is_some() != self.held.is_some()
             || held.is_some() != self.held.is_some()

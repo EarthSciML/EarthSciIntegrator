@@ -211,16 +211,7 @@
             "properties": {
               "document": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
               "evaluated": {"enum": ["start", "piece"]},
-              "parameters": {
-                "type": "object",
-                "minProperties": 1,
-                "additionalProperties": {
-                  "type": "object",
-                  "required": ["per_cell", "value"],
-                  "additionalProperties": false,
-                  "properties": {"per_cell": {"type": "boolean"}, "value": {"type": "string", "pattern": "^FrozenEval\\.frozen_[1-9][0-9]*$"}}
-                }
-              }
+              "parameters": {"$ref": "#/$defs/liftParameters"}
             }
           },
           "outputs": {
@@ -232,6 +223,69 @@
               "document": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
               "variables": {"$ref": "#/$defs/liftValues"}
             }
+          },
+          "following": {
+            "description": "The cell's variables that follow the state of the host, and the steps that evaluate them with each document of the host that reads one; `inputs` are those whose sources read a variable of the cell.",
+            "type": "object",
+            "required": ["steps", "documents", "evaluations"],
+            "additionalProperties": false,
+            "properties": {
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["outputs"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "inputs": {"$ref": "#/$defs/liftInputs"},
+                    "outputs": {
+                      "type": "object",
+                      "required": ["document", "variables"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "document": {"type": "string", "pattern": "^derived/[A-Za-z0-9_.-]+\\.esm$"},
+                        "variables": {"$ref": "#/$defs/liftValues"}
+                      }
+                    }
+                  }
+                }
+              },
+              "documents": {
+                "description": "Per document of the host, its steps by their places in `steps`, in the order they run.",
+                "type": "object",
+                "propertyNames": {"type": "string", "pattern": "^derived/host\\.[A-Za-z0-9_.-]+\\.esm$"},
+                "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}}
+              },
+              "inputs": {"$ref": "#/$defs/liftInputs"},
+              "evaluations": {
+                "description": "Where the schedule evaluates each of the documents. It changes no run.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["document", "evaluated"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "document": {"type": "string", "pattern": "^derived/host\\.[A-Za-z0-9_.-]+\\.esm$"},
+                    "node": {"type": "string", "minLength": 1},
+                    "evaluated": {"enum": ["visit", "step", "stage", "last_stage", "substep", "piece"]}
+                  }
+                }
+              }
+            }
+          },
+          "shared_states": {
+            "description": "The cell's states that components which are not lifted add terms to: states of both plans, in the host's with the lift axes in front of the cell's shape.",
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {"type": "string", "minLength": 1}
+          },
+          "started_states": {
+            "description": "Those of shared_states whose start value an ic equation of the host gives; a cell's plan has its component's own start value for them.",
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "uniqueItems": true
           },
           "pieces": {
             "description": "The children of the run config's root sequence, in order, as they fall on the two sides of the lift.",
@@ -267,7 +321,7 @@
             "$ref": "#"
           }
         },
-        "dependentRequired": {"host": ["pieces"], "pieces": ["host"], "outputs": ["host"]}
+        "dependentRequired": {"host": ["pieces"], "pieces": ["host"], "outputs": ["host"], "following": ["host"], "shared_states": ["host"], "started_states": ["shared_states"]}
       }
     },
     "derived": {
@@ -278,8 +332,8 @@
         "type": "object",
         "required": ["kind", "sha256"],
         "additionalProperties": false,
-        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14), the initial-condition documents (§6.15, D287), the initial-state document (§6.16) and a lift’s inputs, outputs and crossing documents (§7.8), which belong to no operator, names its operator.",
-        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "crossing"]}}},
+        "description": "Every document but the state document (spec/plan.md §6.11, D226), the kept and handed documents (§6.12, §6.14), the initial-condition documents (§6.15, D287), the initial-state document (§6.16) and a lift’s inputs, outputs, step and crossing documents (§7.8), which belong to no operator, names its operator.",
+        "if": {"properties": {"kind": {"enum": ["state", "kept", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "lift_steps", "crossing"]}}},
         "then": {"not": {"required": ["operator"]}},
         "else": {"required": ["operator"]},
         "properties": {
@@ -310,6 +364,27 @@
 
   "$defs": {
     "liftSide": {"description": "A side of a recorded lift (spec/plan.md §7.8): the host, or the place in `lifts` of the lift whose cells it is.", "anyOf": [{"const": "host"}, {"type": "integer", "minimum": 0}]},
+    "liftParameters": {
+      "description": "Parameters of a lift's cell, each with the state of a document of the host that holds its value.",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["per_cell", "value"],
+        "additionalProperties": false,
+        "properties": {"per_cell": {"type": "boolean"}, "value": {"type": "string", "pattern": "^FrozenEval\\.frozen_[1-9][0-9]*$"}}
+      }
+    },
+    "liftInputs": {
+      "description": "Parameters of a lift's cell and the document of the host that evaluates them.",
+      "type": "object",
+      "required": ["document", "parameters"],
+      "additionalProperties": false,
+      "properties": {
+        "document": {"type": "string", "pattern": "^derived/host\\.[A-Za-z0-9_.-]+\\.esm$"},
+        "parameters": {"$ref": "#/$defs/liftParameters"}
+      }
+    },
     "liftValues": {
       "description": "Variables, each with the state of a document that holds its value.",
       "type": "object",
@@ -425,7 +500,7 @@
     "derivedKind": {
       "enum": [
         "rhs", "jacobian", "split_jacobian", "time_derivative", "frozen_jacobian", "vjp", "second_order", "param_jacobian", "forcing_jacobian",
-        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "abstol", "condition", "held", "lagged", "averaged", "step_start", "switching", "state", "kept", "invariant", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "crossing"
+        "residual", "frozen_residual", "frozen_vjp", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p", "vjp_forcing", "hess_forcing", "ft_vjp_forcing", "map", "limit", "abstol", "condition", "held", "lagged", "averaged", "step_start", "held_once", "averaged_once", "step_start_once", "switching", "state", "kept", "invariant", "handed", "initial", "initial_state", "initial_vjp", "initial_vjp_forcing", "lift_inputs", "lift_outputs", "lift_steps", "crossing"
       ]
     },
     "mapOperatorPlan": {
@@ -579,6 +654,28 @@
             "properties": {
               "lb": {"oneOf": [{"type": "number"}, {"$ref": "run-config.schema.json#/$defs/qualifiedName"}]},
               "ub": {"oneOf": [{"type": "number"}, {"$ref": "run-config.schema.json#/$defs/qualifiedName"}]}
+            }
+          }
+        },
+        "applied": {
+          "description": "The states the operator's documents are evaluated for, one after the other, and the state of the documents that stands for each (spec/plan.md §7.8).",
+          "type": "object",
+          "required": ["state", "states"],
+          "additionalProperties": false,
+          "properties": {
+            "held_once": {
+              "description": "The observeds of the operator's held that do not depend on the state: evaluated and held once for all the states.",
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
+            },
+            "state": {"$ref": "run-config.schema.json#/$defs/qualifiedName"},
+            "states": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"$ref": "run-config.schema.json#/$defs/qualifiedName"}
             }
           }
         },

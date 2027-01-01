@@ -95,7 +95,9 @@ julia --project=julia/EarthSciIntegrator.jl -e 'using Pkg; include("tools/julia-
 cargo test --manifest-path rust/Cargo.toml --workspace
 
 # Python (3.12+)
-pip install -e "./python[test,dev]"
+pip install -e "./python[plan,test,dev]"
+cargo build --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --example plan_one
+export EARTHSCI_PLANNER=$PWD/rust/target/debug/examples/plan_one
 export JAX_ENABLE_X64=1
 (cd python && python -m pytest -q -n auto)
 python -m earthsci_integrator.conformance run --suite m1 --out build/python-results

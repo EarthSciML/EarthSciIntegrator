@@ -129,6 +129,156 @@
         end
     end
 
+    @testset "a rejected first attempt whose retry leaves out a firing" begin
+        source = joinpath(PFIX, "held_switching_start")
+        model = JSON.parsefile(joinpath(source, "model.esm"))
+        model["solver"]["time_span"]["end"] = 2
+        rad = model["models"]["Rad"]
+        rad["variables"]["y"]["default"] = 0
+        rad["equations"][2]["rhs"] = 4
+        # y is 0 in the first invocation and 4 in the second, where z's rate
+        # makes the leaf reject its first attempt.
+        s = model["models"]["S"]
+        s["variables"]["z"] = Dict("type" => "unknown", "units" => "1", "default" => 0.0)
+        rate = Dict("op" => "sin", "args" => [Dict("op" => "*", "args" => [40, "t"])])
+        push!(
+            s["equations"], Dict(
+                "lhs" => Dict("op" => "D", "args" => ["z"], "wrt" => "t"),
+                "rhs" => Dict("op" => "*", "args" => ["Rad.y", rate])
+            )
+        )
+        config = JSON.parsefile(joinpath(source, "rodas4.run.json"))
+        leaf = config["schedule"]["sequence"][1]
+        leaf["leaf"] = "s"
+        leaf["control"]["dt0"] = 1
+        leaf["frozen"] = [Dict("every" => "m", "period" => 2, "phase" => 1.5, "hold" => "tendency")]
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            input = joinpath(dir, "retry.run.json")
+            write(input, JSON.json(config))
+            plan = joinpath(dir, "plan")
+            EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(input), plan)
+            run, pp = EarthSciIntegrator.build_plan_run(plan)
+            forward!(run; history = true)
+            @test run.retcode == "Success"
+            record = [r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord][3]
+            @test record.rejected > 0
+            # x rests on the surface, where the comparison is false, until the
+            # firing at 1.5. The first step that contains it crosses, and the
+            # crossing is located at the firing: a shorter trial step leaves it
+            # out and stays on the surface. So c's rate is 1 before 1.5, 2 after.
+            @test any(((t, h),) -> t < 1.5 && isapprox(t + h, 1.5; atol = 1.0e-12), record.steps)
+            total = only(run.outputs[end][2][EarthSciIntegrator.state_dofs(pp.layout, ["S.c"])])
+            @test isapprox(total, 2.5; atol = 1.0e-9)
+            @test EarthSciIntegrator.replay(run)[1] == run.outputs[end][2]
+        end
+    end
+
+    # The model of `held_switching_start` after `edit!`, planned and run with
+    # its config `case`; x starts at `x0`, whatever the model's own value is.
+    function switching_start(edit!, case; x0 = 1.0, dt0 = nothing, freeze_m = false)
+        source = joinpath(PFIX, "held_switching_start")
+        model = JSON.parsefile(joinpath(source, "model.esm"))
+        edit!(model)
+        config = JSON.parsefile(joinpath(source, "$case.run.json"))
+        config["model"] = "model.esm"
+        leaf = config["schedule"]["sequence"][1]
+        dt0 === nothing || (leaf["control"]["dt0"] = dt0)
+        if freeze_m
+            leaf["leaf"] = "s"
+            leaf["frozen"] = ["m"]
+        end
+        return mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(model))
+            write(joinpath(dir, "run.json"), JSON.json(config))
+            plan = joinpath(dir, "plan")
+            EarthSciIntegrator.write_plan(EarthSciIntegrator.plan(joinpath(dir, "run.json")), plan)
+            run, pp = EarthSciIntegrator.build_plan_run(plan)
+            run.u0[EarthSciIntegrator.state_dofs(pp.layout, ["M.x"])] .= x0
+            forward!(run; history = true)
+            return run
+        end
+    end
+    node(op, args...) = Dict{String, Any}("op" => op, "args" => collect(Any, args))
+
+    @testset "crossing trials reuse a size-independent frozen sum" begin
+        profile_reset!()
+        profile_enable!(true)
+        run = try
+            switching_start("tsit5"; x0 = 0.75, dt0 = 1, freeze_m = true) do model
+                # A constant rate removes the held input and crosses at t = 0.5.
+                model["models"]["M"]["equations"][1]["rhs"] = 0.5
+            end
+        finally
+            profile_enable!(false)
+        end
+        @test run.retcode == "Success"
+        record = first(r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord)
+        @test isapprox(record.steps[1][2], 0.5; atol = 1.0e-12)
+        evaluations = sum(d["evaluations"] for d in profile_report()["documents"] if d["document"] == "m.rhs")
+        # One freeze for the crossing attempt and one per accepted step.
+        @test evaluations == record.accepted + 1
+    end
+
+    # The mode is decided once per invocation, also when the first attempt is
+    # rejected or the first step's size is estimated: `m` is then evaluated
+    # twice more, on the two sides of `x > 1`, than its leaf's steps need.
+    @testset "one decision without frozen operators, dt0 $dt0" for dt0 in (nothing, 1)
+        profile_reset!()
+        profile_enable!(true)
+        run = try
+            switching_start("tsit5"; dt0) do model
+                s = model["models"]["S"]
+                s["variables"]["z"] = Dict("type" => "unknown", "units" => "1", "default" => 0.0)
+                push!(
+                    s["equations"], Dict(
+                        "lhs" => Dict("op" => "D", "args" => ["z"], "wrt" => "t"),
+                        "rhs" => node("*", 4, node("sin", node("*", 40, "t")))
+                    )
+                )
+            end
+        finally
+            profile_enable!(false)
+        end
+        evaluations = sum(d["evaluations"] for d in profile_report()["documents"] if d["document"] == "m.rhs")
+        record = first(r for r in run.tape.records if r isa EarthSciIntegrator.LeafRecord)
+        dt0 === nothing || @test record.rejected > 1 && record.steps[1][2] < dt0
+        # `run.nf` also counts the one evaluation of the ForwardEuler leaf.
+        @test evaluations == run.nf - 1 + 2
+    end
+
+    # A fault in an evaluation that only a decision makes stops the run with
+    # its message. Each document reads element 3 of an array of two.
+    @testset "a fault while the sides are decided, $case" for case in ("rodas4", "tsit5")
+        function array!(model, component, value)
+            model["index_sets"] = Dict("k" => Dict("kind" => "interval", "size" => 2))
+            model["models"][component]["variables"]["T"] =
+                Dict("type" => "parameter", "shape" => ["k"], "default" => [value, value])
+            return model["models"][component]["equations"]
+        end
+        fault = r"index 3 out of range 1\.\.2"
+        # On the lower side at the start; the load evaluates the model's own x = 0.
+        @test_throws fault switching_start(case) do model
+            eqs = array!(model, "S", 1.0)
+            model["models"]["M"]["variables"]["x"]["default"] = 0.0
+            eqs[1]["rhs"]["args"][3] = node("index", "T", node("+", "M.x", 2))
+            eqs[1]["rhs"] = node("-", eqs[1]["rhs"], "c")
+        end
+        # In the held value.
+        @test_throws fault switching_start(case) do model
+            eqs = array!(model, "Rad", 0.5)
+            model["models"]["M"]["variables"]["x"]["default"] = 0.0
+            eqs[1]["rhs"] = node("index", "T", node("+", "M.x", 2))
+        end
+        # On the upper side, when x reaches 1.25 at t = 0.5.
+        @test_throws fault switching_start(case) do model
+            eqs = array!(model, "S", 1.0)
+            eqs[1]["rhs"]["args"][1]["args"][2] = 1.25
+            eqs[1]["rhs"]["args"][2] = node("index", "T", node("+", "Rad.y", 2))
+            eqs[1]["rhs"] = node("-", eqs[1]["rhs"], "c")
+        end
+    end
+
     # D187: the fixture `held_lifted_observed`, whose leaf `transfer` holds
     # Mtc.kg, an observed declared without a shape that its couplings lift
     # over x by y. Its held state is that array, not one scalar. Given the
