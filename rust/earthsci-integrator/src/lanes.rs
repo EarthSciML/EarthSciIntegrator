@@ -2960,12 +2960,13 @@ pub(crate) fn profile_update(update: impl Fn() + 'static) {
 struct LeafFaults {
     /// The lane whose code runs.
     lane: Option<usize>,
-    of: Vec<(usize, PendingFault)>,
+    /// PendingFault keeps the slot alive while its address is a key.
+    of: HashMap<(usize, usize), PendingFault>,
 }
 
 thread_local! {
     static LEAF_FAULTS: std::cell::RefCell<LeafFaults> =
-        const { std::cell::RefCell::new(LeafFaults { lane: None, of: Vec::new() }) };
+        std::cell::RefCell::new(LeafFaults { lane: None, of: HashMap::new() });
 }
 
 /// While alive, the faults of the calling thread's evaluations are kept as
@@ -2991,13 +2992,6 @@ impl Drop for LeafFaultScope {
     }
 }
 
-impl LeafFaults {
-    fn first(&self, lane: usize, slot: &Arc<Mutex<Option<String>>>) -> Option<&str> {
-        let own = |(l, p): &&(usize, PendingFault)| *l == lane && Arc::ptr_eq(&p.slot, slot);
-        self.of.iter().find(own).map(|(_, p)| p.message.as_str())
-    }
-}
-
 /// Stages a first fault so a retained run can publish it. A pause has
 /// already marked the run as stopped and carries no diagnostic.
 pub(crate) fn record_fault(slot: &Arc<Mutex<Option<String>>>, fault: impl FnOnce() -> String) {
@@ -3017,11 +3011,11 @@ pub(crate) fn record_fault(slot: &Arc<Mutex<Option<String>>>, fault: impl FnOnce
                 slot.lock().expect("fault").get_or_insert_with(fault);
                 return;
             };
-            if f.first(lane, slot).is_none() {
-                let slot = Arc::clone(slot);
-                let message = fault();
-                f.of.push((lane, PendingFault { slot, message }));
-            }
+            f.of.entry((lane, Arc::as_ptr(slot) as usize))
+                .or_insert_with(|| PendingFault {
+                    slot: Arc::clone(slot),
+                    message: fault(),
+                });
         }),
     });
 }
@@ -3037,7 +3031,8 @@ fn pending_fault<'a>(lane: &'a NodeLane, slot: &Arc<Mutex<Option<String>>>) -> O
 pub(crate) fn fault(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
     let of_lane = LEAF_FAULTS.with(|f| {
         let f = f.borrow();
-        Some(f.first(f.lane?, slot).map(str::to_owned))
+        let key = (f.lane?, Arc::as_ptr(slot) as usize);
+        Some(f.of.get(&key).map(|p| p.message.clone()))
     });
     if let Some(own) = of_lane {
         return own;
@@ -3231,6 +3226,33 @@ impl CellLanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_faults_are_indexed_by_lane_and_operator() {
+        let slots = [Arc::default(), Arc::default()];
+        LeafFaultScope::begin();
+        for lane in 0..1024 {
+            let _scope = LeafFaultScope::enter(lane);
+            for (i, slot) in slots.iter().enumerate() {
+                record_fault(slot, || format!("{lane}/{i}"));
+                record_fault(slot, || panic!("already recorded"));
+            }
+        }
+        // Check the index directly so a batch-wide scan cannot pass on results alone.
+        LEAF_FAULTS.with(|f| {
+            let key = (1023, Arc::as_ptr(&slots[1]) as usize);
+            assert!(f.borrow().of.contains_key(&key));
+        });
+        for lane in (0..1024).rev() {
+            let _scope = LeafFaultScope::enter(lane);
+            for (i, slot) in slots.iter().enumerate() {
+                assert_eq!(fault(slot), Some(format!("{lane}/{i}")));
+            }
+        }
+        LeafFaultScope::begin();
+        let _scope = LeafFaultScope::enter(0);
+        assert_eq!(fault(&slots[0]), None);
+    }
 
     /// The calls of `sizes` that serve `n` lanes, by size.
     fn calls(sizes: &[usize], n: usize) -> Vec<usize> {
