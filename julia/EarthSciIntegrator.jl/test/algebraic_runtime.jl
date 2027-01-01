@@ -1054,6 +1054,21 @@ end
         z2 = z .+ 0.5
         @test (@allocated AR.eval_residual!(E, node.ops, dofs, u, z2, p, 0.0)) < sizeof(p)
     end
+    @testset "a change of the rows held at bounds is found without a list" begin
+        z, g, l, h = [0.0, 1.0, 2.0, 3.0], [-1.0, 0.5, 1.0, NaN], zeros(4), fill(3.0, 4)
+        held = AR._bound_held(z, g, l, h)
+        @test held == [true, false, true, false]
+        changed(held) = AR._bound_changed(held, z, g, l, h)
+        @test !changed(held)
+        for i in eachindex(held)
+            other = copy(held)
+            other[i] = !other[i]
+            @test changed(other)
+        end
+        bytes() = @allocated AR._bound_changed(held, z, g, l, h)
+        bytes()
+        @test bytes() == 0
+    end
     @testset "a solve keeps no variable in an untyped box" begin
         # The check itself: an argument and a local variable it must find.
         @test _boxed_variables(_boxed_argument) == ["v"]

@@ -1486,9 +1486,12 @@ _scaled_residual(g::Vector{Float64}, d::Vector{Float64}) = g .* d
 _trial_iterate(len, z, s, on, grp, l, h) =
     Float64[on[grp[i]] ? _mid(l[i], z[i] + len(i) * s[i], h[i]) : z[i] for i in eachindex(z)]
 # Whether each row of R is the identity's: `mid` takes a bound (§15.3).
-_bound_held(z, g, l, h) = BitVector([z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i] for i in eachindex(z)])
+_takes_bound(z, g, l, h, i) = z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]
+_bound_held(z, g, l, h) = BitVector(_takes_bound(z, g, l, h, i) for i in eachindex(z))
+# Whether `_bound_held` would differ from `held`; it makes no list of its own.
+_bound_changed(held, z, g, l, h) = any(i -> held[i] != _takes_bound(z, g, l, h, i), eachindex(z))
 # Whether an outward rate holds each component at its bound (§15.4).
-_rate_held(z, g, l, h) = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
+_rate_held(z, g, l, h) = BitVector((z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z))
 
 
 """The model state `u` with the unknowns `dofs` set to `z`."""
@@ -1974,7 +1977,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 nb = gmax(r)
                 moved = falses(ng)
                 for i in eachindex(z)
-                    held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]) && (moved[grp[i]] = true)
+                    held[i] != _takes_bound(z, g, l, h, i) && (moved[grp[i]] = true)
                 end
                 for b in 1:ng
                     fresh_b[b] = chord && on[b] && (α[b] != 1.0 || nb[b] > CHORD_RATE * nb_prev[b] || moved[b])
@@ -1982,7 +1985,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             else
                 fresh = chord && (
                     any(!=(1.0), α) || !(n <= CHORD_RATE * n_prev) ||
-                        held != _bound_held(z, g, l, h)
+                        _bound_changed(held, z, g, l, h)
                 )
             end
         end
