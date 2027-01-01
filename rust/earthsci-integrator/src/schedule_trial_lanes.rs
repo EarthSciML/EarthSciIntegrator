@@ -27,7 +27,7 @@ use super::*;
 use crate::lanes::LeafFaultScope;
 use crate::leaf::lanes::{HostLanes, KeptFactors, LaneLeaf, LaneNext, Stages};
 use crate::planned::wide::{WidePoint, WideResults, WideScope, WideState};
-use crate::planned::{invariant_docs, CellScope, InvariantScope, PlannedFrozen, PlannedMap};
+use crate::planned::{invariant_docs, GroupScope, InvariantScope, PlannedFrozen, PlannedMap};
 use crate::trials::Phase;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -54,7 +54,7 @@ impl Parked {
 /// thread's, and evaluations are at its cells.
 struct Active<'h> {
     parked: &'h RefCell<Parked>,
-    _cells: CellScope,
+    _group: GroupScope,
     _faults: LeafFaultScope,
 }
 
@@ -68,7 +68,7 @@ impl<'h> Active<'h> {
         parked.borrow_mut().swap();
         Active {
             parked,
-            _cells: CellScope::enter(sets.clone(), groups[g].cells.clone()),
+            _group: GroupScope::enter(sets.clone(), groups[g].cells.clone()),
             _faults: LeafFaultScope::enter(g),
         }
     }
@@ -212,8 +212,9 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
     /// whose run `r` was an error, leaves its place.
     fn go_on(&mut self, place: usize, r: Result<(), Error>) {
         let on = r.and_then(|()| {
-            let (r, _) = self.visit(place, (&Rc::default(), 0), Lane::advance);
-            r
+            let lane = self.lanes[place].as_mut().expect("a lane at the position");
+            let _active = Active::enter(&self.parked[place], self.sets, self.groups, lane.g);
+            lane.advance(&mut self.model.borrow_mut())
         });
         match on {
             Ok(false) => {}

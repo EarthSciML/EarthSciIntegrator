@@ -591,7 +591,7 @@ end
 
 rhs!(o::PartOperator, out, x, p, t) = _lift!((of, u, _) -> rhs!(o.op, of, u, p, t), o, out, x)
 ft!(o::PartOperator, out, x, p, t) = _lift!((of, u, _) -> ft!(o.op, of, u, p, t), o, out, x)
-for call in (:jvp_u!, :vjp_u!, :ft_vjp_u!)
+for call in (:jvp_u!, :vjp_u!, :state_product!, :ft_vjp_u!)
     @eval $call(o::PartOperator, out, x, p, t, v) = _lift!((of, u, vm) -> $call(o.op, of, u, p, t, vm), o, out, x, v)
 end
 for call in (:vjp_p!, :ft_vjp_p!)
