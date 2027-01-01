@@ -335,8 +335,7 @@ fn forcing(k: usize, c: usize) -> [f64; 4] {
 fn empty_first_cell_does_not_hide_later_forcing() {
     let plan = load_lifted_plan_files::<f64>(&lifted_files("empty_steps"), &DataOptions::default())
         .unwrap();
-    let mut spec = LiftedSpec::new(plan, None).unwrap();
-    spec.set_chunk(X * Y);
+    let spec = LiftedSpec::new(plan, None).unwrap();
     let mut steps = json!(vec![vec![json!({}); spec.cells()]; spec.steps()]);
     assert!(spec.step_values(&steps).is_ok());
     steps[1][1] = json!({"Column.flux": 1});
@@ -364,10 +363,15 @@ fn a_cell_takes_the_inputs_of_each_step() {
     let inputs = spec.step_inputs(&fed).unwrap();
     assert_eq!((inputs.width(), inputs.lens().collect()), (4, vec![3, 1]));
     let mut runs = Vec::new();
-    for chunk in [1, 4, X * Y] {
-        spec.set_chunk(chunk);
+    for chunk in [None, Some(1), Some(4), Some(X * Y)] {
+        if let Some(size) = chunk {
+            spec.set_chunk(size);
+        }
         let mut next = (0, 0);
         let run = spec.forward_with(&inputs, |at: &StepCells, rows| {
+            if chunk.is_none() {
+                assert_eq!(at.cells.len(), 1);
+            }
             // The chunks of a step one after another, then the next step.
             assert_eq!((at.step, at.cells.start), next);
             assert_eq!(at.t, 0.25 * at.step as f64);
