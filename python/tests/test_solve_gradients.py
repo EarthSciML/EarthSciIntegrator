@@ -34,11 +34,13 @@ from earthsci_integrator.schedule import (
     LeafNode,
     MacroStep,
     MapNode,
+    MaximumLimit,
     Newton,
     PseudoTransient,
     Relax,
     ScaleParameter,
     SequenceNode,
+    SubcycleNode,
 )
 from hand_built import Formula
 from plain_adjoint import assert_gradient_is_right, differentiating, with_products
@@ -171,6 +173,28 @@ def test_a_scaled_parameter():
     made = assert_gradient_is_right(run_of("z", method=method))
     assert {record.recover for record in solves_of(made)} == {("scale_param", "method")}
     assert made.p[NAMES.index("top")] != 0.0
+
+
+@pytest.mark.parametrize(
+    "substeps",
+    [{"n": 4}, {"limits": (MaximumLimit(0.06),)}],
+    ids=["n", "limits"],
+)
+def test_a_jacobian_that_is_kept_over_a_subcycle(substeps):
+    """The solution is the tape's, and the reverse of a solve forms the Jacobian there, so what
+    the run kept is not in the gradient."""
+
+    def spec(chord):
+        method = replace(run_of().config.schedule.children[1].method, iteration=Newton(chord=chord))
+        given = run_of("z", dt=0.25, method=method)
+        node = SubcycleNode(id="parts", child=given.config.schedule, **substeps)
+        return replace(given, config=replace(given.config, schedule=node))
+
+    own, kept = gradient(spec(True)), assert_gradient_is_right(spec("subcycle"))
+    assert 2 * kept.run.solves.jacobians < own.run.solves.jacobians
+    # The solves end within 1e-12 of their roots, and the run adds those errors up.
+    np.testing.assert_allclose(kept.u0, own.u0, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(kept.p, own.p, rtol=1e-9, atol=1e-10)
 
 
 def refused(match, spec):
