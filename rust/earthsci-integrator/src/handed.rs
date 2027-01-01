@@ -236,7 +236,8 @@ fn keep_spare(key: usize, v: Option<Arc<Values>>) {
 }
 
 /// Opens span `key` with `v`; `pre` when it is evaluated before its entry.
-pub(crate) fn open(key: usize, v: Arc<Values>, pre: bool) {
+pub(crate) fn open(key: usize, v: impl Into<Arc<Values>>, pre: bool) {
+    let v = v.into();
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         let runs = s.runs;
