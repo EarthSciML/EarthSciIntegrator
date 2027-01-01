@@ -24,8 +24,8 @@
 //! leaves work out.
 
 use super::*;
-use crate::lanes::LeafFaultScope;
-use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
+use crate::lanes::{emptied, LeafFaultScope};
+use crate::leaf::lanes::{HostLanes, HostLists, LaneLeaf, LaneNext, Stages};
 use crate::planned::wide::{WidePoint, WideResults, WideScope, WideState};
 use crate::planned::{invariant_docs, GroupScope, InvariantScope, PlannedFrozen, PlannedMap};
 use crate::trials::Phase;
@@ -176,7 +176,45 @@ struct Places<'t, 'p: 't, 'm, T: Scalar> {
     done: Vec<(usize, GroupDone<T>, u64)>,
     /// The places whose lanes stand at the position.
     here: Vec<usize>,
+    shared: SharedLists<T>,
     leaf: LeafLists<'m, T>,
+}
+
+/// What the shared calls of a position work in, kept from one position to the
+/// next.
+struct SharedLists<T: 'static> {
+    docs: Vec<&'static PlannedFrozen>,
+    points: Vec<WidePoint<'static, T>>,
+    /// The results of a position that is over, emptied.
+    results: Option<Rc<Vec<WideResults>>>,
+    /// Each lane's invariants.
+    invariants: Vec<Option<InvariantScope>>,
+}
+
+impl<T> Default for SharedLists<T> {
+    fn default() -> Self {
+        SharedLists {
+            docs: Vec::new(),
+            points: Vec::new(),
+            results: None,
+            invariants: Vec::new(),
+        }
+    }
+}
+
+impl<T> SharedLists<T> {
+    /// No results, for a position's calls to add to.
+    fn take_results(&mut self) -> Rc<Vec<WideResults>> {
+        self.results.take().unwrap_or_default()
+    }
+
+    /// Keeps the memory of the results of a position that is over.
+    fn keep_results(&mut self, mut of: Rc<Vec<WideResults>>) {
+        if let Some(results) = Rc::get_mut(&mut of) {
+            results.clear();
+            self.results = Some(of);
+        }
+    }
 }
 
 /// What a leaf of several lanes works in, kept from one leaf to the next.
@@ -191,6 +229,7 @@ struct LeafLists<'m, T: Scalar> {
     /// One lane's leaf state.
     x: Vec<T>,
     factors: StaticLanes<T>,
+    host: HostLists,
 }
 
 /// One lane's invocation of a leaf.
@@ -212,6 +251,7 @@ impl<T: Scalar> Default for LeafLists<'_, T> {
             trying: Vec::new(),
             x: Vec::new(),
             factors: StaticLanes::default(),
+            host: HostLists::default(),
         }
     }
 }
@@ -314,91 +354,108 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
     /// What the solves of the lanes `places` at `at` hold for their whole
     /// invocation, where their first evaluation is shared, which reads it:
     /// the operators' invariant observeds (spec/plan.md §6.13) at each
-    /// lane's state, one per lane, or none where the operators have none. A
-    /// lane whose shared call was at fault leaves `places`.
-    fn invariants(&mut self, at: At, places: &mut Vec<usize>) -> Vec<Option<InvariantScope>> {
+    /// lane's state, one per lane, or none where the operators have none,
+    /// into `own`. A lane whose shared call was at fault leaves `places`.
+    fn invariants(
+        &mut self,
+        at: At,
+        places: &mut Vec<usize>,
+        own: &mut Vec<Option<InvariantScope>>,
+    ) {
+        own.clear();
         let solve = self.solve(at, places[0]);
         let Some(solve) = solve
             .filter(|s| first_of_solve(s).is_some() && invariant_docs(&s.ops).next().is_some())
         else {
-            return Vec::new();
+            return;
         };
+        let mut from = self.shared.take_results();
         // A solve in another scalar type evaluates them at its state in `f64`
         // as well, which a shared call does not.
-        let from = if T::NAME == "f64" {
-            self.share(invariant_docs(&solve.ops).collect(), at, places, &[])
-        } else {
-            Rc::default()
-        };
-        let mut own = Vec::with_capacity(places.len());
-        for (k, place) in std::mem::take(places).into_iter().enumerate() {
+        if T::NAME == "f64" {
+            let mut docs = emptied(std::mem::take(&mut self.shared.docs));
+            docs.extend(invariant_docs(&solve.ops));
+            self.share(&docs, at, places, &[], &mut from);
+            self.shared.docs = emptied(docs);
+        }
+        let mut k = 0;
+        places.retain(|&place| {
             let (r, fault) = self.visit(place, (&from, k), |lane, u| {
                 // One that fails is the solve's own error.
                 let t = lane.trials.time();
                 Ok(lockstep::invariants_at(&solve.ops, u, &lane.ex.p, t))
             });
+            k += 1;
             match fault.map_or(r, Err) {
                 Ok(values) => {
-                    places.push(place);
                     own.push(values);
+                    true
                 }
-                Err(e) => self.go_on(place, Err(e)),
+                Err(e) => {
+                    self.go_on(place, Err(e));
+                    false
+                }
             }
-        }
-        own
+        });
+        self.shared.keep_results(from);
     }
 
     /// The documents that the lanes `places` evaluate at `at`, a position
     /// other than a leaf's, evaluated for all of them, a solve's with the
-    /// lanes' `invariants`.
+    /// lanes' `invariants`, into `to`.
     fn evaluate(
-        &self,
+        &mut self,
         at: At,
         places: &[usize],
         invariants: &[Option<InvariantScope>],
-    ) -> Rc<Vec<WideResults>> {
+        to: &mut Rc<Vec<WideResults>>,
+    ) {
+        let mut docs = emptied(std::mem::take(&mut self.shared.docs));
         let first = &self.lane(places[0]).trials;
-        let docs: Vec<&PlannedFrozen> = match at {
+        match at {
             At::Rest(i) | At::Lead(i) => match &first.set.nodes().0[i] {
                 SNode::Map { idx, .. } => {
                     let map = &self.seed.sched.maps[*idx];
-                    (map.binds.is_empty() && map.only.is_some())
-                        .then(|| PlannedMap::of(map.op.as_ref())?.wide())
-                        .flatten()
-                        .into_iter()
-                        .collect()
+                    if map.binds.is_empty() && map.only.is_some() {
+                        docs.extend(PlannedMap::of(map.op.as_ref()).and_then(PlannedMap::wide));
+                    }
                 }
                 // A solve's first evaluation: its frozen documents at the
                 // state it starts from.
-                SNode::Solve { idx, .. } => first_of_solve(&self.seed.sched.solves[*idx])
-                    .into_iter()
-                    .collect(),
+                SNode::Solve { idx, .. } => {
+                    docs.extend(first_of_solve(&self.seed.sched.solves[*idx]));
+                }
                 SNode::Leaf { .. } => unreachable!("a leaf's position"),
-                _ => Vec::new(),
+                _ => {}
             },
-            At::Regime => first.regime_doc().into_iter().collect(),
-            At::Limits => (self.spec.iter().flat_map(|s| &s.entries))
-                .filter_map(|e| match e {
+            At::Regime => docs.extend(first.regime_doc()),
+            At::Limits => {
+                let entries = self.spec.iter().flat_map(|s| &s.entries);
+                docs.extend(entries.filter_map(|e| match e {
                     LimitEntry::Observed(_, f) => PlannedFrozen::of(f.as_ref()),
                     LimitEntry::Max(_) => None,
-                })
-                .collect(),
-            At::Pair | At::Close => Vec::new(),
-        };
-        self.share(docs, at, places, invariants)
+                }));
+            }
+            At::Pair | At::Close => {}
+        }
+        self.share(&docs, at, places, invariants, to);
+        self.shared.docs = emptied(docs);
     }
 
-    /// Evaluates `docs` for the lanes `places` at `at` in shared calls.
+    /// Evaluates `docs` for the lanes `places` at `at` in shared calls, into
+    /// `to`, which holds none.
     fn share(
-        &self,
-        docs: Vec<&PlannedFrozen>,
+        &mut self,
+        docs: &[&PlannedFrozen],
         at: At,
         places: &[usize],
         invariants: &[Option<InvariantScope>],
-    ) -> Rc<Vec<WideResults>> {
+        to: &mut Rc<Vec<WideResults>>,
+    ) {
         if docs.is_empty() {
-            return Rc::default();
+            return;
         }
+        let mut points: Vec<WidePoint<'_, T>> = emptied(std::mem::take(&mut self.shared.points));
         let maps = match at {
             At::Rest(i) | At::Lead(i) => {
                 let child = &self.lane(places[0]).trials.set.nodes().0[i];
@@ -408,31 +465,33 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         };
         let store = crate::handed::Store::default();
         let u = self.model.borrow();
-        let points: Vec<WidePoint<'_, T>> = (places.iter().enumerate())
-            .map(|(k, &p)| {
-                let lane = self.lane(p);
-                let t = lane.trials.time();
-                let cell = match at {
-                    At::Regime => lane.trials.regime_cells(),
-                    _ => None,
-                };
-                WidePoint {
-                    column: 0,
-                    group: lane.g,
-                    u: WideState::Whole(&u[..]),
-                    cell: cell.unwrap_or(&self.groups[lane.g].cells),
-                    p: &lane.ex.p,
-                    t: if maps { t.max(lane.ex.min_map_time) } else { t },
-                    store: &store,
-                    invariants: invariants.get(k).and_then(Option::as_ref),
-                    own: &[],
-                    step: None,
-                }
-            })
-            .collect();
+        points.extend(places.iter().enumerate().map(|(k, &p)| {
+            let lane = self.lane(p);
+            let t = lane.trials.time();
+            let cell = match at {
+                At::Regime => lane.trials.regime_cells(),
+                _ => None,
+            };
+            WidePoint {
+                column: 0,
+                group: lane.g,
+                u: WideState::Whole(&u[..]),
+                cell: cell.unwrap_or(&self.groups[lane.g].cells),
+                p: &lane.ex.p,
+                t: if maps { t.max(lane.ex.min_map_time) } else { t },
+                store: &store,
+                invariants: invariants.get(k).and_then(Option::as_ref),
+                own: &[],
+                step: None,
+            }
+        }));
         let batch = (!self.compact).then_some(self.lanes.len());
-        let eval = |d: &PlannedFrozen| d.wide().evaluate(self.sets, &points, batch, None);
-        Rc::new(docs.into_iter().filter_map(eval).collect())
+        let eval = |d: &&PlannedFrozen| d.wide().evaluate(self.sets, &points, batch, None);
+        let results = Rc::get_mut(to).expect("no lane reads them yet");
+        results.extend(docs.iter().filter_map(eval));
+        let points = emptied(points);
+        drop(u);
+        self.shared.points = points;
     }
 
     /// The position `at` for the lanes that stand there.
@@ -456,16 +515,15 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             },
             _ => None,
         };
-        let invariants = match leaf {
-            Some(_) => Vec::new(),
-            None => self.invariants(at, places),
-        };
-        let from = match leaf {
-            None if !places.is_empty() => self.evaluate(at, places, &invariants),
-            _ => Rc::default(),
-        };
-        if let Some(i) = leaf {
-            self.leaf(i, places);
+        let mut invariants = std::mem::take(&mut self.shared.invariants);
+        if leaf.is_none() {
+            self.invariants(at, places, &mut invariants);
+        }
+        let mut from = self.shared.take_results();
+        match leaf {
+            Some(i) => self.leaf(i, places),
+            None if !places.is_empty() => self.evaluate(at, places, &invariants, &mut from),
+            None => {}
         }
         for (k, &place) in places.iter().enumerate() {
             let ran = leaf.map(|_| {
@@ -485,6 +543,9 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             InvariantScope::offer(None);
             self.go_on(place, fault.map_or(r, Err));
         }
+        invariants.clear();
+        self.shared.invariants = invariants;
+        self.shared.keep_results(from);
     }
 
     /// The leaf at child `i` for the lanes `places`, each over its own
@@ -502,6 +563,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             trying,
             x,
             factors,
+            host: in_host,
         } = &mut lists;
         gs.clear();
         gs.extend(places.iter().map(|&p| self.lane(p).g));
@@ -572,6 +634,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                 let host = &mut HostLanes {
                     lanes: runs,
                     factors,
+                    lists: in_host,
                     scope: &scope,
                     stages: &stages,
                     group: &|n| (gs[n], &groups[gs[n]].cells),
@@ -662,6 +725,7 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         parked: (0..places).map(|_| RefCell::default()).collect(),
         done: Vec::with_capacity(batch.len()),
         here: Vec::with_capacity(places),
+        shared: SharedLists::default(),
         leaf: LeafLists::default(),
     };
     loop {

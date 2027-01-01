@@ -870,6 +870,15 @@ impl<'a> Stages<'a> {
     }
 }
 
+/// The lists of a [`HostLanes`], kept from one attempt to the next.
+#[derive(Default)]
+pub(crate) struct HostLists {
+    /// The lanes that form their Jacobian.
+    forming: Vec<usize>,
+    /// Whether each lane's matrix was factored.
+    factored: Vec<bool>,
+}
+
 /// The host's lock-step execution of a Rosenbrock attempt over a batch of
 /// [`LaneLeaf`]s (D232): each evaluation is one round of the batch
 /// ([`crate::lanes::round`]), every lane's evaluation at its cells served
@@ -880,6 +889,7 @@ pub(crate) struct HostLanes<'l, 'a, T: Scalar, S> {
     pub lanes: &'l mut [Option<LaneLeaf<'a, T>>],
     /// The lanes' factors when `static_block_lu` serves them together.
     pub factors: &'l mut StaticLanes<T>,
+    pub lists: &'l mut HostLists,
     /// Enters lane `l`'s group scope, and the scope of its faults or those of
     /// its trial, for the duration of its evaluations.
     pub scope: &'l dyn Fn(usize) -> S,
@@ -1020,16 +1030,17 @@ impl<T: Scalar, S> RosLanes for HostLanes<'_, '_, T, S> {
         }
     }
     fn jac(&mut self, ls: &[usize]) {
-        // A step attempted again after a rejection starts at the same state.
-        let ls: Vec<usize> = (ls.iter().copied())
-            .filter(|&l| !self.lane(l).jac_kept)
-            .collect();
-        for &l in &ls {
-            self.within(l, LaneLeaf::take_kept);
+        let mut forming = std::mem::take(&mut self.lists.forming);
+        forming.clear();
+        for &l in ls {
+            // A step attempted again after a rejection starts at the same state.
+            if !self.lane(l).jac_kept {
+                self.within(l, LaneLeaf::take_kept);
+                if self.lane(l).forms_jacobian() {
+                    forming.push(l);
+                }
+            }
         }
-        let forming: Vec<usize> = (ls.iter().copied())
-            .filter(|&l| self.lane(l).forms_jacobian())
-            .collect();
         if !forming.is_empty() {
             self.evaluate(
                 &forming,
@@ -1038,30 +1049,33 @@ impl<T: Scalar, S> RosLanes for HostLanes<'_, '_, T, S> {
                 LaneLeaf::jac,
             );
         }
+        self.lists.forming = forming;
     }
-    fn factor(&mut self, ls: &[usize]) -> Vec<bool> {
+    fn factor(&mut self, ls: &[usize]) -> &[bool] {
+        let mut factored = std::mem::take(&mut self.lists.factored);
+        factored.clear();
         // A pair's runs hand factors on, which are a lane's own.
-        let own = ls.iter().any(|&l| self.lane(l).role.is_some());
-        if !own {
+        if ls.iter().any(|&l| self.lane(l).role.is_some()) {
+            self.factors.leave();
+        } else {
             let m = self.lane(ls[0]).m;
             let works = ls.iter().map(|&l| {
                 let lane = self.lanes[l].as_ref().expect("an active lane");
                 (l, lane.ros_ref(), lane.cur().h)
             });
             if let Some(ok) = self.factors.factor(m, works) {
-                let ok = ok.to_vec();
+                factored.extend_from_slice(ok);
                 for &l in ls {
                     self.lane(l).count_factorization();
                     self.within(l, |lane| lane.keep_start_jacobian());
                 }
-                return ok;
             }
-        } else {
-            self.factors.leave();
         }
-        ls.iter()
-            .map(|&l| self.within(l, LaneLeaf::factor))
-            .collect()
+        if factored.is_empty() {
+            factored.extend(ls.iter().map(|&l| self.within(l, LaneLeaf::factor)));
+        }
+        self.lists.factored = factored;
+        &self.lists.factored
     }
     fn singular(&mut self, ls: &[usize]) {
         for &l in ls {

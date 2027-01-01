@@ -1914,6 +1914,7 @@ pub struct SolveEntries {
 
 /// Buffers a node's solves have let go of, which its next solves take: as
 /// many as were ever in use at once.
+#[derive(Debug)]
 pub(crate) struct Spare<B>(Mutex<Vec<B>>);
 
 impl<B> Default for Spare<B> {
@@ -1982,10 +1983,9 @@ impl<B: Refilled> std::ops::DerefMut for Lent<B> {
 
 impl<B: Refilled + Clone> Clone for Lent<B> {
     fn clone(&self) -> Self {
-        Lent {
-            of: self.of.clone(),
-            home: self.home.clone(),
-        }
+        let mut copy = Lent::of(self.home.as_ref());
+        copy.of.clone_from(&self.of);
+        copy
     }
 }
 

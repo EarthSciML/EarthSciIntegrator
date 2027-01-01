@@ -40,7 +40,7 @@ pub trait RosLanes {
     /// `J(u_n, t_n)` of each lane.
     fn jac(&mut self, lanes: &[usize]);
     /// `σI − J`, `σ = 1/(h·γ)`, factored per lane; whether each succeeded.
-    fn factor(&mut self, lanes: &[usize]) -> Vec<bool>;
+    fn factor(&mut self, lanes: &[usize]) -> &[bool];
     /// These lanes' `W` was singular: their attempt ends here.
     fn singular(&mut self, lanes: &[usize]);
     /// `f_t(u_n, t_n)` of each lane that forms it (spec/methods.md §4.2).
@@ -190,15 +190,16 @@ pub fn attempt<E: RosLanes>(m: &Rosenbrock, e: &mut E, lanes: &[usize]) {
     e.begin(lanes);
     e.jac(lanes);
     let ok = e.factor(lanes);
+    let of =
+        |want: bool| (lanes.iter().zip(ok)).filter_map(move |(&l, &ok)| (ok == want).then_some(l));
+    let singular: Vec<usize> = of(false).collect();
     // The lanes that go on: all of them, but for a singular matrix.
     let some: Vec<usize>;
-    let live = if ok.iter().all(|&ok| ok) {
+    let live = if singular.is_empty() {
         lanes
     } else {
-        let of = |want: bool| (lanes.iter().zip(&ok)).filter(move |l| *l.1 == want);
-        let singular: Vec<usize> = of(false).map(|l| *l.0).collect();
+        some = of(true).collect();
         e.singular(&singular);
-        some = of(true).map(|l| *l.0).collect();
         &some
     };
     if live.is_empty() {
@@ -236,6 +237,7 @@ mod tests {
         k: Vec<f64>,
         out: Vec<Option<RosOutcome>>,
         has_ft: Vec<bool>,
+        factored: Vec<bool>,
     }
 
     fn f(k: f64, o: &mut [f64], u: &[f64], t: f64) {
@@ -263,11 +265,12 @@ mod tests {
                 jac(self.k[l], &mut self.w[l].jac, &self.u[l], self.t[l]);
             }
         }
-        fn factor(&mut self, lanes: &[usize]) -> Vec<bool> {
-            lanes
+        fn factor(&mut self, lanes: &[usize]) -> &[bool] {
+            self.factored = lanes
                 .iter()
                 .map(|&l| self.m.factor_formed(&mut self.w[l], self.h[l]).is_some())
-                .collect()
+                .collect();
+            &self.factored
         }
         fn singular(&mut self, lanes: &[usize]) {
             for &l in lanes {
@@ -335,6 +338,7 @@ mod tests {
                 k: (0..lanes).map(|l| 2.0 + l as f64).collect(),
                 out: vec![None; lanes],
                 has_ft: vec![false; lanes],
+                factored: Vec::new(),
             };
             // Lane 2's W is singular: σ = J_00 makes σ − J_00 = 0.
             let gamma = m.w_gamma();

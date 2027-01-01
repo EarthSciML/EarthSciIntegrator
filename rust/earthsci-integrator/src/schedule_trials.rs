@@ -20,14 +20,54 @@ pub(super) struct TrialSetup<'t> {
     loc: Option<ActiveGroupLocate<'t>>,
     /// The DOFs the group's child writes (every DOF when it may write
     /// anywhere).
-    writes: Cow<'t, [usize]>,
+    writes: &'t [usize],
+    fixed: &'t GroupFixed,
+}
+
+/// What is the same in all trials of a group, found at its first.
+#[derive(Debug)]
+pub(super) struct GroupFixed {
+    /// What [`ActiveGroupLocate`] holds of the located regimes.
+    regimes: Option<(Option<Arc<crate::algebraic::HeldElements>>, bool)>,
+    /// Every DOF, for a child that may write anywhere.
+    every: Option<Vec<usize>>,
     /// The positions of the error elements and of the pure outputs among
-    /// `writes`.
+    /// the DOFs written.
     err_at: Vec<usize>,
     skipped_at: Vec<usize>,
-    varies: Option<Rc<crate::leaf::GroupVaries>>,
+    varies: Option<Arc<crate::leaf::GroupVaries>>,
     /// The error elements' tolerances, but for those documents give.
-    scales: Rc<Tolerances>,
+    scales: Arc<Tolerances>,
+}
+
+impl GroupFixed {
+    /// Of the group `gr`, in the calling thread's cell scope, in a run `ex`
+    /// of `n` DOFs.
+    fn new<T: Scalar>(ex: &Exec<'_, '_, T>, gr: &GroupRun, tol: &GroupTolerance, n: usize) -> Self {
+        let every = gr.writes.is_none().then(|| (0..n).collect::<Vec<_>>());
+        let writes = gr.writes.as_ref().or(every.as_ref()).expect("one of them");
+        let at = |j: &usize| writes.binary_search(j).expect("a written DOF");
+        // D289: what a kept Jacobian's key holds of the state and the
+        // parameters. A child that may write anywhere may change them all.
+        let varies = group_varies(tol.jacobian_reuse_mode(), || crate::leaf::GroupVaries {
+            state: writes.clone(),
+            params: match gr.writes {
+                Some(_) => increment_params(&gr.child),
+                None => (0..ex.p.len()).collect(),
+            },
+        });
+        GroupFixed {
+            regimes: tol.locate.as_ref().map(|l| {
+                let leaves = gr.leaves.iter().map(|&k| &ex.sched.leaves[k]);
+                ActiveGroupLocate::elements(l, leaves)
+            }),
+            err_at: gr.err.iter().map(at).collect(),
+            skipped_at: gr.skipped.iter().map(at).collect(),
+            varies,
+            scales: Arc::new(Tolerances::new(gr.abstol.clone(), tol.reltol)),
+            every,
+        }
+    }
 }
 
 impl<'t> TrialSetup<'t> {
@@ -42,27 +82,9 @@ impl<'t> TrialSetup<'t> {
         n: usize,
         lanes: bool,
     ) -> Self {
-        let sched = ex.sched;
-        let loc = tol.locate.as_ref().map(|l| {
-            let leaves = gr.leaves.iter().map(|&k| &sched.leaves[k]);
-            ActiveGroupLocate::new(l, leaves)
-        });
-        let writes: Cow<'t, [usize]> = match &gr.writes {
-            Some(w) => Cow::Borrowed(w),
-            None => Cow::Owned((0..n).collect()),
-        };
-        let at = |j: &usize| writes.binary_search(j).expect("a written DOF");
-        let err_at = gr.err.iter().map(at).collect();
-        let skipped_at = gr.skipped.iter().map(at).collect();
-        // D289: what a kept Jacobian's key holds of the state and the
-        // parameters. A child that may write anywhere may change them all.
-        let varies = group_varies(tol.jacobian_reuse_mode(), || crate::leaf::GroupVaries {
-            state: writes.to_vec(),
-            params: match gr.writes {
-                Some(_) => increment_params(&gr.child),
-                None => (0..ex.p.len()).collect(),
-            },
-        });
+        let fixed = tol.fixed[g].get_or_init(|| GroupFixed::new(ex, gr, tol, n));
+        let writes = gr.writes.as_ref().or(fixed.every.as_ref());
+        let located = tol.locate.as_ref().zip(fixed.regimes.as_ref());
         TrialSetup {
             gr,
             after,
@@ -70,12 +92,14 @@ impl<'t> TrialSetup<'t> {
             spec,
             g,
             tol,
-            loc,
-            writes,
-            err_at,
-            skipped_at,
-            varies,
-            scales: Rc::new(Tolerances::new(gr.abstol.clone(), tol.reltol)),
+            loc: located.map(|(locate, (held, at_cells))| ActiveGroupLocate {
+                locate,
+                held: held.clone(),
+                at_cells: *at_cells,
+                spare: &tol.regimes,
+            }),
+            writes: writes.expect("one of them"),
+            fixed,
         }
     }
 
@@ -99,9 +123,7 @@ impl<'t> TrialSetup<'t> {
 
     fn keep_jacobians<T: Scalar>(&self, a: f64) -> Option<crate::leaf::JacReuseScope> {
         let mode = self.tol.jacobian_reuse_mode();
-        self.varies
-            .clone()
-            .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, mode, v))
+        (self.fixed.varies.clone()).map(|v| crate::leaf::JacReuseScope::enter::<T>(a, mode, v))
     }
 
     /// Makes `to` what every leaf holds of the located regimes `regime` in a
@@ -118,7 +140,7 @@ impl<'t> TrialSetup<'t> {
         }
         let to = Arc::get_mut(to).expect("nothing else holds it");
         to.values.resize_with(n, Vec::new);
-        for (to, v) in to.values.iter_mut().zip(&r.values) {
+        for (to, v) in to.values.iter_mut().zip(r.values.iter()) {
             to.clone_from(v);
         }
         to.held.clone_from(&r.held);
@@ -130,23 +152,30 @@ impl<'t> TrialSetup<'t> {
         let y = &from.y;
         // D213: non-finite pure outputs reject the trial even though they
         // do not contribute to the norm.
-        if self.skipped_at.iter().any(|&j| {
+        if self.fixed.skipped_at.iter().any(|&j| {
             coarse.is_some_and(|v| !v[j].to_f64().is_finite()) || !fine[j].to_f64().is_finite()
         }) {
             return f64::NAN;
         }
         match coarse {
-            None if self.err_at.iter().all(|&j| fine[j].to_f64().is_finite()) => 0.0,
+            None if self
+                .fixed
+                .err_at
+                .iter()
+                .all(|&j| fine[j].to_f64().is_finite()) =>
+            {
+                0.0
+            }
             None => f64::NAN,
-            Some(v) if !self.err_at.is_empty() => {
+            Some(v) if !self.fixed.err_at.is_empty() => {
                 let mut sum = 0.0;
-                for (&j, &at) in self.err_at.iter().zip(&from.scales.abstol) {
+                for (&j, &at) in self.fixed.err_at.iter().zip(&from.scales.abstol) {
                     let (u0, v1, v2) = (y[j].to_f64(), v[j].to_f64(), fine[j].to_f64());
                     let sc = at + self.tol.reltol * u0.abs().max(v2.abs());
                     let r = (v2 - v1) / sc;
                     sum += r * r;
                 }
-                (sum / self.err_at.len() as f64).sqrt()
+                (sum / self.fixed.err_at.len() as f64).sqrt()
             }
             Some(_) => 0.0,
         }
@@ -168,7 +197,7 @@ struct Start<'p, T> {
     y: Vec<T>,
     /// The tolerances of the trials from here (spec/run-config.md §4.2): a
     /// repeated trial starts from the same state.
-    scales: Rc<Tolerances>,
+    scales: Arc<Tolerances>,
     history: Vec<Vec<f64>>,
     /// The leading nodes' records there, and where the runs' records begin.
     records: std::ops::Range<usize>,
@@ -247,7 +276,7 @@ pub(super) struct TrialLane<'t, 'p: 't, T: Scalar> {
     regime: Option<Regime>,
     lim: f64,
     pair: f64,
-    pair_scales: Option<Rc<Tolerances>>,
+    pair_scales: Option<Arc<Tolerances>>,
     /// The run in progress ended without a finite state, and why the
     /// last trial did, when it did.
     failed: Option<Error>,
@@ -369,7 +398,7 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
     /// The group's values are the trial's start's, and a run begins.
     fn rewind(&mut self, u: &mut [T]) {
         let start = self.start.as_ref().expect("a trial has its start");
-        put_own(u, &self.set.writes, &start.y);
+        put_own(u, self.set.writes, &start.y);
         self.history.clone_from(&start.history);
     }
 
@@ -396,7 +425,7 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
 
     /// The group's values are the trial's start's.
     pub(super) fn to_start(&self, u: &mut [T]) {
-        put_own(u, &self.set.writes, &self.at().y);
+        put_own(u, self.set.writes, &self.at().y);
     }
 
     /// A run is discarded: the records, the leaves' persistent state, the
@@ -413,11 +442,6 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
         ex.p = s.p.clone();
         self.chords.discard();
     }
-}
-
-/// Whether any element changed.
-fn any(changed: &[bool]) -> bool {
-    changed.iter().any(|&c| c)
 }
 
 impl<'p, T: Scalar> Exec<'p, '_, T> {
@@ -457,7 +481,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             if let Err(e) = run {
                 // A trial's error leaves `u` at the trial's start.
                 if begun {
-                    put_own(u, &lane.set.writes, &lane.at().y);
+                    put_own(u, lane.set.writes, &lane.at().y);
                 }
                 return Err(e);
             }
@@ -510,7 +534,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 lane.discard(self);
                 let (y1, p1) = lane.y1.take().expect("the one substep ran");
                 self.p = p1.expect("kept before a switch");
-                put_own(u, &lane.set.writes, &y1);
+                put_own(u, lane.set.writes, &y1);
                 lane.spare = y1;
             }
             Phase::End => {
@@ -519,7 +543,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 lane.before_end.0.clone_from(&self.occ);
                 lane.before_end.1 = Some(self.p.clone());
                 lane.r0 = self.tape_out.len();
-                put_own(u, &lane.set.writes, &lane.y2);
+                put_own(u, lane.set.writes, &lane.y2);
             }
             Phase::TooShort => {
                 if let Some(e) = lane.unstable.take() {
@@ -888,8 +912,8 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
 
     /// The tolerances of the trials from the state `u` the leading nodes
     /// left at their start.
-    fn trial_scales(&self, lane: &TrialLane<'_, 'p, T>, u: &[T]) -> Result<Rc<Tolerances>, Error> {
-        let (gr, tol) = (lane.set.gr, &lane.set.scales);
+    fn trial_scales(&self, lane: &TrialLane<'_, 'p, T>, u: &[T]) -> Result<Arc<Tolerances>, Error> {
+        let (gr, tol) = (lane.set.gr, &lane.set.fixed.scales);
         let scales = crate::abstol::NamedAbstol::at(
             gr.named_abstol.as_deref(),
             tol,
@@ -901,7 +925,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         )?;
         Ok(match scales {
             std::borrow::Cow::Borrowed(_) => tol.clone(),
-            std::borrow::Cow::Owned(at) => Rc::new(at),
+            std::borrow::Cow::Owned(at) => Arc::new(at),
         })
     }
 
@@ -911,7 +935,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         match lane.d.phase {
             // Accepted, without a test for crossing.
             Phase::Start | Phase::Done => {
-                put_own(u, &lane.set.writes, &lane.y2);
+                put_own(u, lane.set.writes, &lane.y2);
                 self.stamp_solves(lane.at().records.clone(), was.b - was.a);
                 lane.pre_event = lane.event_from.take();
                 if lane.pre_event.is_some() {
@@ -957,21 +981,22 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         let middle = lane.middle.take().expect("tested at the midpoint");
         // Right after an event, the elements it changed that change again
         // are taken held, for the rest of the invocation.
-        let all = either(
-            l.changed(&lane.masks, ra, &rb),
-            &l.changed(&lane.masks, ra, &middle),
-        );
+        let either_changed = |masks: &[Option<Vec<bool>>]| {
+            l.any_changed(masks, ra, &rb) || l.any_changed(masks, ra, &middle)
+        };
+        let all = either_changed(&lane.masks);
         if let Some((pre, post)) = &lane.pre_event {
             lane.masks = l.without_repeats(&lane.masks, (pre, post), ra, &rb);
             lane.masks = l.without_repeats(&lane.masks, (pre, post), ra, &middle);
         }
-        let changed = either(
-            l.changed(&lane.masks, ra, &rb),
-            &l.changed(&lane.masks, ra, &middle),
-        );
-        lane.d.ended(any(&changed));
-        if any(&changed) {
+        let crossed = either_changed(&lane.masks);
+        lane.d.ended(crossed);
+        if crossed {
             // It crossed: located, neither accepted nor rejected.
+            let changed = either(
+                l.changed(&lane.masks, ra, &rb),
+                &l.changed(&lane.masks, ra, &middle),
+            );
             let mut monitors = l.monitors(&lane.masks, &changed, ra, &rb);
             for x in l.monitors(&lane.masks, &changed, ra, &middle) {
                 if !monitors.iter().any(|y| (y.0, y.1) == (x.0, x.1)) {
@@ -1008,7 +1033,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         // the state to the switch) or once more (a switch the event did not
         // take, as where the regime comes of a solve converged only to its
         // tolerance). That trial is taken held, as without `locate` (D209).
-        if any(&all) {
+        if all {
             crate::lanes::count(&LOCATE_STATS[1], 1);
         }
         self.stamp_solves(lane.at().records.clone(), b - a);
@@ -1020,7 +1045,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             self.tape_out.truncate(r0);
             self.occ.clone_from(&lane.before_end.0);
             self.p = p_b;
-            put_own(u, &lane.set.writes, &lane.y2);
+            put_own(u, lane.set.writes, &lane.y2);
         } else {
             // `u` holds the state the leading nodes left.
             lane.carried = Some(Carried {
@@ -1170,6 +1195,6 @@ impl<T: Scalar> TrialLane<'_, '_, T> {
     fn changed(&self, masks: &[Option<Vec<bool>>], r: &Regime) -> bool {
         let l = self.set.loc.as_ref().expect("a located regime");
         let ra = self.at().regime.as_ref().expect("a located regime");
-        any(&l.changed(masks, ra, r))
+        l.any_changed(masks, ra, r)
     }
 }

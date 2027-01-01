@@ -6,8 +6,8 @@
 //! the adjoint and the frozen-tape finite differences.
 
 use crate::algebraic::{
-    run_solve, run_solve_with_entries, DaeSpec, InPlace, OutputPool, Recover, Residual,
-    ScaleInputs, SolveMethod, SolveResidual, SolveSpec, SolveStart, SolveState,
+    run_solve, run_solve_with_entries, DaeSpec, InPlace, Lent, OutputPool, Recover, Residual,
+    ScaleInputs, SolveMethod, SolveResidual, SolveSpec, SolveStart, SolveState, Spare,
 };
 use crate::config::{increment_element, parse_duration, Control, LeafNode, Node, RunConfig};
 use crate::forcing::TrialHoldScope;
@@ -233,6 +233,11 @@ pub struct GroupTolerance {
     /// Which held inputs of each held operator `hold` names and which
     /// located regime each is, found once for all its trials.
     pub(crate) masks: Arc<crate::forcing::HoldMasks>,
+    /// The values of `locate`'s document that nothing holds any more, which
+    /// its next evaluations refill.
+    regimes: Arc<Spare<Vec<Vec<f64>>>>,
+    /// Per group, what its trials need not find again.
+    fixed: Arc<[std::sync::OnceLock<trials::GroupFixed>]>,
     /// Whether the child's Rosenbrock leaves reuse Jacobians in grouped trials.
     pub reuse_jacobian: bool,
     trial_jacobian: bool,
@@ -309,7 +314,7 @@ impl std::fmt::Debug for GroupLocate {
 /// §18.6), with the elements of each entry that belong to the running
 /// group.
 struct Regime {
-    values: Vec<Vec<f64>>,
+    values: Lent<Vec<Vec<f64>>>,
     held: Option<Arc<crate::algebraic::HeldElements>>,
 }
 
@@ -356,6 +361,7 @@ struct ActiveGroupLocate<'a> {
     /// Whether the document is evaluated at `held`'s cells, and not over
     /// the whole domain.
     at_cells: bool,
+    spare: &'a Arc<Spare<Vec<Vec<f64>>>>,
 }
 
 impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
@@ -367,12 +373,12 @@ impl<'a> std::ops::Deref for ActiveGroupLocate<'a> {
 }
 
 impl ActiveGroupLocate<'_> {
-    /// `locate` for the group that runs in the calling thread's cell scope
-    /// with the leaves `leaves`.
-    fn new<'a, T: Scalar>(
+    /// The `held` and the `at_cells` of `locate` for the group that runs in
+    /// the calling thread's cell scope with the leaves `leaves`.
+    fn elements<'a, T: Scalar>(
         locate: &'a GroupLocate,
         leaves: impl Iterator<Item = &'a LeafSpec<T>>,
-    ) -> ActiveGroupLocate<'a> {
+    ) -> (Option<Arc<crate::algebraic::HeldElements>>, bool) {
         use crate::algebraic::RegimeReads;
         let mut reads = vec![RegimeReads::NotHeld; locate.located.len()];
         for l in leaves {
@@ -399,11 +405,7 @@ impl ActiveGroupLocate<'_> {
             }
         }
         let (held, at_cells) = locate.doc.regime_elements(&reads, &locate.of).unzip();
-        ActiveGroupLocate {
-            locate,
-            held,
-            at_cells: at_cells.unwrap_or(false),
-        }
+        (held, at_cells.unwrap_or(false))
     }
 
     /// The document at the model state `u`.
@@ -418,9 +420,14 @@ impl ActiveGroupLocate<'_> {
             }
             _ => crate::planned::whole_domain(),
         };
-        let values = match &self.held {
-            Some(h) => self.doc.values_held(h, &read, None, p, t).map(|v| v.0),
-            None => self.doc.values_by(&read, u.len(), p, t),
+        // Those at a group's elements are refilled at each evaluation.
+        let home = self.held.as_ref().map(|_| self.spare);
+        let mut values = Lent::of(home);
+        match &self.held {
+            Some(h) => (self.doc)
+                .values_held_into(h, &read, None, p, t, &mut values, &mut Vec::new())
+                .map(|_| ()),
+            None => (self.doc.values_by(&read, u.len(), p, t)).map(|v| *values = v),
         }
         .map_err(|m| Error::Run(format!("switching document: {m}")))?;
         drop(scope);
@@ -449,17 +456,19 @@ impl ActiveGroupLocate<'_> {
     /// The located observeds whose values differ between `a` and `b` at the
     /// group's elements, bit for bit.
     fn changed(&self, masks: &[Option<Vec<bool>>], a: &Regime, b: &Regime) -> Vec<bool> {
-        (0..self.located.len())
-            .map(|k| {
-                a.values[k]
-                    .iter()
-                    .zip(&b.values[k])
-                    .enumerate()
-                    .any(|(e, (x, y))| {
-                        masks[k].as_ref().is_none_or(|m| m[e]) && x.to_bits() != y.to_bits()
-                    })
-            })
-            .collect()
+        let each = (0..self.located.len()).map(|k| Self::differs(masks, a, b, k));
+        each.collect()
+    }
+
+    /// Whether any of [`Self::changed`] is.
+    fn any_changed(&self, masks: &[Option<Vec<bool>>], a: &Regime, b: &Regime) -> bool {
+        (0..self.located.len()).any(|k| Self::differs(masks, a, b, k))
+    }
+
+    fn differs(masks: &[Option<Vec<bool>>], a: &Regime, b: &Regime, k: usize) -> bool {
+        let mut pairs = a.values[k].iter().zip(&b.values[k]).enumerate();
+        pairs
+            .any(|(e, (x, y))| masks[k].as_ref().is_none_or(|m| m[e]) && x.to_bits() != y.to_bits())
     }
 
     /// Whether the location between `a` and any of `at` has more than one
@@ -663,12 +672,12 @@ pub struct SequenceIncrements {
 fn group_varies(
     mode: crate::leaf::JacobianReuse,
     point_key: impl FnOnce() -> crate::leaf::GroupVaries,
-) -> Option<Rc<crate::leaf::GroupVaries>> {
+) -> Option<Arc<crate::leaf::GroupVaries>> {
     use crate::leaf::JacobianReuse;
     match mode {
         JacobianReuse::Off => None,
-        JacobianReuse::Start => Some(Rc::new(point_key())),
-        JacobianReuse::Trial => Some(Rc::default()),
+        JacobianReuse::Start => Some(Arc::new(point_key())),
+        JacobianReuse::Trial => Some(Arc::default()),
     }
 }
 
@@ -1910,6 +1919,8 @@ impl<T: Scalar> Schedule<T> {
                 GroupTolerance {
                     reltol,
                     masks: Arc::new(crate::forcing::HoldMasks::new(hold.clone(), located)),
+                    regimes: Arc::default(),
+                    fixed: groups.iter().map(|_| Default::default()).collect(),
                     hold,
                     locate,
                     reuse_jacobian: reuse_jacobian != crate::leaf::JacobianReuse::Off,
@@ -8525,10 +8536,13 @@ mod tests {
             locate: &locate,
             held: Some(held.clone()),
             at_cells: true,
+            spare: &Arc::default(),
         };
-        let regime = |on, sign| Regime {
-            values: vec![on, vec![sign; 3]],
-            held: Some(held.clone()),
+        let regime = |on, sign| {
+            let mut values = Lent::of(None);
+            *values = vec![on, vec![sign; 3]];
+            let held = Some(held.clone());
+            Regime { values, held }
         };
         let pre = regime(vec![0., 0.], -1.);
         let post = regime(vec![1., 0.], 1.);

@@ -152,7 +152,7 @@ impl LeafMethod {
 /// besides the time and the held inputs (D289): everything else in the model
 /// state and the parameters is a constant of the group's invocation
 /// (spec/methods.md §18.4), so a key that leaves it out decides the same.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct GroupVaries {
     /// The model state's DOFs the group's nodes write.
     pub(crate) state: Vec<usize>,
@@ -211,7 +211,7 @@ struct TrialJacobians<T> {
     /// What a kept Jacobian's key compares under `reuse_jacobian: true`.
     /// `None` under `"trial"`, which finds its Jacobian without a key:
     /// without a list no point matches, and none is kept.
-    varies: Option<Rc<GroupVaries>>,
+    varies: Option<Arc<GroupVaries>>,
     /// `reuse_jacobian: "trial"` (D273): every step of the trial uses the
     /// start's Jacobian, and steps of one size its factors.
     trial: bool,
@@ -286,7 +286,7 @@ impl JacReuseScope {
     pub(crate) fn enter<T: Scalar>(
         start: f64,
         mode: JacobianReuse,
-        varies: Rc<GroupVaries>,
+        varies: Arc<GroupVaries>,
     ) -> Self {
         debug_assert!(mode != JacobianReuse::Off);
         let mut cache = JAC_SPARE
@@ -4160,7 +4160,7 @@ mod tests {
     fn trial_factors_are_taken_only_for_the_same_step_size() {
         use earthsci_integrator_solvers::linalg::{LinearSolver, LinsolveKind, Structure};
         let leaf = "astem";
-        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Arc::default());
         let lu = || LinearSolver::<f64>::new(LinsolveKind::DenseLu, Structure::Dense, 2).unwrap();
         let (refused, _) = trial_factor_refusals();
         // Halves of 5e-14 at t near 6.45 differ by one unit in the last
@@ -4180,7 +4180,7 @@ mod tests {
 
     #[test]
     fn second_run_releases_unmatched_trial_factors() {
-        let scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Arc::default());
         let first = scope.first_run::<f64>().unwrap();
         for k in 0..2 {
             let lu = LinearSolver::<f64>::new(LinsolveKind::DenseLu, Structure::Dense, 2).unwrap();
@@ -4195,7 +4195,7 @@ mod tests {
 
     #[test]
     fn trial_start_cache_stores_only_the_matrix() {
-        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Arc::default());
         let mut jac = MatrixStorage::zeros(Structure::Dense, 1);
         jac.add(0, 0, 2.0);
         save_trial_start_jacobian("leaf", 0.0, &jac);
@@ -4214,7 +4214,7 @@ mod tests {
         let t = 0.0;
         let u = [1.0, 2.0];
         let p = [3.0];
-        let varies = Rc::new(GroupVaries {
+        let varies = Arc::new(GroupVaries {
             state: vec![1],
             params: vec![0],
         });
@@ -4244,7 +4244,7 @@ mod tests {
 
     #[test]
     fn a_cache_without_a_key_list_matches_no_point() {
-        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Rc::default());
+        let _scope = JacReuseScope::enter::<f64>(0.0, JacobianReuse::Trial, Arc::default());
         let jac = MatrixStorage::zeros(Structure::Dense, 1);
         save_trial_jacobian("leaf", &[1.0], 0.0, &[], vec![], &jac);
         assert!(with_trial::<f64, _>(|c| c.leaves.is_empty()).unwrap());
@@ -4267,7 +4267,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "outside it differs")]
     fn trial_jacobian_checks_omitted_state_in_unit_tests() {
-        let varies = Rc::new(GroupVaries {
+        let varies = Arc::new(GroupVaries {
             state: vec![0],
             params: vec![],
         });
@@ -4279,7 +4279,7 @@ mod tests {
 
     #[test]
     fn trial_jacobian_checks_held_before_state_bits() {
-        let varies = Rc::new(GroupVaries {
+        let varies = Arc::new(GroupVaries {
             state: vec![0, 1],
             params: vec![],
         });

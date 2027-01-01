@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::lanes::LeafFaultScope;
-use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
+use crate::leaf::lanes::{HostLanes, HostLists, LaneLeaf, LaneNext, Stages};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "schedule_direct.rs"]
@@ -183,6 +183,7 @@ pub(super) fn batch<'m, T: Scalar>(
         batch.iter().map(|&g| groups[g].cells.as_ref()),
     );
     let mut factors = earthsci_integrator_solvers::ros_lanes::StaticLanes::default();
+    let mut lists = HostLists::default();
     let fail = |lane: &mut Lane, e: Error| {
         first_failed.fetch_min(lane.g, Ordering::Relaxed);
         lane.res = Some(Err(e));
@@ -277,6 +278,7 @@ pub(super) fn batch<'m, T: Scalar>(
         let mut host = HostLanes {
             lanes: &mut runs,
             factors: &mut factors,
+            lists: &mut lists,
             scope: &scope,
             stages: &stages,
             group: &|l| (batch[l], &groups[batch[l]].cells),

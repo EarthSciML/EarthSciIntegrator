@@ -16,6 +16,7 @@ use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::lifted::{
     load_lifted_plan_files_with_array_inputs, LiftedSpec, StepCells,
 };
+use earthsci_integrator::schedule::locate_stats;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -27,7 +28,7 @@ use std::path::Path;
 
 /// The most calls of a step after the first, for each of [`Substeps`], with one
 /// column at a time and with all of them together.
-const STILL_MADE: [[usize; 2]; 3] = [[3340, 3233], [7876, 7772], [16260, 16109]];
+const STILL_MADE: [[usize; 2]; 4] = [[3340, 3233], [7828, 7724], [15788, 15637], [22220, 22174]];
 
 /// How the levels' substeps are made.
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +41,15 @@ enum Substeps {
     /// as the gas-aerosol exchange of a real column: the only leaves whose
     /// levels can share the calls of their trials.
     RosenbrockTrials,
+    /// The same, and the trials find where a regime changes, as those of that
+    /// exchange do.
+    LocatedTrials,
+}
+
+impl Substeps {
+    fn rosenbrock(self) -> bool {
+        matches!(self, Self::RosenbrockTrials | Self::LocatedTrials)
+    }
 }
 
 struct Counting;
@@ -148,8 +158,10 @@ fn plain(name: &str) -> String {
 /// `PARTS` elements in a level all end at their bound; and three quantities
 /// that read the same `HANDED` values, which the plan hands on from the first
 /// to the second. Two of them also read an array that each step is given, one
-/// by itself and one through a value of it alone, which the plan keeps.
-fn column() -> Value {
+/// by itself and one through a value of it alone, which the plan keeps. Where
+/// trials locate a regime, Y's rate also depends on which side of a mark X is,
+/// which changes in each step in some levels and never in others.
+fn column(substeps: Substeps) -> Value {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures/box_relax/model.esm");
     let mut m: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
@@ -176,6 +188,12 @@ fn column() -> Value {
     for q in &shared {
         salt["variables"][q] = json!({"type": "unknown", "shape": ["cell"]});
     }
+    if substeps == Substeps::LocatedTrials {
+        let marks: Vec<f64> = (1..=LEVELS).map(|k| k as f64 / 10.0).collect();
+        salt["variables"]["mark"] =
+            json!({"type": "parameter", "shape": ["cell"], "default": marks});
+        salt["variables"]["near"] = json!({"type": "unknown", "shape": ["cell"]});
+    }
     let equations = salt["equations"].as_array_mut().unwrap();
     equations
         .push(json!({"lhs": "gain", "rhs": cell(json!({"op": "*", "args": [2.5, ix("supply")]}))}));
@@ -186,12 +204,16 @@ fn column() -> Value {
             share, ix("K"), {"op": "+", "args": [1.0, ix("C")]}]}))}));
     }
     let q = json!({"op": "+", "args": shared.iter().map(|q| ix(q)).collect::<Vec<_>>()});
+    let mut y_rate = json!({"op": "*", "args": [-1.0, ix("gain"), q, ix("Y")]});
+    if substeps == Substeps::LocatedTrials {
+        let above = json!({"op": ">", "args": [ix("X"), ix("mark")]});
+        equations.push(json!({"lhs": "near", "rhs": cell(
+            json!({"op": "ifelse", "args": [above, 1.0, 0.5]}))}));
+        y_rate = json!({"op": "*", "args": [ix("near"), y_rate]});
+    }
     let rates = [
         ("X", json!({"op": "*", "args": [-0.5, q, ix("X")]})),
-        (
-            "Y",
-            json!({"op": "*", "args": [-1.0, ix("gain"), q, ix("Y")]}),
-        ),
+        ("Y", y_rate),
         ("C", json!({"op": "*", "args": [ix("supply"), q]})),
     ];
     for (x, rate) in rates {
@@ -234,7 +256,7 @@ const STEPS: usize = 2;
 fn run_config(substeps: Substeps) -> Value {
     let leaf = |op: &str| {
         let mut leaf = json!({"leaf": op, "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}});
-        if substeps == Substeps::RosenbrockTrials {
+        if substeps.rosenbrock() {
             leaf["alg"] = json!("ROS2");
             leaf["linsolve"] = json!("dense_lu");
         }
@@ -267,6 +289,12 @@ fn run_config(substeps: Substeps) -> Value {
         Substeps::Trials => groups["tolerance"] = json!({"reltol": 0.5, "abstol": 0.1}),
         Substeps::RosenbrockTrials => {
             groups["tolerance"] = json!({"reltol": 0.5, "abstol": 0.1, "reuse_jacobian": "trial"});
+        }
+        Substeps::LocatedTrials => {
+            groups["tolerance"] = json!({
+                "reltol": 0.5, "abstol": 0.1, "reuse_jacobian": "trial",
+                "hold": ["Salt.near"], "locate": ["Salt.near"]
+            });
         }
     }
     json!({
@@ -335,6 +363,11 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
             "rosenbrock",
             "found by trials of Rosenbrock leaves",
         ),
+        (
+            Substeps::LocatedTrials,
+            "located",
+            "found by trials that locate a regime",
+        ),
     ];
     for ((substeps, name, how), may_make) in kinds.into_iter().zip(STILL_MADE) {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -351,7 +384,7 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
             "models": {"Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]}}
         });
         let files = [
-            ("column.esm", column()),
+            ("column.esm", column(substeps)),
             ("host.esm", host),
             ("run.json", run_config(substeps)),
         ];
@@ -369,7 +402,13 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
         )
         .unwrap();
         let mut spec = LiftedSpec::new(loaded, Some(&[STEPS as f64])).unwrap();
+        let (crossed, ..) = locate_stats();
         for (chunk, may) in [1, COLUMNS].into_iter().zip(may_make) {
+            if substeps == Substeps::LocatedTrials {
+                // Its levels share calls of a size that depends on the step:
+                // the memory for each size is made when it is first met.
+                calls(&mut spec, chunk, false);
+            }
             let (made, _) = calls(&mut spec, chunk, false);
             let what = format!(
                 "substeps {how}, {chunk} columns at a time: {made} calls in a step, and it may make {may}"
@@ -385,6 +424,8 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
                 }
             }
         }
+        let located = locate_stats().0 > crossed;
+        assert_eq!(located, substeps == Substeps::LocatedTrials, "{how}");
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
