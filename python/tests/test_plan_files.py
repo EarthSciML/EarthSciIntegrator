@@ -26,7 +26,6 @@ from earthsci_integrator.schedule import (
     LeafNode,
     MapNode,
     PrecisionRoles,
-    PseudoTransient,
     SequenceNode,
     SolveNode,
     StepOptions,
@@ -146,9 +145,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
             case EveryNode():
                 return node.hold == "none"
             case SolveNode():
-                iteration, linsolve = node.method.iteration, node.method.linsolve
-                if isinstance(iteration, PseudoTransient) and iteration.step_limit:
-                    return False
+                linsolve = node.method.linsolve
                 return linsolve is None or linsolve.kind in SOLVE_LINSOLVES
             case _:
                 return False
@@ -228,6 +225,17 @@ def test_a_plan_that_writes_gradients_by_data_is_refused(plan):
     edit(plan, lambda raw: raw.update(gradient_output=entry))
     load_plan_files(plan)
     with pytest.raises(UnsupportedError, match="gradient_output"):
+        load_plan(plan)
+
+
+def test_an_operator_evaluated_for_several_states_in_turn_is_refused(plan):
+    """One state of its documents stands for each of the states (spec/plan.md §7.8)."""
+    raw = json.loads((plan / "plan.json").read_text())
+    name = min(raw["operators"])
+    entry = {"state": "A_each.state", "states": ["A.x", "A.y"]}
+    edit(plan, lambda raw: raw["operators"][name].update(applied=entry))
+    load_plan_files(plan)
+    with pytest.raises(UnsupportedError, match=rf"operators\.{name}\.applied"):
         load_plan(plan)
 
 
