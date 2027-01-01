@@ -750,9 +750,6 @@ impl WideDoc<'_> {
                 calls.resize(n.max(calls.len()), calls[0]);
             }
             crate::profile::document(&doc.label, crate::profile::At::Cells, g.len(), || {
-                if matches!(points[g[0]].u, WideState::Whole(_)) {
-                    crate::lanes::count_cells_together(g.len());
-                }
                 lanes.eval_strict(&calls, g.len(), &mut |k, column| {
                     let l = g[k];
                     match column {

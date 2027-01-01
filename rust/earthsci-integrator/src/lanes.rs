@@ -2417,6 +2417,9 @@ impl CellLanes {
                 };
                 at += n;
                 let served = (lanes.iter().enumerate()).filter_map(|(l, e)| Some((l, (*e)?)));
+                if d == 0 {
+                    count_cells_together(lanes.iter().flatten().count());
+                }
                 match &done {
                     Ok(()) => {
                         served.for_each(|(l, e)| sink(e, Ok((&s.du, doc.lanes.capacity(), l))))
