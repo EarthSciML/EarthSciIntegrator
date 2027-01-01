@@ -261,12 +261,21 @@ struct NodeStats {
     groups: Vec<[u64; 3]>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct DocStats {
     evaluations: u64,
     served: u64,
     seconds: f64,
+    /// Of the evaluations, those over the whole domain inside a group, and
+    /// why, each reason once (spec/methods.md §18.5).
+    in_groups: u64,
+    reasons: Vec<Arc<str>>,
 }
+
+/// Why a document that has an evaluation at the group's cells is evaluated
+/// over the whole domain inside a group (spec/profile.md §3.5).
+pub(crate) const BEYOND_THE_GROUP: &str = "its values are used beyond the group's cells, or a \
+     document used with it has no evaluation there";
 
 #[derive(Debug)]
 struct Layout {
@@ -439,6 +448,16 @@ pub(crate) fn document<R>(name: &str, at: At, served: usize, f: impl FnOnce() ->
     timed_document(name, at, f, |_| served, true)
 }
 
+/// [`document`] of an evaluation over the whole domain; `whole` says why it
+/// is not at a group's cells, `None` outside a group.
+#[inline]
+pub(crate) fn whole_document<R>(name: &str, whole: Option<Arc<str>>, f: impl FnOnce() -> R) -> R {
+    if !active() {
+        return f();
+    }
+    timed_document_because(name, At::Domain, f, |_| 0, true, whole)
+}
+
 /// Counts a whole-domain evaluation whose cached result survives a node replay.
 pub(crate) fn cached_document<R>(name: &str, f: impl FnOnce() -> R) -> R {
     timed_document(name, At::Domain, f, |_| 0, false)
@@ -468,6 +487,18 @@ fn timed_document<R>(
     served: impl FnOnce(&R) -> usize,
     discard_on_replay: bool,
 ) -> R {
+    timed_document_because(name, at, f, served, discard_on_replay, None)
+}
+
+#[inline]
+fn timed_document_because<R>(
+    name: &str,
+    at: At,
+    f: impl FnOnce() -> R,
+    served: impl FnOnce(&R) -> usize,
+    discard_on_replay: bool,
+    whole: Option<Arc<str>>,
+) -> R {
     if !active() {
         return f();
     }
@@ -480,14 +511,14 @@ fn timed_document<R>(
         && crate::lanes::node_stopped().is_some()
     {
         let name = name.to_owned();
-        crate::lanes::profile_update(move || record_document(&name, at, served, dt));
+        crate::lanes::profile_update(move || record_document(&name, at, served, dt, whole.clone()));
     } else {
-        record_document(name, at, served, dt);
+        record_document(name, at, served, dt, whole);
     }
     r
 }
 
-fn record_document(name: &str, at: At, served: usize, dt: f64) {
+fn record_document(name: &str, at: At, served: usize, dt: f64, whole: Option<Arc<str>>) {
     let mut t = table();
     if !t.documents.contains_key(name) {
         t.documents.insert(name.to_string(), Default::default());
@@ -496,6 +527,12 @@ fn record_document(name: &str, at: At, served: usize, dt: f64) {
     d.evaluations += 1;
     d.served += served as u64;
     d.seconds += dt;
+    if let Some(why) = whole {
+        d.in_groups += 1;
+        if !d.reasons.contains(&why) {
+            d.reasons.push(why);
+        }
+    }
 }
 
 /// Adds `n` to the counter `c` of the node `id`.
@@ -745,17 +782,22 @@ pub fn report() -> Value {
     let mut documents = Vec::new();
     for (name, by_at) in docs {
         for at in [At::Domain, At::Cells, At::Lanes, At::LaneBuild] {
-            let d = by_at[at as usize];
+            let d = &by_at[at as usize];
             if d.evaluations == 0 {
                 continue;
             }
-            documents.push(json!({
+            let mut row = json!({
                 "document": name,
                 "at": at.name(),
                 "evaluations": d.evaluations,
                 "served": d.served,
                 "seconds": secs(d.seconds),
-            }));
+            });
+            if d.in_groups > 0 {
+                row["in_groups"] = json!(d.in_groups);
+                row["reason"] = json!(d.reasons.join("; "));
+            }
+            documents.push(row);
         }
     }
     let mut run = Map::new();
@@ -1010,6 +1052,9 @@ pub fn format_table(r: &Value) -> String {
                 s.map_or("-".into(), |x| format!("{x:.3}")),
                 s.map_or("-".into(), |x| format!("{:.4}", 1e3 * x / n.max(1) as f64)),
             );
+            if let Some(why) = d["reason"].as_str() {
+                let _ = writeln!(o, "    {} inside groups: {why}", u(&d["in_groups"]));
+            }
         }
     }
     o

@@ -309,7 +309,10 @@ def test_a_plan_made_without_an_adjoint(alg, tmp_path):
     wanted = adjoint("Oscillator.y", wrt=["u0"])
     made = gradient(load_plan(directory, adjoint=wanted))
     other = oscillator_plan(tmp_path / "with", adjoint("Oscillator.y"), node)
-    np.testing.assert_array_equal(made.u0, gradient(load_plan(other, adjoint=wanted)).u0)
+    # an explicit step's plan with an adjoint has a document of the product instead
+    np.testing.assert_allclose(
+        made.u0, gradient(load_plan(other, adjoint=wanted)).u0, rtol=1e-14, atol=0
+    )
     with pytest.raises(UnsupportedError, match=r"operator 'oscillator', which has no vjp_p.*root"):
         gradient(load_plan(directory, adjoint=adjoint("Oscillator.y")))
 

@@ -566,7 +566,7 @@ Under D10 the replay is **bitwise** equal to the forward pass, so the replay-ver
 
 | Primitive | Source |
 |---|---|
-| `vjp_u`, `vjp_p` (including array parameters), `vjp_forcing` | EarthSciASTDiff band models in both languages (U7). Recurrence and scan operators get dedicated VJP models (U9). |
+| `vjp_u`, `vjp_p` (including array parameters), `vjp_forcing` | EarthSciASTDiff band models in both languages (U7). `vjp_u` of an operator whose Jacobian no reverse step forms (explicit leaves, the explicit part of IMEX) is a product document of its own, not the transposed bands (spec/plan.md §6.6). Recurrence and scan operators get dedicated VJP models (U9). |
 | Rosenbrock second order: `∇_u`, `∇_p`, `∇_F` of `μᵀJ(u)w`, and `∂f_t/∂u` where a method uses `f_t` (nonzero inside forcing brackets) | Second-order band models, one contraction per step (U8) |
 | `Wᵀ` solves | Reused factorizations for Rosenbrock; the exact system at each converged stage for SDIRK (§6.1, D42) |
 
