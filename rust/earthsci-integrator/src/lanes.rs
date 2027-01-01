@@ -79,6 +79,7 @@ impl LaneDoc {
         state_source: &dyn Fn(&str) -> Option<Source>,
         what: &str,
     ) -> Result<LaneDoc, String> {
+        doc.whole_field()?;
         let prog = doc.prog.clone();
         let lanes = prog
             .program()
@@ -1949,6 +1950,7 @@ impl CellLanes {
     /// another cell along a set, a block without a set, a block with an
     /// auxiliary input).
     pub(crate) fn new(doc: &Document, sets: &[String]) -> Option<Arc<CellLanes>> {
+        doc.whole_field().ok()?;
         let prog = doc.prog.program();
         let kind = LaneKind::Columns {
             sets: sets.to_vec(),

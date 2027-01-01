@@ -167,11 +167,14 @@ fn a_plan_in_memory_runs_with_other_values() {
         let lp: earthsci_integrator::planned::LoadedPlan<f64> = lp;
         let passes = lp.passes.clone();
         let builds = passes.summary().builds;
+        let initial = lp.initial.clone().unwrap();
         let mut server = Server::new(lp).unwrap();
         let (mut u, mut p) = server.initial(values).unwrap();
-        if !values.is_empty() {
-            assert_eq!(passes.summary().builds, builds + 1);
-        }
+        // No `ic` equation reads the values, so the start is the plan's with
+        // the given states and builds nothing; a build of it gives the same.
+        assert_eq!(passes.summary().builds, builds);
+        assert_eq!(u, initial.rebuilt(values).unwrap());
+        assert_eq!(passes.summary().builds, builds + 1);
         server.apply(values, &mut u, &mut p).unwrap();
         let out = server.run(&u, &p).unwrap();
         server.states_json(&out.outputs).to_string()

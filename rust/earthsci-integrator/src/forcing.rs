@@ -675,6 +675,9 @@ pub struct ForcingTimeline {
     inputs: Arc<ArrayInputsRegistry>,
     /// The plan's kept document (spec/plan.md §6.12, D250), once built.
     kept: Arc<std::sync::OnceLock<Arc<crate::planned::Kept>>>,
+    /// The lifted values that follow the state of the plan's own components
+    /// (spec/plan.md §7.8).
+    following: Arc<std::sync::OnceLock<Arc<crate::planned::Following>>>,
     /// The thread budget of the whole-domain evaluations of the plan's
     /// documents, shared by their programs (spec/partitioning.md §4,
     /// D270); the run's executor thread count sets it
@@ -752,6 +755,7 @@ impl ForcingTimeline {
             at_boundary: vec![Forcing::empty()],
             inputs: Arc::default(),
             kept: Arc::default(),
+            following: Arc::default(),
             threads: DocumentThreads::default(),
             adjoint: Arc::default(),
             call_sizes: Default::default(),
@@ -798,6 +802,16 @@ impl ForcingTimeline {
     /// is built.
     pub(crate) fn set_kept(&self, kept: Arc<crate::planned::Kept>) {
         let _ = self.kept.set(kept);
+    }
+
+    /// The lifted values that follow the state, once they are set.
+    pub(crate) fn following(&self) -> Option<&Arc<crate::planned::Following>> {
+        self.following.get()
+    }
+
+    /// Sets them, before any document that reads one is built.
+    pub(crate) fn set_following(&self, following: Arc<crate::planned::Following>) {
+        let _ = self.following.set(following);
     }
 
     /// The versions of the array parameters' values.
@@ -1074,6 +1088,7 @@ impl ForcingTimeline {
             at_boundary,
             inputs: Arc::default(),
             kept: Arc::default(),
+            following: Arc::default(),
             threads: DocumentThreads::default(),
             adjoint: Arc::default(),
             call_sizes: Default::default(),

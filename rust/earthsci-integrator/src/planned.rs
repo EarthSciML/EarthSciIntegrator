@@ -22,6 +22,7 @@ use crate::forcing::{
     plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
     PlanForcing, StartScope, StepScope, TrialHoldScope,
 };
+pub use crate::initial_states::InitialStates;
 use crate::operator::{
     Call, ColumnOver, ColumnVariables, JacOverScratch, MatrixStorage, MuPair, Operator, Structure,
 };
@@ -86,7 +87,7 @@ fn build_input(
 
 /// [`build_input`]'s Problem without a program, for an initial state
 /// (`label` in the plan's pass tally).
-fn build_native_problem(
+pub(crate) fn build_native_problem(
     label: &str,
     input: ProblemInput<'_>,
     tspan: (f64, f64),
@@ -108,7 +109,7 @@ fn build_native_problem(
 /// The options of a plan document's Problem: built `native` (its program is
 /// compiled by the run's compiler), and an unknown the model gives no
 /// starting value starts from NaN: a run supplies it (D218, D229).
-fn native_options(
+pub(crate) fn native_options(
     runtime_array_parameters: RuntimeArrayParameters,
     base_path: Option<std::path::PathBuf>,
 ) -> impl FnMut() -> Result<ProblemOptions, String> {
@@ -185,7 +186,7 @@ impl ArraySlots {
 /// The shaped parameters with a value and no `update` that the document
 /// `doc` declares, by flattened name (`Model.Sub.x`): those
 /// EarthSciAST's `runtime_array_parameters` can keep in slots.
-fn declared_array_parameters(doc: &Value) -> BTreeSet<String> {
+pub(crate) fn declared_array_parameters(doc: &Value) -> BTreeSet<String> {
     fn walk(model: &Value, prefix: &str, out: &mut BTreeSet<String>) {
         for (name, v) in model["variables"].as_object().into_iter().flatten() {
             let shaped = v["shape"].as_array().is_some_and(|s| !s.is_empty());
@@ -329,6 +330,9 @@ struct PlanDocs<'a> {
     /// Under named array slots, the array parameters the documents built so
     /// far declare (D265): one of them a run may not set is baked.
     declared: RefCell<BTreeSet<String>>,
+    /// The states of the documents that stand for others (spec/plan.md §7.8):
+    /// a document may declare them, and none is a state of the run.
+    stand_ins: BTreeSet<String>,
 }
 
 impl<'a> PlanDocs<'a> {
@@ -339,6 +343,7 @@ impl<'a> PlanDocs<'a> {
             builds,
             kept,
             declared: RefCell::default(),
+            stand_ins: BTreeSet::new(),
         }
     }
 
@@ -2081,6 +2086,145 @@ impl ScopedArrayInputs {
     }
 }
 
+impl ArrayInputGuard {
+    /// Leaves the scope of a leaf's array inputs until it is dropped.
+    fn suspend() -> ArrayInputGuard {
+        ArrayInputGuard(SCOPED_ARRAY_INPUTS.with(|scope| scope.replace(None)))
+    }
+}
+
+/// The lifted values that follow the state of a lift's host (spec/plan.md
+/// §7.8), array parameters of the host's documents: a document that reads one
+/// has it evaluated anew at each of its evaluations, at the same state.
+pub(crate) struct Following {
+    names: BTreeSet<String>,
+    /// The documents that read some, by their names in the profile. A document
+    /// declares parameters it does not read, too.
+    documents: BTreeSet<String>,
+    source: std::sync::OnceLock<Source>,
+}
+
+/// What evaluates the values, and where the host's vector holds its states:
+/// each one's first element and their number.
+struct Source {
+    // The host owns the cells. Their input evaluators retain this timeline.
+    values: std::sync::Weak<dyn AtState>,
+    states: Vec<(String, usize, usize)>,
+}
+
+/// Values over the whole field, by name.
+pub(crate) type Fields = HashMap<String, Arc<[f64]>>;
+
+/// What evaluates the lifted values.
+pub(crate) trait AtState: Send + Sync {
+    /// Those the host's document `label` reads, at the host's state `u`, its
+    /// parameters `p` and the time `t`.
+    fn values(&self, label: &str, u: &[f64], p: &[f64], t: f64) -> Result<Fields, String>;
+}
+
+impl std::fmt::Debug for Following {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Following").field(&self.names).finish()
+    }
+}
+
+impl Following {
+    pub(crate) fn new(names: BTreeSet<String>, documents: BTreeSet<String>) -> Arc<Self> {
+        Arc::new(Following {
+            names,
+            documents,
+            source: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn set_source(
+        &self,
+        values: Arc<dyn AtState>,
+        states: &BTreeMap<String, (usize, Vec<usize>)>,
+    ) {
+        let states = states.iter();
+        let states = states.map(|(x, (at, own))| (x.clone(), *at, own.iter().product()));
+        let states = states.collect();
+        let values = Arc::downgrade(&values);
+        let _ = self.source.set(Source { values, states });
+    }
+
+    /// The forcing slots of `prog` that take one of the values, for a document
+    /// whose state has the layout `dofs`.
+    fn slots(self: &Arc<Self>, prog: &RhsProgram, dofs: &Dofs) -> Option<FollowingSlots> {
+        let slots = prog.forcing_slots().iter().enumerate();
+        let mine: Vec<(usize, String)> = slots
+            .filter(|(_, s)| self.names.contains(&s.name))
+            .map(|(i, s)| (i, s.name.clone()))
+            .collect();
+        let starts = dofs.states.iter().map(|(x, (at, _))| (x.clone(), *at));
+        (!mine.is_empty()).then(|| FollowingSlots {
+            of: Arc::clone(self),
+            slots: mine.into(),
+            starts: Arc::new(starts.collect()),
+        })
+    }
+
+    /// The host's vector out of a document's `u`, which holds the states at
+    /// `starts` and, as a map's does, may have others beside them.
+    fn of_host<'u>(
+        states: &[(String, usize, usize)],
+        starts: &BTreeMap<String, usize>,
+        u: &'u [f64],
+    ) -> Result<std::borrow::Cow<'u, [f64]>, String> {
+        let n = states.iter().map(|(_, at, len)| at + len).max();
+        let n = n.unwrap_or(0);
+        let moved = |(x, at, _): &(String, usize, usize)| starts.get(x) != Some(at);
+        if u.len() == n && !states.iter().any(moved) {
+            return Ok(u.into());
+        }
+        let mut out = vec![0.0; n];
+        for (x, at, len) in states {
+            let from = starts.get(x).and_then(|s| u.get(*s..s + len));
+            let from = from.ok_or_else(|| format!("its state does not hold {x}"))?;
+            out[*at..at + len].copy_from_slice(from);
+        }
+        Ok(out.into())
+    }
+
+    /// `set` with the values of the document `label` in their slots. A slot
+    /// without one is of a value the document does not read.
+    fn fill(
+        &self,
+        mut set: ForcingSet,
+        FollowingSlots { slots, starts, .. }: &FollowingSlots,
+        label: &str,
+        (u, p, t): (&[f64], &[f64], f64),
+    ) -> Result<ForcingSet, String> {
+        let source = self.source.get().ok_or("the cells are not loaded yet")?;
+        let u = Self::of_host(&source.states, starts, u)?;
+        // The cells' documents are evaluated as between two pieces: neither
+        // the array inputs of the leaf that asks nor its cells are theirs.
+        let _inputs = ArrayInputGuard::suspend();
+        let _cells = CellScope::suspend();
+        let cells = source.values.upgrade().ok_or("the cells were dropped")?;
+        let values = cells.values(label, &u, p, t)?;
+        for (slot, name) in slots.iter() {
+            let Some(value) = values.get(name) else {
+                continue;
+            };
+            set = set
+                .replace(*slot, Arc::clone(value))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(set)
+    }
+}
+
+/// The slots of a document that take lifted values.
+#[derive(Clone)]
+struct FollowingSlots {
+    of: Arc<Following>,
+    slots: Arc<[(usize, String)]>,
+    /// Where the document's state holds each state's first element.
+    starts: Arc<BTreeMap<String, usize>>,
+}
+
 impl Drop for ArrayInputGuard {
     fn drop(&mut self) {
         SCOPED_ARRAY_INPUTS.with(|scope| scope.replace(self.0.take()));
@@ -2353,9 +2497,14 @@ pub(crate) struct Document {
     /// values and, per held observed in order, the program offset of its
     /// state in this document.
     held: Option<(Arc<HeldState>, HeldBinding)>,
+    /// The held values that an operator evaluated for several states has once
+    /// for all of them (spec/plan.md §7.8), as those of `held`.
+    held_once: Option<(Arc<HeldState>, Vec<usize>)>,
     /// A reader of handed-on values (spec/plan.md §6.14, D262): its handed
     /// states, set from the open spans' values at every evaluation.
     handed: crate::handed::Binding,
+    /// The lifted values it reads that follow the state (§7.8).
+    following: Option<FollowingSlots>,
     /// Its evaluations at cells, by cell sets, built on first use inside a
     /// [`CellScope`] (D196); `None` for sets it has no cell program over.
     at_cells: ScopePrograms,
@@ -2381,7 +2530,7 @@ type LaneSlot = Arc<std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>>;
 
 /// A document's name in the run profile (spec/profile.md §3.5): its plan
 /// file's name without the `.esm` extension.
-fn profile_name(path: &str) -> String {
+pub(crate) fn profile_name(path: &str) -> String {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     file.strip_suffix(".esm").unwrap_or(file).to_string()
 }
@@ -2478,6 +2627,13 @@ impl CellScope {
         let next = (!sets.is_empty()).then_some((sets, cells));
         CellScope {
             prev: CELL_SCOPE.with(|c| std::mem::replace(&mut *c.borrow_mut(), next)),
+        }
+    }
+
+    /// Leaves the scope until it is dropped.
+    fn suspend() -> CellScope {
+        CellScope {
+            prev: CELL_SCOPE.with(|c| c.borrow_mut().take()),
         }
     }
 }
@@ -2739,9 +2895,13 @@ impl HeldState {
             averaged: None,
             step_start: None,
         };
-        state.initial = state
-            .sample(u, p, t)
-            .map_err(|e| format!("at the initial state: {e}"))?;
+        state.initial = match state.values.waits() {
+            // Read by nothing: a document that would is not evaluated then.
+            true => state.slots.iter().map(|s| vec![f64::NAN; s.1]).collect(),
+            false => state
+                .sample(u, p, t)
+                .map_err(|e| format!("at the initial state: {e}"))?,
+        };
         Ok(state)
     }
 
@@ -3039,6 +3199,8 @@ impl Document {
             kept,
             timeline.array_versions(),
         ));
+        let following = timeline.following();
+        let following = following.and_then(|f| f.slots(prog.program(), dofs));
         let prog = Arc::new(prog);
         timeline.register(&prog);
         // §6.13 (D269): its invariant states, set at every evaluation.
@@ -3076,13 +3238,67 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            held_once: None,
             handed,
+            following,
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
             relax_cells: Mutex::new(Vec::new()),
             results: None,
             label: String::new(),
         })
+    }
+
+    /// The program's forcing set at the parameters `p` and the time `t`. A
+    /// lifted value that follows the state takes its value at `u`, the whole
+    /// state; `None` where a caller has only a part of it.
+    fn inputs<T: Scalar>(&self, u: Option<&[T]>, p: &[f64], t: f64) -> Result<ForcingSet, String> {
+        let forcing = self.timeline.at(t);
+        let set = self.array_inputs.forcing_set(&self.prog, forcing, p)?;
+        let Some(following) = self.reads_following() else {
+            return Ok(set);
+        };
+        let Some(u) = u else {
+            return Err(self.whole_field().expect_err("it reads one"));
+        };
+        let u: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        (following.of).fill(set, following, &self.label, (&u, p, t))
+    }
+
+    /// The lifted values the document takes at the state of each evaluation.
+    fn reads_following(&self) -> Option<&FollowingSlots> {
+        let of = self.following.as_ref()?;
+        of.of.documents.contains(&self.label).then_some(of)
+    }
+
+    /// Whether the document reads values that the cells give, itself or through
+    /// its held inputs, so that it has none while the plan is loaded: the cells
+    /// start from the host's initial state. Its first evaluation is the run's.
+    fn waits(&self) -> bool {
+        let held = self.held.iter().map(|h| &h.0);
+        let held = held.chain(self.held_once.iter().map(|h| &h.0));
+        self.reads_following().is_some() || held.into_iter().any(|h| h.values.waits())
+    }
+
+    /// Evaluates the document at the initial state, to refuse at the load what
+    /// has no value there.
+    fn check_at(&self, u: &[f64], p: &[f64], t: f64) -> Result<(), String> {
+        match self.waits() {
+            true => Ok(()),
+            false => self.eval(u, p, t, |_| ()),
+        }
+    }
+
+    /// Refuses an evaluation at a part of the field to a document that reads
+    /// lifted values that follow the state (§7.8).
+    pub(crate) fn whole_field(&self) -> Result<(), String> {
+        match self.reads_following() {
+            None => Ok(()),
+            Some(following) => Err(format!(
+                "{} reads {}, a lifted value that follows the state, and is evaluated over the whole field only (spec/plan.md §7.8)",
+                self.label, following.slots[0].1
+            )),
+        }
     }
 
     /// This document for a reader that takes only the places `slots` of the
@@ -3119,13 +3335,45 @@ impl Document {
         self.cells_over(&sets).map(|c| (c, cells))
     }
 
+    /// Whether it reads held values.
+    pub(crate) fn holds(&self) -> bool {
+        self.held.is_some() || self.held_once.is_some()
+    }
+
     /// Whether an evaluation here is at the current scope's cells and reads
     /// the state only there ([`Document::eval_by`]).
     fn plain_at_cells(&self) -> bool {
-        self.held.is_none()
+        !self.holds()
             && self.remap.is_none()
             && self.shifts.is_empty()
             && self.scope_cells().is_some()
+    }
+
+    /// This document with its state `stand_in` read from `state`
+    /// ([`Program::standing_for`]).
+    fn standing_for(&self, stand_in: &str, state: &str, dofs: &Dofs) -> Result<Document, String> {
+        let prog = Arc::new(self.prog.standing_for(stand_in, state, dofs)?);
+        let following = self.following.as_ref();
+        let following = following.and_then(|f| f.of.slots(prog.program(), dofs));
+        self.timeline.register(&prog);
+        Ok(Document {
+            prog,
+            p_index: self.p_index.clone(),
+            array_inputs: self.array_inputs.clone(),
+            timeline: self.timeline.clone(),
+            shifts: Vec::new(),
+            remap: None,
+            held: None,
+            held_once: None,
+            handed: crate::handed::Binding::default(),
+            following,
+            at_cells: Mutex::new(Vec::new()),
+            relax_lanes: Mutex::new(Vec::new()),
+            relax_cells: Mutex::new(Vec::new()),
+            sources: Default::default(),
+            results: self.results.clone(),
+            label: self.label.clone(),
+        })
     }
 
     /// Whether the document has an evaluation at cells of `sets` (built
@@ -3379,9 +3627,7 @@ impl Document {
             ParamSource::Fixed(x) => x,
         };
         crate::profile::document(&self.label, crate::profile::At::Domain, 0, || {
-            let fs = self
-                .array_inputs
-                .forcing_set(&self.prog, self.timeline.at(t), p)?;
+            let fs = self.inputs(Some(u), p, t)?;
             let mut keep = Vec::new();
             self.handed.values(false, &mut keep)?;
             eval_state(
@@ -3462,7 +3708,7 @@ impl Document {
         t: f64,
         g: impl FnOnce(&[f64]) -> R,
     ) -> Result<R, String> {
-        let scoped = (self.held.is_none() && self.remap.is_none() && self.shifts.is_empty())
+        let scoped = (!self.holds() && self.remap.is_none() && self.shifts.is_empty())
             .then(|| self.scope_cells())
             .flatten();
         let Some((sc, cells)) = scoped else {
@@ -3502,9 +3748,7 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let fs = self
-            .array_inputs
-            .forcing_set(&self.prog, self.timeline.at(t), p)?;
+        let fs = self.inputs::<f64>(None, p, t)?;
         let mut keep = Vec::new();
         self.handed.values(true, &mut keep)?;
         let extra = self.handed.extra(&[], &keep);
@@ -3578,27 +3822,32 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let fs = self
-            .array_inputs
-            .forcing_set(&self.prog, self.timeline.at(t), p)?;
+        let fs = self.inputs(scoped.is_none().then_some(u), p, t)?;
         // §6.14: a reader's handed states.
         let mut keep = Vec::new();
         self.handed.values(scoped.is_some(), &mut keep)?;
-        if let Some((state, binding)) = &self.held {
+        if self.holds() {
             // §5.4.1: the held states from the values held at the step's
             // start.
             let scope = StepScope::holds();
-            let id = Arc::as_ptr(state) as usize;
-            let current = match &scope {
-                Some(holds) => Some(holds.get(id).ok_or_else(|| {
+            let id = |state: &Arc<HeldState>| Arc::as_ptr(state) as usize;
+            let current = |state| {
+                match &scope {
+                Some(holds) => holds.get(id(state)).map(Some).ok_or_else(|| {
                     "its held inputs were not evaluated at the start of a step (spec/plan.md §5.4.1)".to_string()
-                })?),
-                None => None,
+                }),
+                None => Ok(None),
+            }
             };
-            let vals = current.as_deref().unwrap_or(&state.initial);
-            let offs = match binding {
-                HeldBinding::State(offs) => offs,
-                HeldBinding::Array(slots) => {
+            let mut taken: Vec<(&Arc<HeldState>, Option<HeldValues>, &[usize])> = Vec::new();
+            match &self.held {
+                None => {}
+                Some((state, HeldBinding::State(offs))) => {
+                    taken.push((state, current(state)?, offs))
+                }
+                Some((state, HeldBinding::Array(slots))) => {
+                    let current = current(state)?;
+                    let vals = current.as_deref().unwrap_or(&state.initial);
                     let fill = || {
                         let mut set = fs.clone();
                         for (&slot, v) in slots.iter().zip(vals) {
@@ -3608,8 +3857,8 @@ impl Document {
                         }
                         Ok(set)
                     };
-                    let set = match scope {
-                        Some(holds) => holds.forcing_set(id, fs.epoch(), fill)?,
+                    let set = match &scope {
+                        Some(holds) => holds.forcing_set(id(state), fs.epoch(), fill)?,
                         None => fill()?,
                     };
                     if let Some((sc, cells)) = scoped {
@@ -3635,12 +3884,15 @@ impl Document {
                         g,
                     );
                 }
-            };
-            let extra: Vec<(usize, &[f64])> = offs
-                .iter()
-                .zip(vals)
-                .map(|(&o, v)| (o, v.as_slice()))
-                .collect();
+            }
+            if let Some((state, offs)) = &self.held_once {
+                taken.push((state, current(state)?, offs));
+            }
+            let mut extra: Vec<(usize, &[f64])> = Vec::new();
+            for (state, current, offs) in &taken {
+                let vals = current.as_deref().unwrap_or(&state.initial);
+                extra.extend(offs.iter().zip(vals).map(|(&o, v)| (o, v.as_slice())));
+            }
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(
                     &sc,
@@ -4415,7 +4667,7 @@ impl PlannedOperator {
         let docs: Vec<&Document> = std::iter::once(&self.rhs)
             .chain(self.jacobian.iter().filter(|_| calls.0))
             .chain(self.time.iter().map(|t| &t.0).filter(|_| calls.1))
-            .filter(|d| d.held.is_some())
+            .filter(|d| d.holds())
             .collect();
         let reads = docs.iter().map(|d| {
             let mut reads = d.prog.program().element_reads().ok()?;
@@ -5808,7 +6060,7 @@ pub(crate) fn set_document_threads<T: Scalar>(problem: &ToyProblem<T>, threads: 
     let operators = problem
         .operators
         .iter()
-        .filter_map(|op| op.as_any()?.downcast_ref::<PlannedOperator>())
+        .filter_map(|op| crate::applied::planned(op.as_any()?))
         .map(|op| op.rhs.timeline.document_threads());
     let maps = problem
         .maps
@@ -5873,105 +6125,10 @@ pub(crate) struct LoadedSide<T: Scalar> {
     pub(crate) crossings: Crossings,
 }
 
-/// A loaded plan's initial state with other `default`s of its variables
-/// (D218): EarthSciAST's initial state of the initial-state document, or
-/// in a plan without one of the first operator's right-hand-side document
-/// (its defaults and `ic` equations, spec/operator-interface.md §8.2,
-/// §8.4.5), with those defaults replaced, as a plan whose documents'
-/// defaults were edited would start.
-#[derive(Clone)]
-pub struct InitialStates {
-    /// The document's file, or for a plan held in memory its path relative
-    /// to the plan directory.
-    path: std::path::PathBuf,
-    /// The document's text, for a plan held in memory; `None` reads `path`.
-    text: Option<Arc<[u8]>>,
-    tspan: (f64, f64),
-    dofs: Arc<Dofs>,
-    /// Why it is refused: an `ic` equation reads data (§8.4.5).
-    refused: Option<String>,
-    /// The names the `ic` equations read, themselves or through observeds.
-    pub(crate) ic_reads: Arc<BTreeSet<String>>,
-    doc: Arc<std::sync::OnceLock<Arc<Value>>>,
-    /// The plan's builds: the run's pass switches, and the tally this
-    /// build adds to (D249).
-    builds: Builds,
-}
-
-impl InitialStates {
-    /// The initial state in canonical order with each variable `"M.x"` of
-    /// `defaults` at the given `default` (a number, or nested arrays with
-    /// the first index outermost, as a document writes it). A name the
-    /// document declares as no state or parameter, and with no default, is
-    /// passed over; a state or parameter with no default takes the one
-    /// given (D229).
-    pub fn with_defaults(
-        &self,
-        defaults: &serde_json::Map<String, Value>,
-    ) -> Result<Vec<f64>, Error> {
-        let cfg = |m: String| Error::Config(format!("{}: {m}", self.path.display()));
-        if let Some(why) = &self.refused {
-            return Err(Error::Unimplemented(why.clone()));
-        }
-        // A stateless plan has no initial values to recompute. Its on-disk
-        // state document has no RHS for EarthSciAST to compile.
-        if self.dofs.n == 0 {
-            return Ok(Vec::new());
-        }
-        let doc = match self.doc.get() {
-            Some(d) => d.clone(),
-            None => {
-                let d: Value = match &self.text {
-                    Some(text) => serde_json::from_slice(text),
-                    None => {
-                        let text =
-                            std::fs::read_to_string(&self.path).map_err(|e| cfg(e.to_string()))?;
-                        serde_json::from_str(&text)
-                    }
-                }
-                .map_err(|e| cfg(e.to_string()))?;
-                self.doc.get_or_init(|| Arc::new(d)).clone()
-            }
-        };
-        let mut doc = Arc::unwrap_or_clone(doc);
-        for (name, value) in defaults {
-            let parts: Vec<_> = name.split('.').collect();
-            if let Some(var) = doc["models"].as_object_mut().and_then(|models| {
-                earthsci_integrator_planner::derived::declaration_mut(models, &parts)
-            }) {
-                if var.get("default").is_some()
-                    || matches!(
-                        var["type"].as_str(),
-                        Some("unknown" | "state" | "parameter")
-                    )
-                {
-                    var["default"] = value.clone();
-                }
-            }
-        }
-        // A plan held in memory has no directory to resolve against.
-        let base = self
-            .text
-            .is_none()
-            .then(|| self.path.parent().map(Path::to_path_buf))
-            .flatten();
-        let prob = build_native_problem(
-            "initial state",
-            ProblemInput::Json(&doc),
-            self.tspan,
-            RuntimeArrayParameters::None,
-            base,
-            &self.builds,
-        )
-        .map_err(cfg)?;
-        initial_state(&prob, &self.dofs).map_err(cfg)
-    }
-}
-
 /// The program's parameters that EarthSciAST baked into `prob`'s build
 /// (for example, because a join key reads them), with their build values and
 /// the reasons [`earthsci_ast::remake`] refuses to substitute them (D229).
-fn baked_parameters(
+pub(crate) fn baked_parameters(
     prob: &earthsci_ast::EsmProblem,
     prog: &RhsProgram,
 ) -> Result<Vec<(String, f64, String)>, String> {
@@ -6390,6 +6547,7 @@ impl<'a> LiftedFiles<'a> {
             lifts: true,
             arrays,
             crossings,
+            following: None,
         };
         load_side(self.files(), data, Some(part))
     }
@@ -6400,11 +6558,13 @@ impl<'a> LiftedFiles<'a> {
         data: &DataOptions,
         arrays: &[String],
         crossings: &[String],
+        following: &Arc<Following>,
     ) -> Result<LoadedSide<T>, Error> {
         let part = Some(Part {
             lifts: false,
             arrays,
             crossings,
+            following: Some(following),
         });
         let all = match self {
             Self::Dir(dir) => return load_side(PlanFiles::Host(dir, &NO_ARRAY_SLOTS), data, part),
@@ -6546,6 +6706,8 @@ struct Part<'a> {
     arrays: &'a [String],
     /// The documents of values the other side takes.
     crossings: &'a [String],
+    /// The values of the other side that follow the state.
+    following: Option<&'a Arc<Following>>,
 }
 
 /// Loads a plan, or with `part` one side of a lifted plan.
@@ -6731,7 +6893,8 @@ fn load_plan_impl<T: Scalar>(
     // (D249).
     crate::passes::check(data.passes, data.compiler.unwrap_or(Compiler::Native))
         .map_err(|e| cfg(format!("passes: {e}")))?;
-    let files = PlanDocs::new(src, Builds::new(data), kept_names.iter().cloned().collect());
+    let mut files = PlanDocs::new(src, Builds::new(data), kept_names.iter().cloned().collect());
+    files.stand_ins = crate::applied::stand_ins(&plan["operators"]);
     // D269: a reader of invariant observeds declares them as states; one
     // that names the former data source was written by an older planner,
     // and its values would never be filled.
@@ -6849,6 +7012,7 @@ fn load_plan_impl<T: Scalar>(
             ncells,
         })
     };
+    let stand_ins = &files.stand_ins;
     let mut model: Option<Model> = None;
     // Every operator's programs first: their forcing slots are what the
     // data layer fills (§8.4.2 item 3).
@@ -6938,7 +7102,7 @@ fn load_plan_impl<T: Scalar>(
                 )));
             }
             Some(path.clone())
-        } else if *role == Role::Frozen || rhs_only {
+        } else if *role == Role::Frozen || rhs_only || entry.get("applied").is_some() {
             docs.get(&(name.clone(), "jacobian".to_string())).cloned()
         } else {
             Some(path_of("jacobian")?)
@@ -7054,13 +7218,16 @@ fn load_plan_impl<T: Scalar>(
             .map(|(n, _)| n.as_slice())
             .unwrap_or_default();
         let this = program_dofs(&rhs_prog, |n| {
-            held_names.iter().any(|h| h == n)
+            stand_ins.contains(n)
+                || held_names.iter().any(|h| h == n)
                 || handed_names.contains(&n)
                 || invariant_names.iter().any(|q| q == n)
         });
         if let (Some(jp), Some(jprog)) = (&jac_path, &jac_prog) {
             let jac_states = program_dofs(jprog, |n| {
-                n.starts_with(&format!("{JACOBIAN_MODEL}.")) || held_names.iter().any(|h| h == n)
+                stand_ins.contains(n)
+                    || n.starts_with(&format!("{JACOBIAN_MODEL}."))
+                    || held_names.iter().any(|h| h == n)
             });
             if jac_states.states != this.states {
                 return Err(refuse(
@@ -7086,7 +7253,15 @@ fn load_plan_impl<T: Scalar>(
         }
         // The sampled observeds can be the only readers of a data slot.
         // Build their documents before selecting the timeline's providers.
-        for kind in ["held", "lagged", "averaged", "step_start"] {
+        for kind in [
+            "held",
+            "lagged",
+            "averaged",
+            "step_start",
+            "held_once",
+            "averaged_once",
+            "step_start_once",
+        ] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
                 let prog = files
                     .build_slot_program(path, tspan, &forcing, &mut slots)
@@ -7191,7 +7366,7 @@ fn load_plan_impl<T: Scalar>(
                 .map_err(what)?;
             register_forcing_slots(&prog, &index_set_sizes(&doc), &forcing, &files.kept, &mut slots)
                 .map_err(what)?;
-            let this = program_dofs(&prog, |n| n == anchor);
+            let this = program_dofs(&prog, |n| n == anchor || stand_ins.contains(n));
             let model = new_model(path, &prob, &prog, this, index_set_sizes(&doc)).map_err(what)?;
             state_program = Some(prog);
             model
@@ -7425,6 +7600,11 @@ fn load_plan_impl<T: Scalar>(
             })
             .collect::<Vec<_>>()
     };
+    // §7.8: the lifted values that follow the state, before every document
+    // that reads one.
+    if let Some(following) = part.and_then(|p| p.following) {
+        timeline.set_following(Arc::clone(following));
+    }
     // §6.12 (D250): the kept document, before every document that reads it.
     if let (Some(path), Some((prob, prog))) = (&kept_path, kept_program) {
         let what = |e: String| cfg(format!("the kept document {path}: {e}"));
@@ -7491,18 +7671,18 @@ fn load_plan_impl<T: Scalar>(
             files.get(initial_path).map(|b| Arc::from(b.as_slice())),
         ),
     };
-    let initial = Some(InitialStates {
+    let initial = Some(InitialStates::new(
         path,
         text,
         tspan,
-        dofs: Arc::new(m.dofs.clone()),
-        refused: ic_reads_data.then(|| {
+        &m.dofs,
+        &m.u0,
+        &m.ic_reads,
+        ic_reads_data.then(|| {
             "the initial state with other defaults where an ic equation reads data".to_string()
         }),
-        ic_reads: Arc::new(m.ic_reads.clone()),
-        doc: Arc::default(),
-        builds: files.builds.clone(),
-    });
+        &files.builds,
+    ));
 
     let mut operators: Vec<Arc<dyn Operator<T>>> = Vec::new();
     // §6.14: every reader's handed states, by document, checked against the
@@ -7756,6 +7936,116 @@ fn load_plan_impl<T: Scalar>(
         );
     }
     for b in built {
+        if let Some(applied) = crate::applied::Applied::of(&plan["operators"][&b.name]) {
+            let entry = &plan["operators"][&b.name];
+            if readers.contains_key(b.rhs_path.as_str()) || invariants.contains_key(&b.name) {
+                return Err(refuse(
+                    &b.name,
+                    &b.rhs_path,
+                    "an operator evaluated for several states takes no handed or invariant values",
+                ));
+            }
+            let document = |prog: RhsProgram, path: &str| -> Result<Document, Error> {
+                let mut d = Document::new(prog, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(&b.name, path, e))?;
+                d.label = profile_name(path);
+                Ok(d)
+            };
+            let mut samples: BTreeMap<String, (String, Document)> = BTreeMap::new();
+            let kinds = ["held", "averaged", "step_start"];
+            for kind in kinds
+                .map(|k| [k.to_string(), format!("{k}_once")])
+                .as_flattened()
+            {
+                if let Some(path) = docs.get(&(b.name.clone(), kind.clone())) {
+                    let prog = sample_programs
+                        .remove(path.as_str())
+                        .expect("sample program was built before the forcing timeline");
+                    samples.insert(kind.clone(), (path.clone(), document(prog, path)?));
+                }
+            }
+            let rhs = document(b.rhs_prog, &b.rhs_path)?;
+            let mut fixed = fixed_parameters(&b.baked, &b.rhs_path);
+            if let Some(kept) = timeline.kept() {
+                fixed.extend_from_slice(&kept.fixed);
+            }
+            let hold = |state: &str, once: bool| {
+                applied_held(
+                    entry,
+                    &samples,
+                    once,
+                    applied.state,
+                    state,
+                    &m.dofs,
+                    |d, names| HeldState::new(names, d, &m.u0, &m.p, tspan.0),
+                )
+            };
+            // What no state changes is held by one operator without writes.
+            let first = applied.states[0];
+            let shared = hold(first, true).map_err(|(path, e)| refuse(&b.name, &path, e))?;
+            let mut each = Vec::new();
+            let mut once = None;
+            let holder = shared.is_some().then_some((first, true));
+            let states = applied.states.iter().map(|&state| (state, false));
+            for (state, holds_shared) in holder.into_iter().chain(states) {
+                let bad = |path: &str, e: String| {
+                    refuse(
+                        &b.name,
+                        path,
+                        format!("evaluated for the state {state}: {e}"),
+                    )
+                };
+                let mut rhs = rhs
+                    .standing_for(applied.state, state, &m.dofs)
+                    .map_err(|e| bad(&b.rhs_path, e))?;
+                let own = if holds_shared {
+                    None
+                } else {
+                    hold(state, false).map_err(|(path, e)| bad(&path, e))?
+                };
+                let offsets = |held: &HeldState, rhs: &Document| {
+                    held.offsets_in(&rhs.prog).map_err(|e| bad(&b.rhs_path, e))
+                };
+                if let Some(held) = &own {
+                    let offs = offsets(held, &rhs)?;
+                    rhs.held = Some((held.clone(), HeldBinding::State(offs)));
+                }
+                if let Some(held) = &shared {
+                    rhs.held_once = Some((held.clone(), offsets(held, &rhs)?));
+                }
+                rhs.check_at(&m.u0, &m.p, tspan.0)
+                    .map_err(|e| bad(&b.rhs_path, format!("at the initial state: {e}")))?;
+                let mut own_entry = applied.entry_for(entry, state);
+                if holds_shared {
+                    own_entry["writes"] = json!([]);
+                }
+                let mut op = build_operator(
+                    &b.name,
+                    &own_entry,
+                    &m.dofs,
+                    &m.shapes,
+                    m.ncells,
+                    rhs,
+                    None,
+                    None,
+                    None,
+                    &OperatorRegistry::default(),
+                    false,
+                    if holds_shared { shared.clone() } else { own },
+                    unlocated.contains(&b.name) || switch_progs.contains_key(&b.name),
+                    Some(applied.state),
+                )?;
+                op.fixed = fixed.clone();
+                if holds_shared {
+                    once = Some(op);
+                } else {
+                    each.push(op);
+                }
+            }
+            let op = crate::applied::AppliedOperator::new(b.name, each, once);
+            operators.push(Arc::new(op));
+            continue;
+        }
         let (name, rhs_path, jac_path) = (&b.name, &b.rhs_path, &b.jac_path);
         let entry = &plan["operators"][name];
         // The operator's sites and their shift states, for its shifted
@@ -7803,7 +8093,7 @@ fn load_plan_impl<T: Scalar>(
                 let sites =
                     Switching::bind_sites(&sp.g, &sp.ks).map_err(|e| refuse(name, rhs_path, e))?;
                 let g = doc(sp.g, rhs_path)?;
-                g.eval(&m.u0, &m.p, tspan.0, |_| ()).map_err(|e| {
+                g.check_at(&m.u0, &m.p, tspan.0).map_err(|e| {
                     refuse(
                         name,
                         rhs_path,
@@ -8014,7 +8304,7 @@ fn load_plan_impl<T: Scalar>(
             None => None,
         };
         for (doc, path) in checked {
-            doc.eval(&m.u0, &m.p, tspan.0, |_| ())
+            doc.check_at(&m.u0, &m.p, tspan.0)
                 .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
         }
         let time_doc = match (time_prog, &b.time_path) {
@@ -8028,7 +8318,7 @@ fn load_plan_impl<T: Scalar>(
                         .map_err(|e| refuse(name, path, e))?;
                     d.held = Some((state.clone(), HeldBinding::State(offs)));
                 }
-                d.eval(&m.u0, &m.p, tspan.0, |_| ())
+                d.check_at(&m.u0, &m.p, tspan.0)
                     .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
                 Some(d)
             }
@@ -8077,6 +8367,7 @@ fn load_plan_impl<T: Scalar>(
             docs.contains_key(&(name.clone(), "split_jacobian".to_string())),
             held,
             unlocated.contains(name),
+            None,
         )?;
         op.vjp = vjp;
         op.invariant = invariants.get(name).cloned();
@@ -8355,7 +8646,7 @@ fn load_plan_impl<T: Scalar>(
             &[],
             None,
         )?;
-        {
+        if !f.resid.waits() {
             use crate::algebraic::FrozenEval;
             f.values(&m.u0, &m.p, tspan.0)
                 .map_err(|e| refuse(&h.node, &h.document, format!("at the initial state: {e}")))?;
@@ -8509,7 +8800,10 @@ fn leaf_partitions(node: &mut Value, partition: &Value) {
 
 /// EarthSciAST's initial state of a right-hand-side document (defaults and
 /// `ic` equations), in canonical order (spec/plan.md §4, §6.1.2).
-fn initial_state(prob: &earthsci_ast::EsmProblem, dofs: &Dofs) -> Result<Vec<f64>, String> {
+pub(crate) fn initial_state(
+    prob: &earthsci_ast::EsmProblem,
+    dofs: &Dofs,
+) -> Result<Vec<f64>, String> {
     let u0 =
         earthsci_ast::initial_state(prob).map_err(|e| format!("EarthSciAST initial_state: {e}"))?;
     let names = prob.state_variable_names();
@@ -8569,7 +8863,7 @@ fn register_forcing_slots(
 
 /// The sizes of a derived document's index sets (spec/plan.md §6.1: every
 /// one an interval).
-fn index_set_sizes(doc: &Value) -> BTreeMap<String, usize> {
+pub(crate) fn index_set_sizes(doc: &Value) -> BTreeMap<String, usize> {
     doc["index_sets"]
         .as_object()
         .into_iter()
@@ -8763,7 +9057,8 @@ impl PlannedFrozen {
         };
         // §6.14, §6.13: a reader's handed and invariant states are its own.
         let lf = program_dofs(&rprog, |n| {
-            handed.iter().any(|(_, _, q)| q == n)
+            files.stand_ins.contains(n)
+                || handed.iter().any(|(_, _, q)| q == n)
                 || invariant.is_some_and(|i| i.position(n).is_some())
         });
         let mut tolf = vec![0usize; dofs.n];
@@ -9292,7 +9587,7 @@ impl DocCells {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
+        let fs = d.inputs::<f64>(None, p, t)?;
         let mut keep = Vec::new();
         d.handed.values(true, &mut keep)?;
         let extra = d.handed.extra(&[], &keep);
@@ -9342,7 +9637,7 @@ impl DocCells {
                     ParamSource::P(k) => p[k],
                     ParamSource::Fixed(x) => x,
                 };
-                let fs = d.array_inputs.forcing_set(&d.prog, d.timeline.at(t), p)?;
+                let fs = d.inputs::<f64>(None, p, t)?;
                 // §6.13 (D269): its invariant states, at the cells.
                 let mut keep = Vec::new();
                 d.handed.values(true, &mut keep)?;
@@ -9435,7 +9730,7 @@ impl Document {
     /// A copy of this plain document (no shifts, no held inputs) sharing its
     /// program, for an evaluation at cells.
     fn plain_copy(&self) -> Option<Document> {
-        if self.remap.is_some() || self.held.is_some() || !self.shifts.is_empty() {
+        if self.remap.is_some() || self.holds() || !self.shifts.is_empty() {
             return None;
         }
         Some(Document {
@@ -9447,7 +9742,9 @@ impl Document {
             shifts: Vec::new(),
             remap: None,
             held: None,
+            held_once: None,
             handed: self.handed.clone(),
+            following: self.following.clone(),
             at_cells: Mutex::new(Vec::new()),
             relax_lanes: Mutex::new(Vec::new()),
             relax_cells: Mutex::new(Vec::new()),
@@ -10919,6 +11216,8 @@ fn build_operator(
     split_jacobian: bool,
     held: Option<Arc<HeldState>>,
     unlocated: bool,
+    // The state of the documents that stands for the operator's one state.
+    stand_in: Option<&str>,
 ) -> Result<PlannedOperator, Error> {
     let bad = |m: String| Error::Config(format!("operator {name}: {m}"));
     let st = &entry["structure"];
@@ -10940,7 +11239,10 @@ fn build_operator(
         let r = dofs
             .dofs_of(w)
             .ok_or_else(|| bad(format!("writes {w}, which is not a state")))?;
-        let (off, _) = rhs.prog.block_range(w).expect("every state is a block");
+        let (off, _) = rhs
+            .prog
+            .block_range(stand_in.unwrap_or(w))
+            .expect("every state is a block");
         if !r.is_empty() {
             rhs_writes.push((r.start, off, r.len()));
         }
@@ -11162,6 +11464,84 @@ fn build_operator(
         fault: Arc::new(Mutex::new(None)),
         fixed: Vec::new(),
     })
+}
+
+/// The held inputs of an operator evaluated for the state `state`, from its
+/// sampled documents: the ones that read the state differ between states. An
+/// error names its document.
+fn applied_held(
+    entry: &Value,
+    samples: &BTreeMap<String, (String, Document)>,
+    once: bool,
+    stand_in: &str,
+    state: &str,
+    dofs: &Dofs,
+    new: impl FnOnce(Document, Vec<String>) -> Result<HeldState, String>,
+) -> Result<Option<Arc<HeldState>>, (String, String)> {
+    fn names_of_value(v: &Value) -> Vec<String> {
+        let names = v.as_array().into_iter().flatten();
+        names
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    }
+    let names_of = |k: &str| names_of_value(&entry[k]);
+    let shared = names_of_value(&entry["applied"]["held_once"]);
+    let mine = |mut names: Vec<String>| {
+        names.retain(|x| shared.contains(x) == once);
+        names
+    };
+    let names = mine(names_of("held"));
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let kind_of = |kind: &str| match once {
+        true => format!("{kind}_once"),
+        false => kind.to_string(),
+    };
+    let Some((held_path, held)) = samples.get(&kind_of("held")) else {
+        return Err(("plan.json".into(), "the plan has no held document".into()));
+    };
+    let at = |path: &String| {
+        let path = path.clone();
+        move |e: String| (path, e)
+    };
+    if !names_of("lagged").is_empty() || !names_of("carried").is_empty() {
+        return Err(at(held_path)("it lags or carries held inputs".into()));
+    }
+    let values = held
+        .standing_for(stand_in, state, dofs)
+        .map_err(at(held_path))?;
+    let mut out = new(values, names).map_err(at(held_path))?;
+    let sampled = ["averaged", "step_start"].map(|k| mine(names_of(k)));
+    if sampled.iter().any(|s| !s.is_empty()) {
+        let mut both: Vec<&String> = sampled.iter().flatten().collect();
+        let mut all: Vec<&String> = out.names.iter().collect();
+        both.sort();
+        all.sort();
+        if both != all {
+            return Err(at(held_path)(format!(
+                "its averaged and step-start inputs {both:?} are not its held ones {all:?} (D178, D181)"
+            )));
+        }
+        let mut made = Vec::new();
+        for (kind, names) in ["averaged", "step_start"].into_iter().zip(sampled) {
+            if names.is_empty() {
+                made.push(None);
+                continue;
+            }
+            let own = samples.get(&kind_of(kind));
+            let path = own.map_or(held_path, |(path, _)| path);
+            let doc = own
+                .map(|(_, d)| d.standing_for(stand_in, state, dofs))
+                .transpose()
+                .map_err(at(path))?;
+            made.push(Some(HeldSample::new(&out, names, doc).map_err(at(path))?));
+        }
+        out.step_start = made.pop().expect("two kinds");
+        out.averaged = made.pop().expect("two kinds");
+    }
+    Ok(Some(Arc::new(out)))
 }
 
 /// The schedule node with id `id` (spec/plan.md §7.1), searching every
@@ -11637,6 +12017,7 @@ mod tests {
             false,
             None,
             false,
+            None,
         )
         .unwrap();
         let frozen = PlannedFrozen::load(
