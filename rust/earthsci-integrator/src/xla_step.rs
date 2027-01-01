@@ -106,6 +106,7 @@
 use crate::leaf::{stop_rule, DtMode, LeafMethod, LeafSpec};
 use crate::operator::Operator;
 use crate::schedule::{RunSpec, SNode};
+use crate::tape::{Invocation, Occurrences};
 use crate::Error;
 use earthsci_integrator_solvers::erk::{ErkForm, ExplicitRk};
 use earthsci_integrator_solvers::scalar::eps_f64;
@@ -372,7 +373,7 @@ pub struct StepPlan {
     pub steps: Vec<Step>,
     pub samples: Vec<Sample>,
     /// Invocation paths, for errors.
-    pub paths: Vec<String>,
+    pub paths: Vec<Invocation>,
     /// Right-hand-side calls the host stepper would count.
     pub rhs_calls: u64,
 }
@@ -590,15 +591,6 @@ fn check_split(spec: &RunSpec<f64>, idx: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// The invocation path the schedule interpreter names an invocation by.
-fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
-    if occurrence == 0 {
-        format!("{macro_index}/{id}")
-    } else {
-        format!("{macro_index}/{id}#{occurrence}")
-    }
-}
-
 struct Planner<'a> {
     spec: &'a RunSpec<f64>,
     leaves: Vec<LoweredLeaf>,
@@ -610,7 +602,7 @@ struct Planner<'a> {
     macro_span: (f64, f64),
     steps: Vec<Step>,
     samples: Vec<Sample>,
-    paths: Vec<String>,
+    paths: Vec<Invocation>,
     rhs_calls: u64,
 }
 
@@ -622,13 +614,11 @@ impl Planner<'_> {
         t1: f64,
         is_root: bool,
         k: usize,
-        occ: &mut HashMap<String, usize>,
+        occ: &mut Occurrences,
     ) -> Result<(), Error> {
         match node {
             SNode::Leaf { id, idx } => {
-                let o = occ.entry(id.clone()).or_insert(0);
-                let path = invocation_path(k, id, *o);
-                *o += 1;
+                let path = Invocation::of_node(k, id, occ.count(id));
                 self.leaf(*idx, path, t0, t1, is_root)
             }
             SNode::Sequence {
@@ -659,16 +649,12 @@ impl Planner<'_> {
                 Ok(())
             }
             SNode::Map { id, idx } => {
-                let o = occ.entry(id.clone()).or_insert(0);
-                let path = invocation_path(k, id, *o);
-                *o += 1;
+                let path = Invocation::of_node(k, id, occ.count(id));
                 self.map(*idx, id, path, t0, t1)
             }
             SNode::Solve { id, .. } => Err(refuse(format!("solve {id}"))),
             SNode::SplitExplicit { id, idx } => {
-                let o = occ.entry(id.clone()).or_insert(0);
-                let path = invocation_path(k, id, *o);
-                *o += 1;
+                let path = Invocation::of_node(k, id, occ.count(id));
                 self.split(*idx, id, path, t0, t1)
             }
             SNode::Every { id, .. } => Err(refuse(format!("every {id}"))),
@@ -680,7 +666,14 @@ impl Planner<'_> {
 
     /// One application of map `idx` over `[t0, t1]`, as the interpreter
     /// applies it.
-    fn map(&mut self, idx: usize, id: &str, path: String, t0: f64, t1: f64) -> Result<(), Error> {
+    fn map(
+        &mut self,
+        idx: usize,
+        id: &str,
+        path: Invocation,
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), Error> {
         let m = &self.spec.schedule.maps[idx];
         if m.only.is_some() {
             return Err(refuse(format!("map {id}: a map restricted to a group")));
@@ -721,7 +714,14 @@ impl Planner<'_> {
     }
 
     /// One step of split node `idx` over `[t0, t1]`.
-    fn split(&mut self, idx: usize, id: &str, path: String, t0: f64, t1: f64) -> Result<(), Error> {
+    fn split(
+        &mut self,
+        idx: usize,
+        id: &str,
+        path: Invocation,
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), Error> {
         let sp = &self.spec.schedule.splits[idx];
         let si = match self.splits.iter().position(|x| x.idx == idx) {
             Some(i) => i,
@@ -765,7 +765,7 @@ impl Planner<'_> {
     fn leaf(
         &mut self,
         idx: usize,
-        path: String,
+        path: Invocation,
         t0: f64,
         t1: f64,
         is_root: bool,
@@ -900,7 +900,7 @@ pub fn plan_steps(spec: &RunSpec<f64>) -> Result<StepPlan, Error> {
     for k in 0..spec.bounds.len().saturating_sub(1) {
         let (ta, tb) = (spec.bounds[k], spec.bounds[k + 1]);
         pl.macro_span = (ta, tb);
-        let mut occ = HashMap::new();
+        let mut occ = Occurrences::new();
         pl.node(&spec.schedule.root, ta, tb, true, k, &mut occ)?;
         pl.samples.push(Sample {
             after: pl.steps.len(),
