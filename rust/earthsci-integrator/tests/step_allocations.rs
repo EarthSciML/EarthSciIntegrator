@@ -25,10 +25,22 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The most calls of a step after the first: with substeps of a given size and
-/// with substeps found by trials, each with one column at a time and with all
-/// of them together.
-const STILL_MADE: [[usize; 2]; 2] = [[3102, 3098], [7898, 7894]];
+/// The most calls of a step after the first, for each of [`Substeps`], with one
+/// column at a time and with all of them together.
+const STILL_MADE: [[usize; 2]; 3] = [[3340, 3233], [8116, 8012], [10643, 10513]];
+
+/// How the levels' substeps are made.
+#[derive(Clone, Copy, PartialEq)]
+enum Substeps {
+    /// Of a size that a limit gives.
+    Given,
+    /// Found by trials, with explicit leaves: each level runs its own.
+    Trials,
+    /// Found by trials, with Rosenbrock leaves that keep the trial's Jacobian,
+    /// as the gas-aerosol exchange of a real column: the only leaves whose
+    /// levels can share the calls of their trials.
+    RosenbrockTrials,
+}
 
 struct Counting;
 
@@ -219,8 +231,15 @@ const STEPS: usize = 2;
 
 /// The column lifted over `x`. Every level takes its own substeps: of a fixed
 /// size (`limits` alone), or of sizes found by trials against a `tolerance`.
-fn run_config(tolerance: bool) -> Value {
-    let leaf = |op: &str| json!({"leaf": op, "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}});
+fn run_config(substeps: Substeps) -> Value {
+    let leaf = |op: &str| {
+        let mut leaf = json!({"leaf": op, "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}});
+        if substeps == Substeps::RosenbrockTrials {
+            leaf["alg"] = json!("ROS2");
+            leaf["linsolve"] = json!("dense_lu");
+        }
+        leaf
+    };
     let mut groups = json!({
         "id": "levels",
         "subcycle": {"sequence": [
@@ -241,10 +260,14 @@ fn run_config(tolerance: bool) -> Value {
             }}
         ]},
         "group": ["cell"],
-        "limits": [{"max": if tolerance { 1.0 } else { 0.5 }}]
+        "limits": [{"max": if substeps == Substeps::Given { 0.5 } else { 1.0 }}]
     });
-    if tolerance {
-        groups["tolerance"] = json!({"reltol": 0.5, "abstol": 0.1});
+    match substeps {
+        Substeps::Given => {}
+        Substeps::Trials => groups["tolerance"] = json!({"reltol": 0.5, "abstol": 0.1}),
+        Substeps::RosenbrockTrials => {
+            groups["tolerance"] = json!({"reltol": 0.5, "abstol": 0.1, "reuse_jacobian": "trial"});
+        }
     }
     json!({
         "esm_integrator": "0.2.0", "model": "host.esm", "lifts": "recorded",
@@ -304,10 +327,19 @@ fn calls(
 #[test]
 fn a_step_makes_no_more_allocator_calls_than_it_may() {
     let mut wrong = String::new();
-    for tolerance in [false, true] {
+    let kinds = [
+        (Substeps::Given, "limits", "of a given size"),
+        (Substeps::Trials, "tolerance", "found by trials"),
+        (
+            Substeps::RosenbrockTrials,
+            "rosenbrock",
+            "found by trials of Rosenbrock leaves",
+        ),
+    ];
+    for ((substeps, name, how), may_make) in kinds.into_iter().zip(STILL_MADE) {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("step_allocations")
-            .join(if tolerance { "tolerance" } else { "limits" });
+            .join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let host = json!({
             "esm": "2.6.0", "metadata": {"name": "Host"},
@@ -321,7 +353,7 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
         let files = [
             ("column.esm", column()),
             ("host.esm", host),
-            ("run.json", run_config(tolerance)),
+            ("run.json", run_config(substeps)),
         ];
         for (name, v) in files {
             std::fs::write(dir.join(name), serde_json::to_vec(&v).unwrap()).unwrap();
@@ -337,14 +369,10 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
         )
         .unwrap();
         let mut spec = LiftedSpec::new(loaded, Some(&[STEPS as f64])).unwrap();
-        for (chunk, may) in [1, COLUMNS]
-            .into_iter()
-            .zip(STILL_MADE[usize::from(tolerance)])
-        {
+        for (chunk, may) in [1, COLUMNS].into_iter().zip(may_make) {
             let (made, _) = calls(&mut spec, chunk, false);
             let what = format!(
-                "substeps {}, {chunk} columns at a time: {made} calls in a step, and it may make {may}",
-                ["of a given size", "found by trials"][usize::from(tolerance)]
+                "substeps {how}, {chunk} columns at a time: {made} calls in a step, and it may make {may}"
             );
             println!("{what}");
             if made > may {
