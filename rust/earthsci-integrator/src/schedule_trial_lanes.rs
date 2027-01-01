@@ -27,7 +27,7 @@ use super::*;
 use crate::lanes::LeafFaultScope;
 use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
 use crate::planned::wide::{WidePoint, WideResults, WideScope, WideState};
-use crate::planned::{invariant_docs, CellScope, InvariantScope, PlannedFrozen, PlannedMap};
+use crate::planned::{invariant_docs, GroupScope, InvariantScope, PlannedFrozen, PlannedMap};
 use crate::trials::Phase;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -54,7 +54,7 @@ impl Parked {
 /// thread's, and evaluations are at its cells.
 struct Active<'h> {
     parked: &'h RefCell<Parked>,
-    _cells: CellScope,
+    _group: GroupScope,
     _faults: LeafFaultScope,
 }
 
@@ -68,7 +68,7 @@ impl<'h> Active<'h> {
         parked.borrow_mut().swap();
         Active {
             parked,
-            _cells: CellScope::enter(sets.clone(), groups[g].cells.clone()),
+            _group: GroupScope::enter(sets.clone(), groups[g].cells.clone()),
             _faults: LeafFaultScope::enter(g),
         }
     }

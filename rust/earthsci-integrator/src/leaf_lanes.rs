@@ -883,7 +883,7 @@ pub(crate) struct HostLanes<'l, 'a, T: Scalar, S> {
     pub lanes: &'l mut [Option<LaneLeaf<'a, T>>],
     /// The lanes' factors when `static_block_lu` serves them together.
     pub factors: &'l mut StaticLanes<T>,
-    /// Enters lane `l`'s cell scope, and the scope of its faults or those of
+    /// Enters lane `l`'s group scope, and the scope of its faults or those of
     /// its trial, for the duration of its evaluations.
     pub scope: &'l dyn Fn(usize) -> S,
     /// The documents the lanes' stages evaluate ahead; none in a batch of

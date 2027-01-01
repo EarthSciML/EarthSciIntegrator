@@ -133,7 +133,7 @@ All primitives evaluate at a given $(u, p, t; F)$. Each returns a vector shaped 
 | Primitive | Definition | Source |
 |---|---|---|
 | `jvp_u(u; v)` | $J(u)\,v$ | first-order bands; Julia fallback `AutoForwardDiff` pushforward |
-| `vjp_u(u; v)` | $J(u)^\top v$ | transposed bands; dedicated VJP model for recurrences and scans (U9); Julia fallback `AutoEnzyme` pullback |
+| `vjp_u(u; v)` | $J(u)^\top v$ | where no step of the operator forms its Jacobian (§4.1, the explicit part of §4.4, $\theta = 0$ in §4.5), the operator's state product document (spec/plan.md §6.6); elsewhere transposed bands; dedicated VJP model for recurrences and scans (U9); Julia fallback `AutoEnzyme` pullback |
 | `vjp_p(u; v)` | $f_p(u)^\top v$, including array parameters | parameter bands (U7) |
 | `vjp_F(u; v)` | $f_F(u)^\top v$, over buffer cells including the record axis | forcing bands (U7) |
 | `solve_W(v)`, `solve_Wt(v)` | $W^{-1} v$, $W^{-\top} v$ for the leaf's $W$ (§4) | the leaf's `linsolve`. Rosenbrock reuses the forward factorization, whose $W$ is formed at $u_n$. SDIRK, IMEX Euler and the θ-method solve the exact system at the converged stage, refactoring or iterating with the forward factorization as a preconditioner (§4.3, D42; architecture §6.1) |
