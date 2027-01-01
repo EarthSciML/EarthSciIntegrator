@@ -29,7 +29,7 @@ type Part = (&'static str, [usize; 2], &'static [&'static str]);
 const STILL_ALLOCATE: &[Part] = &[
     (
         "the records of a step: active sets, and the paths that name its nodes",
-        [1600, 4406],
+        [1998, 5746],
         &[
             "algebraic::active_sets",
             "leaf::LeafSpec::accept",
@@ -39,7 +39,7 @@ const STILL_ALLOCATE: &[Part] = &[
     ),
     (
         "the solves' working vectors",
-        [3704, 18792],
+        [4984, 25512],
         &[
             "algebraic::AlgebraicInfo::values_by",
             "algebraic::Evals::g",
@@ -67,7 +67,7 @@ const STILL_ALLOCATE: &[Part] = &[
     ),
     (
         "the entries of a solve's Jacobian",
-        [248, 1248],
+        [312, 1584],
         &[
             "algebraic::add_entries",
             "planned::PlannedOperator::scoped_entries",
@@ -75,7 +75,7 @@ const STILL_ALLOCATE: &[Part] = &[
     ),
     (
         "matrices and factors",
-        [1224, 6192],
+        [1864, 9552],
         &[
             "algebraic::block_matrices",
             "algebraic::linsolve",
@@ -92,7 +92,7 @@ const STILL_ALLOCATE: &[Part] = &[
     ),
     (
         "other evaluation of documents",
-        [1404, 2376],
+        [1724, 2840],
         &[
             "leaf::dof_runs",
             "planned::Document::scoped_write_runs",
@@ -107,7 +107,7 @@ const STILL_ALLOCATE: &[Part] = &[
     ),
     (
         "the lanes' lists, and a column's scope in a step",
-        [808, 16],
+        [892, 16],
         &[
             "lifted::LiftedSpec::advance",
             "planned::ParamCache::new",
@@ -124,7 +124,7 @@ const STILL_ALLOCATE: &[Part] = &[
     ),
     (
         "trials, groups and the schedule",
-        [288, 3198],
+        [332, 3642],
         &[
             "leaf::EstimateRhs::add_rhs",
             "leaf::LeafSpec::gather",
@@ -140,7 +140,7 @@ const STILL_ALLOCATE: &[Part] = &[
     ),
     (
         "EarthSciAST's evaluations",
-        [192, 96],
+        [256, 128],
         &["earthsci_ast::simulate_array::range::cells::CellProgram::lane_slots"],
     ),
 ];
@@ -251,8 +251,9 @@ fn plain(name: &str) -> String {
 }
 
 /// The column: a salt that relaxes to its equilibrium with a bounded solid in
-/// each of its levels, a root found by Newton's method, and three quantities that read its `q`, which the
-/// plan hands on from the first to the second.
+/// each of its levels; an unknown found by Newton's method, and one whose three
+/// elements in a level all end at their bound; and three quantities that read
+/// the salt's `q`, which the plan hands on from the first to the second.
 fn column() -> Value {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures/box_relax/model.esm");
@@ -263,6 +264,7 @@ fn column() -> Value {
                "ranges": {"i": {"from": "cell"}}, "expr": e})
     };
     m["index_sets"]["cell"]["size"] = json!(LEVELS);
+    m["index_sets"]["part"] = json!({"kind": "interval", "size": 3});
     let salt = &mut m["models"]["Salt"];
     for v in salt["variables"].as_object_mut().unwrap().values_mut() {
         if let Some(Value::Array(a)) = v.get_mut("default") {
@@ -293,6 +295,18 @@ fn column() -> Value {
     let root = json!({"op": "-", "args": [cube, ix("K")]});
     let equations = salt["equations"].as_array_mut().unwrap();
     equations.push(json!({"lhs": cell(root), "rhs": 0.0}));
+    // 0 = B + K, whose root is below the bound: every element ends at it.
+    salt["variables"]["B"] =
+        json!({"type": "unknown", "shape": ["cell", "part"], "default": 1.0, "lb": 0.0});
+    let b = json!({"op": "index", "args": ["B", "i", "k"]});
+    salt["equations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"rhs": 0.0, "lhs": {
+            "op": "faq", "output_idx": ["i", "k"], "args": [],
+            "ranges": {"i": {"from": "cell"}, "k": {"from": "part"}},
+            "expr": {"op": "+", "args": [b, ix("K")]}
+        }}));
     m
 }
 
@@ -319,6 +333,9 @@ fn run_config(tolerance: bool) -> Value {
             leaf("dc"),
             {"solve": "root", "unknowns": ["Salt.Z"], "warm_start": "initial", "method": {
                 "newton": {}, "converged": {"residual": 1e-4}, "maxiter": 50
+            }},
+            {"solve": "bound", "unknowns": ["Salt.B"], "warm_start": "initial", "method": {
+                "newton": {}, "converged": {"residual": 1e-4}, "maxiter": 50
             }}
         ]},
         "group": ["cell"],
@@ -332,6 +349,7 @@ fn run_config(tolerance: bool) -> Value {
         "time": {"start": 0, "duration": STEPS},
         "operators": {
             "salt": {"select": {"variables": ["Salt.E"]}},
+            "bound": {"select": {"variables": ["Salt.B"]}},
             "root": {"select": {"variables": ["Salt.Z"]}},
             "dx": {"select": {"variables": ["Salt.X"]}},
             "dy": {"select": {"variables": ["Salt.Y"]}},
@@ -386,6 +404,7 @@ fn a_step_allocates_only_in_the_parts_still_listed() {
             "esm": "2.6.0", "metadata": {"name": "Host"},
             "index_sets": {
                 "cell": {"kind": "interval", "size": LEVELS},
+                "part": {"kind": "interval", "size": 3},
                 "x": {"kind": "interval", "size": COLUMNS}
             },
             "models": {"Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]}}
