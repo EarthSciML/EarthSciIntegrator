@@ -1553,11 +1553,13 @@ fn serve_lanes(pending: &[(usize, Request)], batch: Option<usize>, lists: &mut S
             unreachable!("a direct driver's evaluations are at groups' cells")
         };
         if cfg!(debug_assertions) {
-            let held = |r: &Request| r.aux.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            let mut own: Vec<_> = calls.iter().map(|r| (r.inputs_key(), held(r))).collect();
-            own.sort_unstable();
-            own.dedup();
-            OWN_PARAMETER_LANES.fetch_max(own.len(), std::sync::atomic::Ordering::Relaxed);
+            crate::debug_checks::run(|| {
+                let held = |r: &Request| r.aux.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                let mut own: Vec<_> = calls.iter().map(|r| (r.inputs_key(), held(r))).collect();
+                own.sort_unstable();
+                own.dedup();
+                OWN_PARAMETER_LANES.fetch_max(own.len(), std::sync::atomic::Ordering::Relaxed);
+            });
         }
         // The masked lanes repeat one that asks, and their results are not
         // read.
@@ -3141,11 +3143,13 @@ impl CellLanes {
         });
         if let Some((q, col)) = known {
             if cfg!(debug_assertions) {
-                assert!(
-                    same_request(&q, &request()),
-                    "{}: an evaluation of a round read another one's result",
-                    self.source.label
-                );
+                crate::debug_checks::run(|| {
+                    assert!(
+                        same_request(&q, &request()),
+                        "{}: an evaluation of a round read another one's result",
+                        self.source.label
+                    );
+                });
             }
             ROUND_LANES_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(col.map(|c| self.read_column(c, cell, du)));
