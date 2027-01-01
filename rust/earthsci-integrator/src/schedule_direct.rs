@@ -583,7 +583,7 @@ fn leaf_docs<'a, T: Scalar>(
 
 /// The invariant observeds of a solve of the operators `ops` at the state
 /// `u`, evaluated in the calling lane's scope; `None` when that fails.
-fn invariants_at<T: Scalar>(
+pub(in crate::schedule) fn invariants_at<T: Scalar>(
     ops: &[Arc<dyn crate::operator::Operator<T>>],
     u: &[T],
     p: &[f64],

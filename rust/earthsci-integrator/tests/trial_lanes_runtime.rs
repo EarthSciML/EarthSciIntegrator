@@ -47,27 +47,74 @@ fn every_number_of_places_gives_each_group_alone() {
     let scaled = json!({"op": "*", "args": [0.01, "h"]});
     let factor = json!({"op": "+", "args": [1, scaled]});
     factors.as_array_mut().unwrap().push(factor);
+    let mut bounded = model.clone();
+    let boxed = &mut bounded["models"]["Box"];
+    boxed["variables"]["z"]["ub"] = json!("top");
+    boxed["variables"]["top"] = json!({"type": "unknown", "shape": ["cell"]});
+    let top = json!({"op": "+", "args": [1, {"op": "index", "args": ["x", "i"]}]});
+    let top = json!({"op": "faq", "output_idx": ["i"], "args": [],
+        "ranges": {"i": {"from": "cell"}}, "expr": top});
+    let equations = boxed["equations"].as_array_mut().unwrap();
+    equations.push(json!({"lhs": "top", "rhs": top}));
     let cases = [
         ("own", json!(true), json!(false), false, false),
         ("start", json!(true), json!(true), false, false),
         ("trial", json!("subcycle"), json!("trial"), false, false),
         ("lead", json!("subcycle"), json!("trial"), true, false),
         ("step", json!("subcycle"), json!("trial"), false, true),
+        // A solve whose upper bound is an observed of the cell's state, which
+        // its first evaluation reads; and with its invariant observeds, that
+        // one and the residual's coefficient, evaluated once per invocation:
+        // the first evaluation stays one call for all lanes.
+        ("bounded", json!(true), json!(false), false, false),
+        (
+            "bounded_invariants",
+            json!(true),
+            json!(false),
+            false,
+            false,
+        ),
+        (
+            "lead_bounded",
+            json!("subcycle"),
+            json!("trial"),
+            true,
+            false,
+        ),
+        (
+            "lead_bounded_invariants",
+            json!("subcycle"),
+            json!("trial"),
+            true,
+            false,
+        ),
     ];
+    // The evaluations served to lanes on one thread, by case.
+    let mut taken = std::collections::BTreeMap::new();
     for (name, chord, reuse, lead, bound) in cases {
-        let model = if bound { &stepped } else { &model };
+        let model = match name {
+            _ if name.contains("bounded") => &bounded,
+            _ if bound => &stepped,
+            _ => &model,
+        };
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("trial_lanes")
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
-        let rc = serde_json::to_vec(&config(chord, reuse, lead, bound)).unwrap();
-        std::fs::write(dir.join("run.json"), rc).unwrap();
+        let mut rc = config(chord, reuse, lead, bound);
+        let invariants = name.ends_with("_invariants");
+        rc["passes"] = json!({"solve_invariants": invariants});
+        std::fs::write(dir.join("run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
         let out = dir.join("plan");
         plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
             .and_then(|p| p.write(&out))
             .unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+        let planned: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("plan.json")).unwrap()).unwrap();
+        let invariant = planned["operators"]["alg"].get("invariant");
+        assert_eq!(invariant.is_some(), invariants, "{name}: {invariant:?}");
         let lp = load_plan::<f64>(&out).unwrap_or_else(|e| panic!("{name}: load: {e}"));
         let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
             .unwrap_or_else(|e| panic!("{name}: run spec: {e}"));
@@ -119,6 +166,10 @@ fn every_number_of_places_gives_each_group_alone() {
                     assert!(widths.len() > 1, "{what}: {widths:?}");
                 }
                 let after = served();
+                if threads == 1 {
+                    let n = after[0] - before[0];
+                    taken.insert((name, format!("{rounds:?}"), places), n);
+                }
                 assert!(
                     // The first count is the calling thread's.
                     (threads > 1 || after[0] > before[0]) && after[1] > before[1],
@@ -158,5 +209,17 @@ fn every_number_of_places_gives_each_group_alone() {
             let e = failed.expect_err("a refused call").to_string();
             assert!(e.contains("succeeded alone"), "{name}: {e}");
         }
+    }
+    // Shared with the invariant values are the evaluations shared without
+    // them, and those of the invariant observeds.
+    for ((name, rounds, places), &with) in &taken {
+        let Some(without) = name.strip_suffix("_invariants") else {
+            continue;
+        };
+        let without = taken[&(without, rounds.clone(), *places)];
+        assert!(
+            with > without,
+            "{name}, {rounds}, {places} places: {with} evaluations shared, {without} without invariants"
+        );
     }
 }

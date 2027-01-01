@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "schedule_direct.rs"]
 mod direct;
 pub use direct::direct_served;
-pub(super) use direct::{direct_batch, shared_fault, BatchColumn};
+pub(super) use direct::{direct_batch, invariants_at, shared_fault, BatchColumn};
 
 impl<T: Scalar> Exec<'_, '_, T> {
     /// The leaf (id and index) of each group of a grouped subcycle when
