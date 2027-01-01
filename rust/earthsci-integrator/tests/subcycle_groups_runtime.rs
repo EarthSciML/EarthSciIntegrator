@@ -1829,8 +1829,10 @@ fn lockstep_nodes_match_groups_alone() {
         eprintln!("{case}: {made} solves' passes made by the kernel");
         if case.starts_with("relax") {
             assert!(made > 0, "{case}: the lanes' kernel made no solve's passes");
+            // Its solves stop at their first snapped iterate, the one
+            // evaluation they make in shared calls: none follows to keep for.
             assert!(
-                earthsci_integrator::lanes::LANES_KEPT.load(Relaxed) > kept,
+                case == "relax_snap" || earthsci_integrator::lanes::LANES_KEPT.load(Relaxed) > kept,
                 "{case}: no lane kept what a pass does not change"
             );
         }
