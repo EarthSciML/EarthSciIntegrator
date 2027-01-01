@@ -43,7 +43,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     attempt converged. Otherwise nothing is, and the node ends the run. In a replay it takes
     its solution from the tape.
     """
-    invocation = Invocation.of(node, context)
+    invocation = context.kept_solves.get(node.id) or Invocation.of(node, context)
     unknowns = as_index(context.positions(node))
     reported = as_index(context.last_pass_positions(node))
     bind = bind_parameters(node, context)

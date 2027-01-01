@@ -5,6 +5,7 @@ number.
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -41,6 +42,9 @@ def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
     """
     if node.group:
         raise UnsupportedError("a subcycle with group", node.id)
+    kept = KeptJacobians.of(node, context)
+    if kept.solves:
+        context = replace(context, kept_solves=kept.solves)
     staged = composite.Staged.of(node.child, node.after, context)
     if node.id in context.subcycle_numbers:
         function = _with_table_substeps(node, context, staged)
@@ -50,7 +54,6 @@ def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
         function = _with_limited_substeps(node, context, staged)
     else:
         function = _with_equal_substeps(node.n, staged)
-    kept = KeptJacobians.of(node, context)
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
