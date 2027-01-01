@@ -26,7 +26,7 @@ use super::*;
 use crate::forcing::StepSpan;
 use crate::leaf::{BindKind, DtMode, LeafSpec};
 use crate::planned::wide::{
-    take_broken, take_repeated, take_taken, WideDoc, WidePoint, WideResults, WideScope,
+    take_broken, take_repeated, take_taken, WideDoc, WidePoint, WideResults, WideScope, WideState,
 };
 use crate::planned::{
     enter_invariants, invariant_docs, InvariantScope, PlannedFrozen, PlannedMap, PlannedOperator,
@@ -99,7 +99,7 @@ impl<T: Scalar> Lanes<'_, '_, T> {
         WidePoint {
             column: self.of[l],
             group: lane.g,
-            u: &*u[self.of[l]],
+            u: WideState::Whole(&*u[self.of[l]]),
             cell: &self.groups[lane.g].cells,
             p: &self.execs[l].p,
             t: lane.a,
