@@ -298,14 +298,15 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
         .collect();
     // The width of a relaxation's masked calls, per child: the cells of all
     // the batch's groups, those that ended or never pause included.
-    let relax_width = |i: usize| -> Option<usize> {
+    let mut widths = (!compact).then(|| vec![None; len]);
+    let mut relax_width = |i: usize| -> Option<usize> {
         let cells = |&(_, g): &(usize, usize)| {
             let SNode::Solve { idx, .. } = &child_of(g).0[i] else {
                 return None;
             };
             Some(sched.solves[*idx].info.relax_cells.as_ref()?.0.n_cells())
         };
-        (!compact).then(|| batch.iter().filter_map(cells).sum())
+        cached_width(&mut widths, i, || batch.iter().filter_map(cells).sum())
     };
     // The spans that open at a child's entry and are evaluated at the
     // group's cells.
@@ -612,4 +613,21 @@ fn next_substep<'g, 'm, T: Scalar>(
     lane.a = lane.b;
     lane.progress.substeps += 1;
     start(run, l);
+}
+
+fn cached_width(
+    widths: &mut Option<Vec<Option<usize>>>,
+    i: usize,
+    count: impl FnOnce() -> usize,
+) -> Option<usize> {
+    Some(*widths.as_mut()?[i].get_or_insert_with(count))
+}
+
+#[test]
+fn masked_width_is_counted_once_per_child() {
+    let mut widths = Some(vec![None; 2]);
+    assert_eq!(cached_width(&mut widths, 0, || 3), Some(3));
+    assert_eq!(cached_width(&mut widths, 1, || 5), Some(5));
+    assert_eq!(cached_width(&mut widths, 0, || unreachable!()), Some(3));
+    assert_eq!(cached_width(&mut None, 0, || unreachable!()), None);
 }
