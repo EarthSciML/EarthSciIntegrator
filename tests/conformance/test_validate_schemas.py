@@ -39,7 +39,9 @@ class ResultFilesTest(unittest.TestCase):
         result = {"case": "a", "t": [0], "u": [[1]], "stats": {"accepted": 0, "rejected": 0}}
 
         def failures(metadata, producer="python"):
-            return self.check({"a.json": {**result, "producer": producer, "device_stepper": metadata}})
+            return self.check(
+                {"a.json": {**result, "producer": producer, "device_stepper": metadata}}
+            )
 
         self.assertTrue(failures({"device": "gpu"}, producer="reference"))
         for metadata in (
