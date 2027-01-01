@@ -1406,14 +1406,14 @@ fn serve_requests(pending: &[(usize, Request)], lists: &mut ServeLists) {
     order.extend(0..pending.len());
     // The places themselves last, which keeps the order of a lane's requests.
     order.sort_unstable_by_key(|&k| (pending[k].0, k));
-    let groups = group_requests(pending, order, &mut lists.groups, |q, r| {
+    lists.groups.fill(pending, order.iter().copied(), |q, r| {
         q.target.same_document(&r.target) && q.shares_call(r)
     });
     let out = &mut lists.results;
     out.clear();
     out.resize_with(pending.len(), || None);
     let mut times = std::mem::take(&mut lists.times);
-    for g in groups {
+    for g in lists.groups.iter() {
         let first = &pending[g[0]].1;
         times.clear();
         times.extend(g.iter().map(|&k| pending[k].1.t.to_bits()));
@@ -1442,29 +1442,48 @@ fn served_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>
     results.map(|r| r.expect("every request served")).collect()
 }
 
-/// Puts the requests `pending`, by their places in `order`, into groups whose
-/// first request and every other are the `same`: the first lists of `groups`,
-/// which are returned.
-fn group_requests<'g>(
-    pending: &[(usize, Request)],
-    order: &[usize],
-    groups: &'g mut Vec<Vec<usize>>,
-    same: impl Fn(&Request, &Request) -> bool,
-) -> &'g [Vec<usize>] {
-    let mut n = 0;
-    for &k in order {
-        let with = |g: &Vec<usize>| same(&pending[g[0]].1, &pending[k].1);
-        let at = groups[..n].iter().position(with).unwrap_or_else(|| {
-            if groups.len() == n {
-                groups.push(Vec::new());
+/// Requests in groups that each share a call.
+#[derive(Default)]
+struct RequestGroups {
+    /// The requests' places, one group after the other.
+    places: Vec<usize>,
+    /// Where each group ends in `places`.
+    ends: Vec<usize>,
+}
+
+impl RequestGroups {
+    /// Groups the requests `pending`, taken by their places in `order`: a
+    /// request joins the first group whose first request is the `same`.
+    fn fill(
+        &mut self,
+        pending: &[(usize, Request)],
+        order: impl Iterator<Item = usize>,
+        same: impl Fn(&Request, &Request) -> bool,
+    ) {
+        self.places.clear();
+        self.ends.clear();
+        for k in order {
+            let with = |g: &[usize]| same(&pending[g[0]].1, &pending[k].1);
+            let of = self.iter().position(with);
+            match of {
+                Some(g) => {
+                    self.places.insert(self.ends[g], k);
+                    self.ends[g..].iter_mut().for_each(|end| *end += 1);
+                }
+                None => {
+                    self.places.push(k);
+                    self.ends.push(self.places.len());
+                }
             }
-            groups[n].clear();
-            n += 1;
-            n - 1
-        });
-        groups[at].push(k);
+        }
     }
-    &groups[..n]
+
+    fn iter(&self) -> impl Iterator<Item = &[usize]> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        starts
+            .zip(&self.ends)
+            .map(|(from, &to)| &self.places[from..to])
+    }
 }
 
 /// The most lanes with parameters of their own that a direct driver's call
@@ -1485,17 +1504,15 @@ pub static LANES_DIFFERED: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// fails alone is at fault itself (spec/partitioning.md §3.5): the first is
 /// left for [`crate::planned::wide::take_broken`], which ends the run.
 fn serve_lanes(pending: &[(usize, Request)], batch: Option<usize>, lists: &mut ServeLists) {
-    lists.order.clear();
-    lists.order.extend(0..pending.len());
     let same = |q: &Request, r: &Request| match &q.target {
         Target::Cells { lanes, .. } => q.target.same_document(&r.target) && lanes.share(q, r),
         Target::Leaf { .. } => false,
     };
-    let groups = group_requests(pending, &lists.order, &mut lists.groups, same);
+    lists.groups.fill(pending, 0..pending.len(), same);
     let (out, columns) = (&mut lists.results, &mut lists.columns);
     out.clear();
     out.resize_with(pending.len(), || None);
-    for g in groups {
+    for g in lists.groups.iter() {
         let mut calls: Vec<&Request> = emptied(std::mem::take(&mut lists.calls));
         calls.extend(g.iter().map(|&k| &pending[k].1));
         let first = calls[0];
@@ -2806,8 +2823,8 @@ struct RoundLists {
 #[derive(Default)]
 struct ServeLists {
     order: Vec<usize>,
-    /// The requests of each shared call, in the first lists.
-    groups: Vec<Vec<usize>>,
+    /// The requests of each shared call.
+    groups: RequestGroups,
     times: Vec<u64>,
     /// The memory for the references to the requests of one call.
     calls: Vec<usize>,
