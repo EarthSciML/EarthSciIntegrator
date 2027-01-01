@@ -3413,7 +3413,7 @@ mod model_buf {
     }
 }
 
-impl<T: Scalar> Bound<'_, T> {
+impl<'a, T: Scalar> Bound<'a, T> {
     /// Says that the calls that follow belong to the step from `t` of size
     /// `h` (operator-interface.md §8.4.1): every call evaluates its
     /// operators with the forcing that step takes at the call's time
@@ -3540,6 +3540,15 @@ impl<T: Scalar> Bound<'_, T> {
     /// copy, when the bound leaf has no further use for it.
     pub(crate) fn swap_frozen(&self, v: &mut Vec<T>) {
         std::mem::swap(&mut *self.frozen.borrow_mut(), v);
+    }
+
+    /// The step in progress, and the model state shared with other leaves
+    /// ([`LeafSpec::bound_over`]).
+    pub(crate) fn step_over(&self) -> Option<(StepSpan, &'a RefCell<&'a mut [T]>)> {
+        match self.model {
+            ModelState::Overlay(model) => Some((self.step.get()?, model)),
+            _ => None,
+        }
     }
 
     /// The step of the calls on the calling thread, for the duration of one
