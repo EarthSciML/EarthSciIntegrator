@@ -2954,6 +2954,37 @@ pub(crate) fn profile_update(update: impl Fn() + 'static) {
     }
 }
 
+// Lock-step leaves share operators across lanes and workers. Keep each
+// lane's first fault per operator until its leaf result is recorded.
+#[derive(Default)]
+pub(crate) struct LeafFaults(std::cell::Cell<Vec<PendingFault>>);
+
+thread_local! {
+    static LEAF_FAULTS: std::cell::RefCell<Option<Vec<PendingFault>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct LeafFaultScope<'a> {
+    lane: &'a LeafFaults,
+    prev: Option<Vec<PendingFault>>,
+}
+
+impl LeafFaults {
+    pub(crate) fn enter(&self) -> LeafFaultScope<'_> {
+        LeafFaultScope {
+            lane: self,
+            prev: LEAF_FAULTS.with(|f| f.replace(Some(self.0.take()))),
+        }
+    }
+}
+
+impl Drop for LeafFaultScope<'_> {
+    fn drop(&mut self) {
+        let faults = LEAF_FAULTS.with(|f| f.replace(self.prev.take()));
+        self.lane.0.set(faults.expect("active leaf lane"));
+    }
+}
+
 /// Stages a first fault so a retained run can publish it. A pause has
 /// already marked the run as stopped and carries no diagnostic.
 pub(crate) fn record_fault(slot: &Arc<Mutex<Option<String>>>, fault: impl FnOnce() -> String) {
@@ -2967,9 +2998,18 @@ pub(crate) fn record_fault(slot: &Arc<Mutex<Option<String>>>, fault: impl FnOnce
                     })));
             }
         }
-        None => {
-            slot.lock().expect("fault").get_or_insert_with(fault);
-        }
+        None => LEAF_FAULTS.with(|f| {
+            if let Some(faults) = f.borrow_mut().as_mut() {
+                if !faults.iter().any(|p| Arc::ptr_eq(&p.slot, slot)) {
+                    faults.push(PendingFault {
+                        slot: Arc::clone(slot),
+                        message: fault(),
+                    });
+                }
+            } else {
+                slot.lock().expect("fault").get_or_insert_with(fault);
+            }
+        }),
     });
 }
 
@@ -2982,6 +3022,18 @@ fn pending_fault<'a>(lane: &'a NodeLane, slot: &Arc<Mutex<Option<String>>>) -> O
 
 /// A retained fault, or the current run's first fault for its error message.
 pub(crate) fn fault(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    if let Some(local) = LEAF_FAULTS.with(|f| {
+        let faults = f.borrow();
+        Some(
+            faults
+                .as_ref()?
+                .iter()
+                .find(|p| Arc::ptr_eq(&p.slot, slot))
+                .map(|p| p.message.clone()),
+        )
+    }) {
+        return local;
+    }
     slot.lock().expect("fault").clone().or_else(|| {
         NODE_RUN.with(|r| {
             let run = r.borrow();
