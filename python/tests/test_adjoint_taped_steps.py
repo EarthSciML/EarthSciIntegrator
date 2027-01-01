@@ -225,7 +225,8 @@ def refused(construct, spec, node="own"):
 def test_a_subcycle_that_tries_its_substeps_is_refused():
     tolerance = SubcycleTolerance(reltol=1e-3, abstol=1e-4)
     parts = SubcycleNode(id="parts", child=transport(), tolerance=tolerance)
-    refused("the adjoint of a subcycle with tolerance", run_of(sequence(parts)), "parts")
+    construct = "unsupported_subcycle_adjoint: the adjoint of a subcycle with tolerance"
+    refused(construct, run_of(sequence(parts)), "parts")
 
 
 def test_frozen_operators_are_refused():

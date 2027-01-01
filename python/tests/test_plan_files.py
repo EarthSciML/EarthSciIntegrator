@@ -138,10 +138,7 @@ def test_what_can_run_and_what_stops_the_rest(directory):
             case SequenceNode() | StrangNode() | MapNode():
                 return True
             case SubcycleNode():
-                tolerance = node.tolerance
-                located = tolerance is not None and tolerance.locate
-                named = tolerance is not None and names_a_value(tolerance.abstol)
-                return not node.group and not located and not named
+                return node.tolerance is None or not names_a_value(node.tolerance.abstol)
             case EveryNode():
                 return node.hold == "none"
             case SolveNode():
