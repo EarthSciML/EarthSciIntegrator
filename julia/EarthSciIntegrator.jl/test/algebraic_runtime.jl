@@ -385,6 +385,15 @@ end
         @test rec.active == Dict("Box.z" => ([1], [0], Int[]))
         @test rec.recover == (case == "recover_method" ? ["method"] : String[])
     end
+    @testset "newton.chord checks held rows without allocating another mask" begin
+        z, g = [0.5, 0.5, 0.5], [-0.5, 0.0, 0.5]
+        l, h = zeros(3), ones(3)
+        held = AR._bound_held(z, g, l, h)
+        @test !AR._bound_held_changed(held, z, g, l, h)
+        @test (@allocated AR._bound_held_changed(held, z, g, l, h)) == 0
+        g[3] = 0.0
+        @test AR._bound_held_changed(held, z, g, l, h)
+    end
     @testset "newton.chord refreshes the Jacobian when a bound releases (D220)" begin
         dir = mktempdir()
         src = joinpath(PFIX, "box_scaled")
