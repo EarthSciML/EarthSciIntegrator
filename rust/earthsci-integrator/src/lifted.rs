@@ -232,17 +232,36 @@ struct StepValues {
 }
 
 /// The evaluations on this thread that take one value of what is invariant
-/// among them, and the steps evaluated in them so far, each with the document
-/// that asked where only its own evaluations share it.
+/// among them, and the steps evaluated in them so far.
+#[derive(Default)]
 struct Span {
-    /// The node that runs; `None` for the evaluations of an operator's
-    /// documents for its states.
-    node: Option<String>,
-    known: HashMap<(Option<String>, usize), Arc<StepValues>>,
+    /// Whether a node runs, `node`; else the evaluations are those of an
+    /// operator's documents for its states.
+    runs: bool,
+    node: String,
+    known: HashMap<StepKey, Arc<StepValues>>,
+}
+
+/// A step, with the number of the document that asked where only its own
+/// evaluations share it ([`OnceSteps::document`]).
+type StepKey = (Option<usize>, usize);
+
+/// The spans open on a thread, each within the one before it. An ended one
+/// keeps its memory for the next at its depth, so a node allocates here at its
+/// first run at most.
+#[derive(Default)]
+struct Spans {
+    all: Vec<Span>,
+    open: usize,
 }
 
 thread_local! {
-    static SPANS: std::cell::RefCell<Vec<Span>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SPANS: std::cell::RefCell<Spans> = const {
+        std::cell::RefCell::new(Spans {
+            all: Vec::new(),
+            open: 0,
+        })
+    };
     static TAKEN_AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -258,28 +277,45 @@ pub(crate) struct SpanGuard(());
 
 impl Drop for SpanGuard {
     fn drop(&mut self) {
-        SPANS.with(|s| s.borrow_mut().pop());
+        SPANS.with(|s| {
+            let s = &mut *s.borrow_mut();
+            s.open -= 1;
+            s.all[s.open].known.clear();
+        });
     }
 }
 
 /// Begins a run of the node `node`, or (`None`) an evaluation of an operator
 /// for each of its states at one state of the host.
 pub(crate) fn enter_span(node: Option<&str>) -> SpanGuard {
-    let span = Span {
-        node: node.map(str::to_string),
-        known: HashMap::new(),
-    };
-    SPANS.with(|s| s.borrow_mut().push(span));
+    SPANS.with(|s| {
+        let s = &mut *s.borrow_mut();
+        if s.open == s.all.len() {
+            s.all.push(Span::default());
+        }
+        let span = &mut s.all[s.open];
+        span.runs = node.is_some();
+        span.node.clear();
+        span.node.push_str(node.unwrap_or_default());
+        s.open += 1;
+    });
     SpanGuard(())
+}
+
+/// The steps of a document that are evaluated once, each with the node and for
+/// which evaluations.
+struct OnceSteps {
+    /// The document's number among those with such steps.
+    document: usize,
+    steps: Vec<(usize, String, Once)>,
 }
 
 /// The cells while the host runs: what evaluates the values that follow its
 /// state (spec/plan.md §7.8).
 struct CellsAtState<T: Scalar> {
     steps: Vec<Step>,
-    /// By document, its steps that are evaluated once, each with the node and
-    /// for which evaluations.
-    invariant: HashMap<String, Vec<(usize, String, Once)>>,
+    /// By document, its steps that are evaluated once.
+    invariant: HashMap<String, OnceSteps>,
     /// The steps of each document of the host, by its name in the profile.
     documents: HashMap<String, Vec<usize>>,
     shared: Vec<Shared>,
@@ -331,7 +367,7 @@ impl<T: Scalar> AtState for CellsAtState<T> {
                     let found =
                         Arc::new(self.evaluate(step, &cells, &fields, &given, (u, p, t))?);
                     if let Some((at, key)) = known {
-                        SPANS.with(|s| s.borrow_mut()[at].known.insert(key, found.clone()));
+                        SPANS.with(|s| s.borrow_mut().all[at].known.insert(key, found.clone()));
                     }
                     found
                 }
@@ -347,26 +383,28 @@ impl<T: Scalar> AtState for CellsAtState<T> {
 }
 
 /// A span's place on the thread, and what a step is known by in it.
-type InSpan = (usize, (Option<String>, usize));
+type InSpan = (usize, StepKey);
 
 impl<T: Scalar> CellsAtState<T> {
     /// The span whose evaluations share the step `k` of the document `label`,
     /// when this evaluation is in it: the node that runs, or the evaluation
     /// for an operator's states within it.
     fn span_of(&self, label: &str, k: usize) -> Option<InSpan> {
-        let entries = self.invariant.get(label)?.iter().filter(|e| e.0 == k);
+        let of = self.invariant.get(label)?;
+        let entries = of.steps.iter().filter(|e| e.0 == k);
         SPANS.with(|s| {
-            let spans = s.borrow();
-            let node = spans.iter().rposition(|s| s.node.is_some())?;
+            let s = s.borrow();
+            let spans = &s.all[..s.open];
+            let node = spans.iter().rposition(|s| s.runs)?;
             let mut found = None;
             for (_, id, once) in entries {
-                if spans[node].node.as_deref() != Some(id) {
+                if spans[node].node != *id {
                     continue;
                 }
                 match once {
                     Once::Visit => return Some((node, (None, k))),
                     Once::States if node + 1 < spans.len() => {
-                        found = Some((node + 1, (Some(label.to_string()), k)));
+                        found = Some((node + 1, (Some(of.document), k)));
                     }
                     Once::States => {}
                 }
@@ -376,7 +414,7 @@ impl<T: Scalar> CellsAtState<T> {
     }
 
     fn known((at, key): &InSpan) -> Option<Arc<StepValues>> {
-        SPANS.with(|s| s.borrow()[*at].known.get(key).cloned())
+        SPANS.with(|s| s.borrow().all[*at].known.get(key).cloned())
     }
 
     /// Evaluates `step` in every cell at the host's state, parameters and
@@ -1076,7 +1114,7 @@ fn join<T: Scalar>(
                     of.clone(),
                 );
             }
-            let mut invariant: HashMap<String, Vec<_>> = HashMap::new();
+            let mut invariant: HashMap<String, OnceSteps> = HashMap::new();
             for e in &following.invariant {
                 let of = following.documents.get(&e.document);
                 if let Some(k) = e.steps.iter().find(|k| !of.is_some_and(|o| o.contains(k))) {
@@ -1087,7 +1125,12 @@ fn join<T: Scalar>(
                 }
                 let label = crate::planned::profile_name(&within_host(&e.document)?);
                 let steps = e.steps.iter().map(|&k| (k, e.node.clone(), e.evaluated));
-                invariant.entry(label).or_default().extend(steps);
+                let document = invariant.len();
+                let of = invariant.entry(label).or_insert_with(|| OnceSteps {
+                    document,
+                    steps: Vec::new(),
+                });
+                of.steps.extend(steps);
             }
             let names = &cell.plan.problem.param_names;
             Some(Arc::new(CellsAtState {
