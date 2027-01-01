@@ -200,7 +200,7 @@ def test_last_trial_can_finish(monkeypatch):
     assert result.succeeded, result.failure
 
 
-def test_interior_event_reuses_the_margin_sample(monkeypatch):
+def test_interior_event_reuses_the_margin_sample(monkeypatch, host_callbacks):
     samples = []
     original = locating.Locating._regimes
 
@@ -217,7 +217,7 @@ def test_interior_event_reuses_the_margin_sample(monkeypatch):
     assert len(samples) == 7 + 2 * (result.locations.iterates + result.locations.margins)
 
 
-def test_margin_scan_waits_for_a_bracket(monkeypatch):
+def test_margin_scan_waits_for_a_bracket(monkeypatch, host_callbacks):
     scans = []
     original = locating._Pairs._crosses_another
 

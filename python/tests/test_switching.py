@@ -516,7 +516,7 @@ def test_only_aligned_array_reads_prove_independence():
 
 
 @pytest.mark.parametrize("sliding", [False, True])
-def test_independent_cells_take_constant_grid_calls(sliding):
+def test_independent_cells_take_constant_grid_calls(sliding, host_callbacks):
     def calls(n):
         seen = []
 
@@ -543,7 +543,7 @@ def test_independent_cells_take_constant_grid_calls(sliding):
     assert calls(4) == calls(64) == (2, 2 if sliding else 0)
 
 
-def test_rejected_crossing_below_dtmin(monkeypatch):
+def test_rejected_crossing_below_dtmin(monkeypatch, host_callbacks):
     attempts = []
     original = switching.Watcher.ending
 
@@ -596,7 +596,7 @@ def test_frozen_fault_at_initial_surface():
     assert found.fault.check == 4
 
 
-def test_rk4_location_only_evaluates_stages(monkeypatch):
+def test_rk4_location_only_evaluates_stages(monkeypatch, host_callbacks):
     searches = []
     original = switching.Watcher.ending
 

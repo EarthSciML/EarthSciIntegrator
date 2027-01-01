@@ -573,7 +573,7 @@ def test_the_fields_of_a_file(tmp_path):
         "start_sha256": hashlib.sha256(bits).hexdigest(),
         "compiler": "jax",
         "rounding": "fast",
-        "device_kind": "cpu",
+        "device_kind": jax.default_backend(),
         "times": [0.5],
         "sinks": [{"path": own.path, "group": "g", "records": 2}],
     }

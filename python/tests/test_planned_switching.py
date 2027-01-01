@@ -358,7 +358,9 @@ def test_a_document_without_the_sites_is_left_as_it_is():
 
 
 @pytest.mark.parametrize("time_switch", [False, True])
-def test_two_pointwise_sites_take_constant_grid_calls(tmp_path, monkeypatch, time_switch):
+def test_two_pointwise_sites_take_constant_grid_calls(
+    tmp_path, monkeypatch, time_switch, host_callbacks
+):
     seen = []
     original = plan_problem.PlannedOperator.rhs
 
