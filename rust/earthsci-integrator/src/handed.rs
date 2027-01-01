@@ -133,7 +133,7 @@ impl ReaderCells {
         if let Some((_, b)) = by.iter().find(|(s, _)| s[..] == sets[..]) {
             return *b;
         }
-        let b = self.progs.iter().all(|p| p.cell_program(sets, 1).is_some());
+        let b = self.progs.iter().all(|p| p.cell_program(sets, 1).is_ok());
         by.push((sets.to_vec(), b));
         b
     }

@@ -678,6 +678,9 @@ pub struct ForcingTimeline {
     /// The sizes of the calls that serve the groups of a grouped subcycle
     /// together ([`DataOptions::call_sizes`]).
     call_sizes: crate::lanes::CallSizes,
+    /// The plan's documents that a group evaluates over the whole domain
+    /// because they have no evaluation at its cells.
+    pub(crate) whole_in_groups: crate::passes::WholeInGroups,
 }
 
 /// The programs of a plan's documents, and the array parameters a solve
@@ -749,6 +752,7 @@ impl ForcingTimeline {
             threads: DocumentThreads::default(),
             adjoint: Arc::default(),
             call_sizes: Default::default(),
+            whole_in_groups: Default::default(),
         }
     }
 
@@ -1082,6 +1086,7 @@ impl ForcingTimeline {
             threads: DocumentThreads::default(),
             adjoint: Arc::default(),
             call_sizes: Default::default(),
+            whole_in_groups: Default::default(),
         }
     }
 
