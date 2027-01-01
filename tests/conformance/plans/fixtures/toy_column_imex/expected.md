@@ -34,3 +34,11 @@ As `imex` with `linsolve` omitted: the implicit part (`vertical`, column; `chemi
 ## stored
 
 `model_stored.esm`: `model.esm` with a stored field `Col.S` (`D(S) = 0`, so `chemistry` owns its zero equation) that `A`'s vertical term reads at level 1, a band whose reach covers `lev`. `vertical` writes only `Col.A`, so the band into `Col.S` does not set its bandwidth: `column` `{"axis": "lev", "kl": 1, "ku": 1}` (D143), where counting it would give 5 and 5.
+
+## adjoint_imex
+
+`imex` with an adjoint with respect to `u0`. The leaf's step forms the Jacobians of `vertical` and `chemistry` and not `horizontal`'s, so `horizontal` alone gets `horizontal.vjp_u.esm` (spec/plan.md §6.6): model `VjpEval`, a cotangent input for each state of its right-hand-side document (`lam`: `Col.A`, `Col.B`) and an output for each (`vjp`). `wrt` names no parameter, so no operator has a `vjp`, and a converged step takes no second-order product.
+
+## adjoint_split
+
+A Strang split with the same adjoint: SSPRK33 on `horizontal`, twice per call, inside a `subcycle`; `Theta` at 0 (forward Euler) on `chemistry`; `Theta` at 0.5 on `vertical`, banded. No reverse step forms the Jacobian of `horizontal` or `chemistry`: each gets its `vjp_u` document. `vertical`'s step forms its own at the new state, so it gets none.

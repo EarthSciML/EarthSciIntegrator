@@ -1,8 +1,9 @@
 """The products of a planned operator that a discrete adjoint needs.
 
-Each comes from documents of the plan (spec/plan.md §6.6). The product with the transposed
-Jacobian is formed from the entries of the Jacobian document, and each of the others is what a
-document of its own computes from cotangents and directions that it has as states.
+Each comes from documents of the plan (spec/plan.md §6.6). Each is what a document of its own
+computes from cotangents and directions that it has as states, except the product with the
+transposed Jacobian of an operator whose steps form the Jacobian. That one has no document, and
+is formed from the entries of the Jacobian document.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -26,6 +27,7 @@ OF_PARAMETERS = frozenset({"vjp_p", "hess_p", "ft_vjp_p"})
 """The products that are derivatives with respect to the parameters."""
 
 DOCUMENT_KINDS = {
+    "vjp_u": "vjp_u",
     "vjp_p": "vjp",
     "hess_u": "hess_u",
     "hess_p": "hess_p",
@@ -33,6 +35,9 @@ DOCUMENT_KINDS = {
     "ft_vjp_p": "ft_vjp_p",
 }
 """For each product, the kind of its document, which is also its key in the operator's entry."""
+
+_FIRST_ORDER = frozenset({"vjp", "vjp_u"})
+"""The kinds of the documents that take one cotangent and no direction."""
 
 _MOST_LENGTHS = 4
 """The largest number of lengths into which the runs of a band's elements are sorted. A band
@@ -86,14 +91,14 @@ def product_inputs(entry: Mapping[str, Any], kind: str) -> tuple[str, ...]:
 
 def component_of(kind: str) -> str:
     """Return the component whose states are the inputs and the outputs of a document."""
-    return "VjpEval" if kind == "vjp" else "HvpEval"
+    return "VjpEval" if kind in _FIRST_ORDER else "HvpEval"
 
 
 def _pairs(
     entry: Mapping[str, Any], kind: str
 ) -> tuple[tuple[Mapping[str, str], ...], tuple[Mapping[str, str], ...]]:
     listed, component = entry[kind], component_of(kind)
-    if kind == "vjp":
+    if kind in _FIRST_ORDER:
         sides: tuple[Sequence[Mapping[str, str]], ...] = ([listed["lam"]], [])
     else:
         sides = (listed["mu"], listed["w"])
@@ -120,7 +125,7 @@ def bind_product(
     scalars.
     """
     kind = DOCUMENT_KINDS[product]
-    outputs: Mapping[str, str] = entry[kind]["vjp" if kind == "vjp" else "hvp"]
+    outputs: Mapping[str, str] = entry[kind]["vjp" if kind in _FIRST_ORDER else "hvp"]
     if product in OF_PARAMETERS:
         size = len(parameters)
         places = {name: (number, 1) for number, name in enumerate(parameters)}
@@ -170,7 +175,7 @@ class DifferentiatedOperator(PlannedOperator):
     """The names of the run's parameters, in their order."""
     whole_jacobian: BoundDocument | None
     """The Jacobian with every column, and not only those of the states that a leaf advances
-    with the operator."""
+    with the operator. `None` if `vjp_u` has a document, which is then what computes it."""
     products: Mapping[str, ProductDocument]
 
     @classmethod
@@ -200,6 +205,8 @@ class DifferentiatedOperator(PlannedOperator):
 
     @property
     def vjp_u(self) -> Callable[..., Evaluation]:
+        if "vjp_u" in self.products:
+            return self._with_one_cotangent("vjp_u")
         if self.whole_jacobian is None:
             raise AttributeError("the plan has no document with the operator's whole Jacobian")
         return self._times_jacobian

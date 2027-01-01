@@ -111,6 +111,7 @@ fn adjoint_documents_share_the_run_budget() {
             "jacobian",
             "time_derivative",
             "vjp",
+            "vjp_u",
             "hess_u",
             "hess_p",
             "ft_vjp_u",

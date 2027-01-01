@@ -541,7 +541,7 @@ fn erk_adjoint_step_with_param_count<T: Scalar>(
                 // Stage 1 at the time it was evaluated (a reused value's time).
                 let ti = if i == 0 { st.tk1 } else { t + c[i] * h };
                 let mut si = vec![T::zero(); n];
-                leaf.vjp_u(&mut si, &st.y[i], p, ti, &kappa);
+                leaf.state_product(&mut si, &st.y[i], p, ti, &kappa);
                 // The integral term: q_{n+1} = q_n + Σ_i (h b_i) ψ(U_i), q̄ = 1.
                 add_psi_grad(&mut si, leaf, h * b[i]);
                 let mut pc = vec![0.0; np];
@@ -590,7 +590,7 @@ fn erk_adjoint_step_with_param_count<T: Scalar>(
                 if any_v {
                     let tj = t + c[j] * h;
                     let mut sj = vec![T::zero(); n];
-                    leaf.vjp_u(&mut sj, &st.y[j], p, tj, &vj);
+                    leaf.state_product(&mut sj, &st.y[j], p, tj, &vj);
                     for (a, &x) in aj.iter_mut().zip(&sj) {
                         *a += x;
                     }
@@ -989,7 +989,7 @@ fn imp_adjoint_step_with_param_count<T: Scalar>(
             if th != 1.0 {
                 let mut v = om.clone();
                 scale(&mut v, h * (1.0 - th));
-                leaf.vjp_u_part(Part::All, lam, un, p, t, &v);
+                leaf.state_product_part(Part::All, lam, un, p, t, &v);
                 add_psi_grad(lam, leaf, h * (1.0 - th));
                 if with_p {
                     leaf.vjp_p(&mut pc, un, p, t, &v);
@@ -1013,7 +1013,7 @@ fn imp_adjoint_step_with_param_count<T: Scalar>(
             let mut v = om;
             scale(&mut v, h);
             if *has_explicit {
-                leaf.vjp_u_part(Part::Explicit, lam, un, p, t, &v);
+                leaf.state_product_part(Part::Explicit, lam, un, p, t, &v);
                 if with_p {
                     leaf.vjp_p_part(Part::Explicit, &mut pc, un, p, t, &v);
                 }
@@ -1036,7 +1036,8 @@ fn imp_adjoint_step_with_param_count<T: Scalar>(
             add_psi_grad(&mut mu, leaf, mu_q);
             w.lu.solve_t(&mut mu);
             let mut s1 = vec![T::zero(); n];
-            leaf.vjp_u(&mut s1, un, p, t, &mu);
+            // `refactor` formed the implicit part's Jacobian at u_n.
+            leaf.imex_state_product(&mut s1, un, p, t, &mu);
             add_psi_grad(&mut s1, leaf, mu_q);
             for (l, &x) in lam.iter_mut().zip(&s1) {
                 *l += x;
