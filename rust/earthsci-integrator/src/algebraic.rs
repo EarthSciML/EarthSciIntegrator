@@ -4960,9 +4960,14 @@ impl LaneRun for RelaxJob {
     const WHAT: &'static str = "a relaxation pass";
 
     fn requests(&mut self, _: usize) -> Option<LaneRequests> {
+        // A pass changes the unknowns alone ([`Self::post`]).
+        let mut requests = std::mem::take(&mut self.columns.requests);
+        for (r, slots) in requests.iter_mut().zip(self.columns.slots.iter()) {
+            r.keep_but(slots.unknowns.iter().map(|&(at, _)| at).collect());
+        }
         Some(LaneRequests {
             lanes: Arc::clone(&self.columns.lanes),
-            requests: std::mem::take(&mut self.columns.requests),
+            requests,
         })
     }
 

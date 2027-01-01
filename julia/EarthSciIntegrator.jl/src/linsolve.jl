@@ -150,6 +150,14 @@ function _row_scale(::Type{R}, r::Tuple{Float64, Float64}) where {R}
     return R(ldexp(1.0, s))
 end
 
+# The type `R` is an argument: a closure over it is not compiled for it.
+function _row_scales!(rs::Vector{R}, ranges) where {R}
+    for i in eachindex(rs, ranges)
+        rs[i] = _row_scale(R, ranges[i])
+    end
+    return rs
+end
+
 """`(max, smallest nonzero)` of a row's primal magnitudes with `v` taken in; a NaN changes neither."""
 function _keeprange(r::Tuple{Float64, Float64}, v)
     a = Float64(abs(primal(v)))
@@ -288,7 +296,7 @@ function lu_factor(W::Matrix{T}, pivot::Bool; equilibrate = true) where {T}
         @inbounds for j in 1:N, i in 1:N
             amax[i] = _keeprange(amax[i], W[i, j])
         end
-        map!(x -> _row_scale(R, x), rs, amax)
+        _row_scales!(rs, amax)
     end
     original = all(isone, rs) ? nothing : (_copy_W(W), pivot)
     if original !== nothing
@@ -439,7 +447,7 @@ function lu_factor!(
         @inbounds for i in 0:(n - 1), j in 0:(n - 1), c in 1:nc
             amax[i * nc + c] = _keeprange(amax[i * nc + c], a[at(i, j) + c])
         end
-        map!(x -> _row_scale(R, x), rs, amax)
+        _row_scales!(rs, amax)
     else
         fill!(rs, one(R))
     end
@@ -805,7 +813,7 @@ function lu_factor(W::BandedJacobian{T}, pivot::Bool; equilibrate = true) where 
     if equilibrate
         ranges = fill(_NOROW, length(rs))
         _column_row_entries((offset, row) -> (ranges[row] = _keeprange(ranges[row], a[offset])), W)
-        map!(range -> _row_scale(R, range), rs, ranges)
+        _row_scales!(rs, ranges)
     end
     scaled = !all(isone, rs)
     original = scaled ? (_copy_W(W), pivot) : nothing

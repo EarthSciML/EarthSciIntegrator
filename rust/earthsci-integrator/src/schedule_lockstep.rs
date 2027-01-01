@@ -18,7 +18,8 @@
 //! one of the groups run one after another, bit for bit.
 
 use super::*;
-use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext};
+use crate::lanes::LeafFaultScope;
+use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "schedule_direct.rs"]
@@ -169,8 +170,18 @@ pub(super) fn batch<'m, T: Scalar>(
         .map(|(pp, &g)| seed.exec(std::slice::from_mut(pp), Some((first_failed, g))))
         .collect();
     let mut runs: Vec<Option<LaneLeaf<'_, T>>> = (0..nl).map(|_| None).collect();
-    let scope =
-        |l: usize| crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone());
+    LeafFaultScope::begin();
+    let scope = |l: usize| {
+        (
+            crate::planned::GroupScope::enter(sets.clone(), groups[batch[l]].cells.clone()),
+            LeafFaultScope::enter(l),
+        )
+    };
+    let stages = Stages::new(
+        batch.iter().map(|&g| &sched.leaves[leaves[g].1]),
+        sets,
+        batch.iter().map(|&g| groups[g].cells.as_ref()),
+    );
     let mut factors = earthsci_integrator_solvers::ros_lanes::StaticLanes::default();
     let fail = |lane: &mut Lane, e: Error| {
         first_failed.fetch_min(lane.g, Ordering::Relaxed);
@@ -251,6 +262,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     let (out, persist) = run.end(&mut owns[l]);
                     ex.persist[0] = persist;
                     let path = std::mem::take(&mut lane.path);
+                    let _faults = LeafFaultScope::enter(l);
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
                             lane.a = lane.b;
@@ -267,16 +279,23 @@ pub(super) fn batch<'m, T: Scalar>(
         let LeafMethod::Ros(m, _) = &sched.leaves[leaves[lanes[attempting[0]].g].1].method else {
             unreachable!("checked by lockstep_leaves")
         };
-        earthsci_integrator_solvers::ros_lanes::attempt(
-            m,
-            &mut HostLanes {
-                lanes: &mut runs,
-                factors: &mut factors,
-                scope: &scope,
-            },
-            &attempting,
-        );
+        let mut host = HostLanes {
+            lanes: &mut runs,
+            factors: &mut factors,
+            scope: &scope,
+            stages: &stages,
+            group: &|l| (batch[l], &groups[batch[l]].cells),
+            broken: None,
+        };
+        earthsci_integrator_solvers::ros_lanes::attempt(m, &mut host, &attempting);
+        if let Some((l, e)) = host.broken {
+            runs[l] = None;
+            fail(&mut lanes[l], Error::Run(e));
+        }
         for &l in &attempting {
+            if runs[l].is_none() {
+                continue;
+            }
             lanes[l].attempts += 1;
             runs[l].as_mut().expect("attempting").decide();
         }
@@ -575,7 +594,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                     for (&j, &v) in writes.iter().zip(&owns[l]) {
                         m[j] = v;
                     }
-                    let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
+                    let _scope = crate::planned::GroupScope::enter(sets.clone(), gr.cells.clone());
                     let (a, b, g) = (lane.a, lane.b, lane.g);
                     let history = &mut lane.history;
                     let mut body = || -> Result<Option<f64>, Error> {

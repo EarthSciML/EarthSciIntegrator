@@ -221,6 +221,36 @@ function _node_dot(ops, info, u, z, p, t, held, up, wrt_p; seed = 2)
     return abs(lhs - rhs) / max(scale, floatmin()), p̄
 end
 
+# Julia boxes a variable that an inner function captures and that is assigned
+# more than once; every use of it is then a dynamic call. Lowering decides
+# that, so the answer is the same for every plan.
+function _boxed_variables(m::Method)
+    ci = Base.uncompressed_ast(m)
+    makes_box(s) = Meta.isexpr(s, :(=)) && s.args[1] isa Core.SlotNumber && occursin("Core.Box(", string(s.args[2]))
+    return String[String(ci.slotnames[s.args[1].id]) for s in ci.code if makes_box(s)]
+end
+function _boxed_variables(f)
+    out = String[]
+    for m in methods(f)
+        append!(out, _boxed_variables(m))
+        # A method with keywords has its body in a function of its own.
+        body = Base.bodyfunction(m)
+        body === nothing || body === f || foreach(b -> append!(out, _boxed_variables(b)), methods(body))
+    end
+    return unique!(out)
+end
+function _boxed_argument(v; by = 1)
+    read() = v
+    v = v + by
+    return read()
+end
+function _boxed_local(v)
+    w = v
+    read() = w
+    w = v + 1
+    return read()
+end
+
 @testset "algebraic runtime" begin
     @testset "planned Jacobian entry selection" begin
         let out = _algebraic_golden("toy_cubic_roots", "newton")
@@ -354,6 +384,15 @@ end
         rec = _solve_record(run)
         @test rec.active == Dict("Box.z" => ([1], [0], Int[]))
         @test rec.recover == (case == "recover_method" ? ["method"] : String[])
+    end
+    @testset "newton.chord checks held rows without allocating another mask" begin
+        z, g = [0.5, 0.5, 0.5], [-0.5, 0.0, 0.5]
+        l, h = zeros(3), ones(3)
+        held = AR._bound_held(z, g, l, h)
+        @test !AR._bound_held_changed(held, z, g, l, h)
+        @test (@allocated AR._bound_held_changed(held, z, g, l, h)) == 0
+        g[3] = 0.0
+        @test AR._bound_held_changed(held, z, g, l, h)
     end
     @testset "newton.chord refreshes the Jacobian when a bound releases (D220)" begin
         dir = mktempdir()
@@ -1023,6 +1062,14 @@ end
         AR.eval_residual!(E, node.ops, dofs, u, z, p, 0.0)
         z2 = z .+ 0.5
         @test (@allocated AR.eval_residual!(E, node.ops, dofs, u, z2, p, 0.0)) < sizeof(p)
+    end
+    @testset "a solve keeps no variable in an untyped box" begin
+        # The check itself: an argument and a local variable it must find.
+        @test _boxed_variables(_boxed_argument) == ["v"]
+        @test _boxed_variables(_boxed_local) == ["w"]
+        for f in (AR.solve_attempt, AR._run_solve, AR.eval_block_residual!, AR.relax_attempt, AR._owned_residual_at)
+            @test isempty(_boxed_variables(f))
+        end
     end
     @testset "reusing a planner backend releases frozen observeds" begin
         backend = AR.DiffBackend()

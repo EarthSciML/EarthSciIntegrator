@@ -1,0 +1,73 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "axes": {
+    "horizontal": [
+      "x"
+    ],
+    "vertical": "lev"
+  },
+  "operators": {
+    "vertical": {
+      "select": {
+        "locality": "column"
+      }
+    },
+    "horizontal": {
+      "select": {
+        "locality": "stencil"
+      }
+    },
+    "chemistry": {
+      "select": {
+        "locality": "pointwise"
+      }
+    }
+  },
+  "step": {
+    "dt": 0.25
+  },
+  "description": "An adjoint through a Strang split: a subcycled explicit leaf and forward Euler (Theta at 0) get the state product, the trapezoidal rule (Theta at 0.5) does not (spec/plan.md §6.6).",
+  "schedule": {
+    "strang": [
+      {
+        "subcycle": {
+          "leaf": "horizontal",
+          "alg": "SSPRK33",
+          "dt": "step",
+          "control": {
+            "dt_scope": "global"
+          }
+        },
+        "n": 2
+      },
+      {
+        "leaf": "chemistry",
+        "alg": "Theta",
+        "theta": 0,
+        "dt": "step",
+        "control": {
+          "dt_scope": "global"
+        }
+      },
+      {
+        "leaf": "vertical",
+        "alg": "Theta",
+        "theta": 0.5,
+        "dt": "step",
+        "linsolve": {
+          "banded": {}
+        }
+      }
+    ]
+  },
+  "adjoint": {
+    "functional": {
+      "sum": "Col.A",
+      "over": "final"
+    },
+    "wrt": [
+      "u0"
+    ]
+  }
+}
