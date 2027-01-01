@@ -536,6 +536,7 @@ const FIXTURES = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "r
             "m3.jl",
             "m4.jl",
             "m4_products.jl",
+            "state_product.jl",
             "m4_forcing.jl",
             "sensitivities.jl",
             "switching.jl",

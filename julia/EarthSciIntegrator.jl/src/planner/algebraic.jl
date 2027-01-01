@@ -1790,6 +1790,34 @@ function forcing_products!(b, ctx, op, forcing)
 end
 
 """
+    state_product_document!(b, ctx, op)
+
+§6.6: a right-hand-side operator's `vjp_u` document, the `vjp` product on
+EarthSciASTDiff's states axis of its right-hand-side document, added to its
+products.
+"""
+function state_product_document!(b, ctx, op)
+    docs, ios = haskey(b.products, op.name) ? b.products[op.name] : (Tuple{String, Any}[], Dict{String, Any}())
+    any(d -> first(d) == "vjp_u", docs) && return nothing
+    src = artifacts!(b, ctx, op).rhs
+    doc, io = try
+        EarthSciASTDiff.vjp_document(diff_flat(src.flat); wrt = :states, data_sources = src.file.data_sources)
+    catch e
+        e isa PlannerRefusal && rethrow()
+        refuse("band_model_failed", "/model", "EarthSciASTDiff refused operator $(op.name)'s vjp_u product: " * sprint(showerror, e))
+    end
+    drop_ic!(doc["models"])
+    default_states!(doc["models"])
+    push!(docs, ("vjp_u", DerivedDocument(doc)))
+    ios["vjp_u"] = Dict{String, Any}(
+        "lam" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.lam),
+        "vjp" => Dict{String, Any}(String(k) => String(v) for (k, v) in io.vjp),
+    )
+    b.products[op.name] = (docs, ios)
+    return nothing
+end
+
+"""
 Whether the run config's `adjoint.wrt` names a parameter: an entry with the
 prefix `params:` or `fields:` (§6.6, M4).
 """
