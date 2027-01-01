@@ -38,4 +38,4 @@ TOML = "1"
 julia = "1.10"
 
 [sources]
-EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "267e091c5a06464d5e25b5ddf52f7ba9275c5d6a", subdir = "pkg/EarthSciAST.jl"}
+EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "b40ea05f5657dceffe8830452efce33b69f4a021", subdir = "pkg/EarthSciAST.jl"}
