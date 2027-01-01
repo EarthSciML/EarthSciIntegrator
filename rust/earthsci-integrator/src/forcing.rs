@@ -72,7 +72,7 @@ thread_local! {
 /// One step-doubling trial's held inputs (spec/methods.md §18.3, D209): the
 /// observeds the subcycle's `tolerance.hold` names and, per held operator,
 /// the values it first took in the trial.
-struct TrialHolds {
+pub(crate) struct TrialHolds {
     masks: Arc<HoldMasks>,
     /// The located regimes' values at the trial's start (D212), in
     /// `tolerance.locate` order (empty without any): held in place of a
@@ -226,6 +226,10 @@ impl TrialHoldScope {
                     }
                 }
                 let v = HeldValues::from(v);
+                // D232: a round's first pass has no values yet.
+                if crate::lanes::round_collecting() {
+                    return Ok(v);
+                }
                 TRIAL.with(|c| {
                     if let Some(tr) = c.borrow_mut().as_mut() {
                         tr.values.insert(id, v.clone());
@@ -282,6 +286,12 @@ impl From<HeldSampled> for HeldValues {
     fn from(s: HeldSampled) -> Self {
         HeldValues(Rc::new(s.buf))
     }
+}
+
+/// Exchanges the calling thread's trial holds with `parked`, those of a lane
+/// that is not running: a batch does so before and after a lane's code.
+pub(crate) fn swap_trial_holds(parked: &mut Option<TrialHolds>) {
+    TRIAL.with(|c| std::mem::swap(&mut *c.borrow_mut(), parked));
 }
 
 impl Drop for TrialHoldScope {

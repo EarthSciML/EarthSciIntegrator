@@ -140,6 +140,11 @@ impl<T: Scalar> StaticLanes<T> {
         Some(lu.ok())
     }
 
+    /// The lanes' next factorizations are their own.
+    pub fn leave(&mut self) {
+        self.serves = false;
+    }
+
     /// Stage `i`'s solve ([`Rosenbrock::stage_solve`]) of lanes the last
     /// [`StaticLanes::factor`] served and found regular: `works` gives each
     /// lane's index, workspace, `h` and whether it formed `f_t`, the indices
@@ -185,36 +190,32 @@ pub fn attempt<E: RosLanes>(m: &Rosenbrock, e: &mut E, lanes: &[usize]) {
     e.begin(lanes);
     e.jac(lanes);
     let ok = e.factor(lanes);
-    let (live, singular): (Vec<usize>, Vec<usize>) = {
-        let mut live = Vec::with_capacity(lanes.len());
-        let mut singular = Vec::new();
-        for (&l, &o) in lanes.iter().zip(&ok) {
-            if o {
-                live.push(l);
-            } else {
-                singular.push(l);
-            }
-        }
-        (live, singular)
-    };
-    if !singular.is_empty() {
+    // The lanes that go on: all of them, but for a singular matrix.
+    let some: Vec<usize>;
+    let live = if ok.iter().all(|&ok| ok) {
+        lanes
+    } else {
+        let of = |want: bool| (lanes.iter().zip(&ok)).filter(move |l| *l.1 == want);
+        let singular: Vec<usize> = of(false).map(|l| *l.0).collect();
         e.singular(&singular);
-    }
+        some = of(true).map(|l| *l.0).collect();
+        &some
+    };
     if live.is_empty() {
         return;
     }
-    e.ft(&live);
-    e.stage_start(&live);
+    e.ft(live);
+    e.stage_start(live);
     for i in 0..m.stages {
         if i > 0 {
-            e.stage_state(&live, i);
+            e.stage_state(live, i);
         }
         if m.stage_evaluates(i) {
-            e.rhs(&live, i);
+            e.rhs(live, i);
         }
-        e.stage_solve(&live, i);
+        e.stage_solve(live, i);
     }
-    e.finish(&live);
+    e.finish(live);
 }
 
 #[cfg(test)]

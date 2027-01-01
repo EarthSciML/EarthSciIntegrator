@@ -782,7 +782,7 @@ impl Structure {
 }
 
 /// Storage `jac` accumulates into (spec/operator-interface.md §4).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum MatrixStorage<T> {
     /// An `N × N` column-major matrix: entry `(i, j)` at `j·N + i`.
     Dense { n: usize, data: Vec<T> },
@@ -819,6 +819,102 @@ pub enum MatrixStorage<T> {
     /// Sparse independent cell blocks, including lane-innermost storage for a
     /// certified pattern.
     SparseBlock(SparseBlockMatrix<T>),
+}
+
+impl<T: Clone> Clone for MatrixStorage<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Dense { n, data } => Self::Dense {
+                n: *n,
+                data: data.clone(),
+            },
+            Self::BlockDiagonal { ncells, n, data } => Self::BlockDiagonal {
+                ncells: *ncells,
+                n: *n,
+                data: data.clone(),
+            },
+            Self::Banded { layout, data } => Self::Banded {
+                layout: Arc::clone(layout),
+                data: data.clone(),
+            },
+            Self::CellBlock { layout, data } => Self::CellBlock {
+                layout: Arc::clone(layout),
+                data: data.clone(),
+            },
+            Self::StaticBlock {
+                ncells,
+                pattern,
+                data,
+            } => Self::StaticBlock {
+                ncells: *ncells,
+                pattern: Arc::clone(pattern),
+                data: data.clone(),
+            },
+            Self::SparseBlock(a) => Self::SparseBlock(a.clone()),
+        }
+    }
+
+    /// `of`, in the memory this matrix has where it is of the same kind and
+    /// that is enough: a solve that takes a kept matrix back in every step
+    /// asks the allocator for nothing. A new kind of storage needs its line
+    /// here.
+    fn clone_from(&mut self, of: &Self) {
+        match (&mut *self, of) {
+            (Self::Dense { n, data }, Self::Dense { n: m, data: from }) => {
+                *n = *m;
+                data.clone_from(from);
+            }
+            (
+                Self::BlockDiagonal { ncells, n, data },
+                Self::BlockDiagonal {
+                    ncells: cells,
+                    n: m,
+                    data: from,
+                },
+            ) => {
+                (*ncells, *n) = (*cells, *m);
+                data.clone_from(from);
+            }
+            (
+                Self::Banded { layout, data },
+                Self::Banded {
+                    layout: l,
+                    data: from,
+                },
+            ) => {
+                layout.clone_from(l);
+                data.clone_from(from);
+            }
+            (
+                Self::CellBlock { layout, data },
+                Self::CellBlock {
+                    layout: l,
+                    data: from,
+                },
+            ) => {
+                layout.clone_from(l);
+                data.clone_from(from);
+            }
+            (
+                Self::StaticBlock {
+                    ncells,
+                    pattern,
+                    data,
+                },
+                Self::StaticBlock {
+                    ncells: cells,
+                    pattern: p,
+                    data: from,
+                },
+            ) => {
+                *ncells = *cells;
+                pattern.clone_from(p);
+                data.clone_from(from);
+            }
+            (Self::SparseBlock(a), Self::SparseBlock(b)) => a.clone_from(b),
+            (to, _) => *to = of.clone(),
+        }
+    }
 }
 
 impl<T: Scalar> MatrixStorage<T> {

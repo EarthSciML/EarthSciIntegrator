@@ -379,7 +379,7 @@ impl WideResults {
 
 /// Records that `label`'s evaluation failed in a shared call with `wide` and
 /// succeeded alone.
-pub(super) fn broken(label: &str, cells: &[i32], wide: &str) {
+pub(crate) fn broken(label: &str, cells: &[i32], wide: &str) {
     let what = format!("the document {label} at the group {cells:?}");
     BROKEN.with(|b| {
         b.borrow_mut()
