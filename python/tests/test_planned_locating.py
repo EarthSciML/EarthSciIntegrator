@@ -10,10 +10,12 @@ import subprocess
 from itertools import pairwise
 from pathlib import Path
 
+import jax
 import numpy as np
 import pytest
 
 from earthsci_integrator import load_plan, run
+from earthsci_integrator.kernels.location import MOST_ITERATES
 from planner import PLANNER, needs_compiler, needs_planner
 
 pytestmark = [needs_compiler, needs_planner]
@@ -153,7 +155,11 @@ def test_regime_locate_with_a_function_that_jumps(tmp_path):
     assert_x(values)
     exact = 0.5 * np.exp(-3.0 * K * (2.0 - SWITCH))
     np.testing.assert_allclose(values["y"], exact, rtol=1e-2, atol=1e-7)
-    assert found.switches == 4 and found.iterates <= 24
+    assert found.switches == 4
+    # A secant that lands on an exact zero tells nothing, so the search halves from there. Whether
+    # one does depends on the rounding of the device, and only `MOST_ITERATES` bounds the halving.
+    most = 24 if jax.default_backend() == "cpu" else MOST_ITERATES * found.switches
+    assert found.iterates <= most
 
 
 @pytest.mark.parametrize(
