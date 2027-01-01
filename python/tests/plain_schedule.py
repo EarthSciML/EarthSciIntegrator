@@ -34,6 +34,10 @@ class PlainFailure(Exception):
     """The run ends with a return code."""
 
 
+class PlainUnstable(PlainFailure):
+    """A step of a given size ended in a state that is not finite."""
+
+
 @dataclass(frozen=True, eq=False)
 class HeldTerm(Term):
     """An operator that lists observeds a leaf must hold for it."""
@@ -295,26 +299,31 @@ class PlainSchedule:
             start = self._saved()
             if proposal is None:
                 proposal = self.first_pair(leaves, writes[counted], abstol[counted], tolerance.reltol, order, a, most)  # fmt: skip
-            h, rejected_end = min(proposal, most), None
+            if a == t0 and not a < a + (a + min(proposal, most) - a) / 2 < a + min(proposal, most):
+                proposal = most
+            h, rejected_end, unstable = min(proposal, most), None, None
             while True:
                 b = t1 if rejected_end is None and lands_on(a, h, t1) else a + h
                 m = a + (b - a) / 2
                 if not a < m < b or (rejected_end is not None and b >= rejected_end):
-                    raise PlainFailure("DtLessThanMin")
-                self.trial = {}
-                self.rest(child, after, list(states), a, b)
-                whole = self.u[writes]
-                self._restored(start)
-                self.rest(child, after, list(states), a, m)
-                middle = len(self.records)
-                between = self.lead(child, after, m)
-                self.stamp(middle, b - m)
-                self.rest(child, after, between, m, b)
-                halves = self.u[writes]
+                    raise unstable or PlainFailure("DtLessThanMin")
+                self.trial, unstable = {}, None
+                try:
+                    self.rest(child, after, list(states), a, b)
+                    whole = self.u[writes]
+                    self._restored(start)
+                    self.rest(child, after, list(states), a, m)
+                    middle = len(self.records)
+                    between = self.lead(child, after, m)
+                    self.stamp(middle, b - m)
+                    self.rest(child, after, between, m, b)
+                    halves = self.u[writes]
+                    error = plain_norm(
+                        halves - whole, start[0][writes], halves, abstol, tolerance.reltol, counted
+                    )
+                except PlainUnstable as failure:
+                    unstable, error = failure, math.nan
                 self.trial = None
-                error = plain_norm(
-                    halves - whole, start[0][writes], halves, abstol, tolerance.reltol, counted
-                )
                 self.trials.append((a, b, error))
                 if math.isfinite(error):
                     self.errors.append(error)
@@ -410,6 +419,8 @@ class PlainSchedule:
                 step.accept()
                 previous, last = (self.u[own].copy(), t), h
                 values = new.u
+                if not np.all(np.isfinite(values)):
+                    raise PlainUnstable("Unstable")
                 negative = np.flatnonzero((values < 0) & self._bounded(leaf, own))
                 if negative.size:
                     if leaf.domain.on_violation == "reject":

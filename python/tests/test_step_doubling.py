@@ -140,11 +140,49 @@ def test_an_error_that_does_not_vanish_ends_the_run():
         plain_of(spec).run(0.0, 1.0)
 
 
-def test_a_leaf_that_fails_in_a_trial_ends_the_run():
+def _overflows(xp, u, p, t, o):
+    """Balances at 0.5, and is not finite a little above it."""
+    return 1.0 - xp.exp(3000.0 * (u[:1] - 0.5))
+
+
+@pytest.mark.parametrize("alg", ["Heun", "ROS2"])
+def test_a_state_that_is_not_finite_rejects_the_trial(alg):
+    """The leaf cannot shorten its step (spec/methods.md §18.3)."""
+    overflows = HeldTerm("overflows", np.array([0]), _overflows)
+    first, last = leaf_of("first", alg, "overflows"), leaf_of("last", "Heun", "feed")
+    spec = spec_with(sequence(doubled(sequence(first, last, node_id="child"), abstol=1.0)))
+    start = np.where(np.arange(spec.problem.u0.size) == 0, 0.0, spec.problem.u0)
+    problem = replace(with_operators(spec.problem, overflows), u0=start)
+    result = compared(replace(spec, problem=problem), **CLOSE)
+    np.testing.assert_allclose(result.final_state[0], 0.5, atol=0.02)
+
+
+def test_an_adaptive_leaf_leaves_nothing_to_the_trial():
+    """It has shortened its own steps already, so its first failure ends the run."""
     failing = Formula("blow up", [0], lambda u, p, t: u[:1] * 0.0 + np.nan * (t > 0.6))
+    spec = spec_with(sequence(doubled(leaf_of("own", "Heun", "blow up", **CHOSEN))))
+    result = run(replace(spec, problem=with_operators(spec.problem, failing)))
+    assert (result.retcode, result.failure.node) == ("Unstable", "own")
+    # The leaf alone takes some 25 attempts to get there, and each other trial would as many.
+    assert result.rhs_calls < 150
+
+
+def test_a_first_step_that_cannot_be_halved():
+    """The whole interval takes its place, as that of an estimate. At time 0 it can be."""
+    child = leaf_of("own", "RK4", dt="step")
+    spec = spec_with(sequence(doubled(child, first_step=1e-17)))
+    result = compared(spec, **CLOSE)
+    first, second = substeps_of(result)
+    assert first[0][1] == 5e-18 and second[0][1] > 1e-3
+
+
+def test_a_leaf_that_fails_in_every_trial_ends_the_run():
+    """The failure is the leaf's, and not that of the trial that cannot be shorter."""
+    failing = Formula("blow up", [0], lambda u, p, t: u[:1] * 0.0 + np.nan * (t > 0.5))
     child = leaf_of("own", "Heun", "blow up", dt="step")
     spec = spec_with(sequence(leaf_of("first", "Heun", "feed"), doubled(child)))
     result = run(replace(spec, problem=with_operators(spec.problem, failing)))
+    assert result.failure.node == "own"
     assert (result.retcode, result.failure.macro_step) == ("Unstable", 1)
     np.testing.assert_array_equal(result.final_state, result.checkpoints[-1].u)
     assert result.final_time == 0.5
@@ -183,7 +221,7 @@ def test_what_a_tolerance_cannot_have():
     for options, child, error, match in (
         ({"reuse_jacobian": True}, ros3, ConfigError, "reuse_jacobian needs ROS2"),
         ({"reuse_jacobian": "trial"}, ros3, UnsupportedError, "reuse_jacobian 'trial'"),
-        ({"locate": ("mix",), "hold": ("mix",)}, ros3, UnsupportedError, "tolerance.locate"),
+        ({"locate": ("mix",), "hold": ("mix",)}, ros3, ConfigError, "no switching functions"),
         ({"hold": ("other",)}, ros3, ConfigError, "no leaf of its child reads"),
         ({}, MapNode(id="relax", operator="relax"), ConfigError, "needs a leaf"),
     ):

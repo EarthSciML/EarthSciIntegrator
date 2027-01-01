@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from earthsci_integrator import run
-from earthsci_integrator.host.restart import files_in
+from earthsci_integrator.host.restart import Counts, files_in
 from earthsci_integrator.schedule import (
     Output,
     OutputAxis,
@@ -115,7 +115,7 @@ def resumed_from_each_file(spec, directory, times):
         np.testing.assert_array_equal(rest.times[1:], whole.times[after])
         np.testing.assert_array_equal(rest.states[1:], whole.states[after])
         np.testing.assert_array_equal(rest.final_state, whole.final_state)
-        for name in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations", "solves"):
+        for name in vars(Counts()):
             assert getattr(rest, name) == getattr(whole, name), name
         first = rest.checkpoints[0].macro_index
         assert rest.checkpoints[0].t == pytest.approx(time, rel=1e-14)

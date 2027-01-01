@@ -561,7 +561,10 @@ def _evaluated_from_the_start(node: ScheduleNode, problem: Problem) -> list[Any]
             return [problem.operators.get(node.operator), *others]
         case SubcycleNode():
             limits = [limit for limit in node.limits if not isinstance(limit, MaximumLimit)]
-            return [problem.limits.get(limit.source) for limit in limits]
+            own: list[Any] = [problem.limits.get(limit.source) for limit in limits]
+            if node.tolerance is not None and node.tolerance.locate:
+                own.append(problem.switching.get(node.id))
+            return own
         case SequenceNode():
             return [handed.sample for handed in problem.handed if handed.node == node.id]
     return []
