@@ -1487,11 +1487,19 @@ _trial_iterate(len, z, s, on, grp, l, h) =
     Float64[on[grp[i]] ? _mid(l[i], z[i] + len(i) * s[i], h[i]) : z[i] for i in eachindex(z)]
 # Whether each row of R is the identity's: `mid` takes a bound (§15.3).
 _takes_bound(z, g, l, h, i) = z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]
-_bound_held(z, g, l, h) = BitVector(_takes_bound(z, g, l, h, i) for i in eachindex(z))
+_bound_held(z, g, l, h) = _bits_of(i -> _takes_bound(z, g, l, h, i), length(z))
 # Whether `_bound_held` would differ from `held`; it makes no list of its own.
 _bound_held_changed(held, z, g, l, h) = any(i -> held[i] != _takes_bound(z, g, l, h, i), eachindex(z))
 # Whether an outward rate holds each component at its bound (§15.4).
-_rate_held(z, g, l, h) = BitVector((z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z))
+_rate_held(z, g, l, h) = _bits_of(i -> (z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0), length(z))
+# `BitVector` of a list or a generator makes an array of `Bool`s on the way.
+function _bits_of(test::F, n) where {F}
+    bits = BitVector(undef, n)
+    for i in 1:n
+        bits[i] = test(i)
+    end
+    return bits
+end
 
 
 """The model state `u` with the unknowns `dofs` set to `z`."""
