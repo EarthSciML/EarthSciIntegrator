@@ -333,15 +333,25 @@ impl PlannedFrozen {
         }
     }
 
-    /// Whether a lane may be the whole model at one column.
-    pub(super) fn whole_columns(&self) -> bool {
+    /// Whether a lane may be the whole model at one column with its inputs,
+    /// or why not.
+    pub(super) fn whole_columns(&self) -> Result<(), String> {
         let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        doc.whole_field()?;
+        if !doc.handed.slots.is_empty() {
+            return Err("it reads values that another node handed on".into());
+        }
         let wide = WideDoc {
             doc,
             from: Some(&self.fromf),
             held: None,
         };
-        wide.has_lanes(None)
+        if !wide.has_lanes(None) {
+            return Err(
+                "it reads held values, a state in another layout or the shifts of a switch".into(),
+            );
+        }
+        Ok(())
     }
 
     /// The values at each of `points`, a state and its parameters, in calls
@@ -378,39 +388,32 @@ impl PlannedFrozen {
         });
         let whole = whole.as_ref()?;
         let store = Store::default();
-        // Bound the linear searches for matching bases and groups in evaluate_lanes.
-        let mut results = Vec::with_capacity(points.len());
-        for points in points.chunks(64) {
-            let first = results.len();
-            let lanes: Vec<WidePoint<'_, f64>> = (points.iter().enumerate())
-                .map(|(column, (u, p))| WidePoint {
-                    column,
-                    group: 0,
-                    u: WideState::Whole(u),
-                    cell: &[],
-                    p,
-                    t,
-                    store: &store,
-                    invariants: None,
-                    own: &[],
-                    step: None,
-                })
-                .collect();
-            let found =
-                wide.evaluate_on(Arc::clone(&whole.lanes), &whole.kept, &lanes, None, None)?;
-            let of_lane = |l: usize| match found.failure(l) {
-                Some(e) => Err(e.to_string()),
-                None if crate::lanes::fails_together(&doc.label, first + l) => {
-                    Err("a failure for a test".into())
-                }
-                None => {
-                    let values = |at: &Vec<usize>| at.iter().map(|&k| found.value(l, k)).collect();
-                    Ok(whole.places.iter().map(values).collect())
-                }
-            };
-            results.extend((0..points.len()).map(of_lane));
-        }
-        Some(results)
+        let lanes: Vec<WidePoint<'_, f64>> = (points.iter().enumerate())
+            .map(|(column, (u, p))| WidePoint {
+                column,
+                group: 0,
+                u: WideState::Whole(u),
+                cell: &[],
+                p,
+                t,
+                store: &store,
+                invariants: None,
+                own: &[],
+                step: None,
+            })
+            .collect();
+        let found = wide.evaluate_on(Arc::clone(&whole.lanes), &whole.kept, &lanes, None, None)?;
+        let of_lane = |l: usize| match found.failure(l) {
+            Some(e) => Err(e.to_string()),
+            None if crate::lanes::fails_together(&doc.label, l) => {
+                Err("a failure for a test".into())
+            }
+            None => {
+                let values = |at: &Vec<usize>| at.iter().map(|&k| found.value(l, k)).collect();
+                Ok(whole.places.iter().map(values).collect())
+            }
+        };
+        Some((0..points.len()).map(of_lane).collect())
     }
 
     /// The document, for [`WideDoc::evaluate`].

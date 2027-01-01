@@ -115,6 +115,7 @@ A **document's name** is its file name in the plan's `derived/` directory withou
 | `served` | at `cells`, the cells evaluated, summed over the evaluations; at `lanes`, the lanes; `0` otherwise |
 | `seconds` | their wall time, the caller's use of the result included |
 | `in_groups`, `reason` | at `domain`, when some of the evaluations were made inside a subcycle's group: how many, and why the document was not evaluated at the group's cells, each different reason once (spec/methods.md §18.5, D288) |
+| `host_columns`, `host_reason` | for a document that the columns of a lift evaluate for the host (spec/partitioning.md §3.6), in the Rust runtime: the columns of its calls, or why no program holds the inputs of several columns |
 
 A lane's evaluation in a lock-step round counts once at `cells` (the lane's own), and the batch's lane-program call counts once at `lanes`.
 

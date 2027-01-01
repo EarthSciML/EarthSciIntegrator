@@ -11,10 +11,24 @@ use super::*;
 use crate::algebraic::{Columns, Given, Taken};
 use earthsci_ast::{LaneKind, LaneProgram, RhsWorkspace};
 
-/// The programs of a document, by what they hold per lane; `None` where the
-/// document has none.
-#[derive(Default)]
-pub(super) struct ColumnLanes(Mutex<Vec<(Key, Option<Arc<Held>>)>>);
+/// A document's program, or why it has none.
+type Found = Result<Arc<Held>, Arc<String>>;
+
+/// The programs of a document, by what they hold per lane.
+pub(super) struct ColumnLanes {
+    programs: Mutex<Vec<(Key, Found)>>,
+    record: crate::passes::HostReads,
+}
+
+impl ColumnLanes {
+    /// No program yet; those asked for are noted in `record`.
+    pub(super) fn new(record: crate::passes::HostReads) -> Self {
+        ColumnLanes {
+            programs: Mutex::default(),
+            record,
+        }
+    }
+}
 
 /// What the lanes of a program hold: the elements of the parameters that may
 /// differ, those that are given of the state and of the parameters, and the
@@ -186,8 +200,13 @@ fn alone(slot: &mut Arc<[f64]>, n: usize) -> &mut [f64] {
     Arc::get_mut(slot).expect("made here")
 }
 
+/// Why a program does not serve: `what` is at no place of its lanes.
+fn unplaced(what: &str) -> String {
+    format!("the program's lanes do not hold {what}")
+}
+
 impl Held {
-    fn new(frozen: &PlannedFrozen, doc: &Document, columns: &Columns<'_>) -> Option<Held> {
+    fn new(frozen: &PlannedFrozen, doc: &Document, columns: &Columns<'_>) -> Result<Held, String> {
         let own = |r: &Range<usize>| {
             let mut own = columns.own_p.iter();
             own.any(|o| o.start < r.end && r.start < o.end)
@@ -200,7 +219,9 @@ impl Held {
             let runs = kept.watch_runs.iter().map(|&(first, n)| first..first + n);
             let arrays = kept.array_inputs.slots.iter().map(|(_, r)| r.clone());
             if runs.chain(arrays).any(differs) {
-                return None;
+                return Err(
+                    "a value kept between evaluations reads what the columns differ in".into(),
+                );
             }
         }
         let prog = doc.prog.program();
@@ -221,7 +242,7 @@ impl Held {
         let kind = LaneKind::Columns { sets: Vec::new() };
         let lanes = prog
             .lanes_holding(kind, columns.capacity, &arrays, &scalars)
-            .ok()?;
+            .map_err(|e| e.to_string())?;
         let layout = lanes.layout();
         let number = |name: &String| names.iter().position(|p| p.name == *name);
         // One that may differ and that no call reads is nobody's either.
@@ -234,14 +255,15 @@ impl Held {
             .collect();
         let mut aux = Vec::new();
         for b in &layout.aux {
-            let k = number(&b.name).filter(|_| scalars.contains(&b.name))?;
-            aux.push((b.offset, From::of(place(k)?, columns.given_p)));
+            let k = number(&b.name).filter(|_| scalars.contains(&b.name));
+            let i = k.and_then(place).ok_or_else(|| unplaced(&b.name))?;
+            aux.push((b.offset, From::of(i, columns.given_p)));
         }
         // Where each element of the whole program's state is in a lane's.
         let whole = prog.layout();
         let mut of_slot = HashMap::new();
         for b in &layout.u {
-            let block = whole.block(&b.name)?;
+            let block = whole.block(&b.name).ok_or_else(|| unplaced(&b.name))?;
             let mut slots = vec![block.base];
             for (stride, (lo, hi)) in block.strides.iter().zip(&block.storage) {
                 let n = (hi - lo + 1).max(0) as usize;
@@ -255,14 +277,15 @@ impl Held {
         for (j, slot) in doc.prog.read_slots() {
             let i = frozen.fromf[j];
             if i != usize::MAX {
-                u.push((*of_slot.get(&slot)?, From::of(i, columns.given_u)));
+                let to = of_slot.get(&slot).ok_or_else(|| unplaced("a state"))?;
+                u.push((*to, From::of(i, columns.given_u)));
             }
         }
         let mut places = Vec::with_capacity(frozen.fslots.len());
         for slots in &frozen.fslots {
             let mut of: Vec<(usize, usize, usize)> = Vec::new();
             for (e, slot) in slots.iter().enumerate() {
-                let at = *of_slot.get(slot)?;
+                let at = *of_slot.get(slot).ok_or_else(|| unplaced("a result"))?;
                 match of.last_mut() {
                     Some((_, first, n)) if *first + *n == at => *n += 1,
                     _ => of.push((e, at, 1)),
@@ -284,7 +307,7 @@ impl Held {
                 shared.push((k, from.collect()));
             }
         }
-        Some(Held {
+        Ok(Held {
             u: runs(u),
             aux: runs(aux),
             arrays,
@@ -418,24 +441,29 @@ impl PlannedFrozen {
         t: f64,
         to: &mut [Taken<'_>],
     ) -> Option<Result<(), SharedFault>> {
+        // One column shares a call with no other.
         if columns.capacity < 2 {
             return None;
         }
         let doc = self.observeds.as_ref().unwrap_or(&self.resid);
         let held = {
-            let mut programs = self.columns.0.lock().expect("the column programs");
+            let mut programs = self.columns.programs.lock().expect("the column programs");
             match programs.iter().find(|(key, _)| key.is(columns)) {
                 Some((_, held)) => held.clone(),
                 None => {
-                    let held = (self.whole_columns() && doc.handed.slots.is_empty())
-                        .then(|| Held::new(self, doc, columns))
-                        .flatten()
-                        .map(Arc::new);
+                    let held = (self.whole_columns()).and_then(|()| Held::new(self, doc, columns));
+                    let found = held.as_ref().map(|h| h.lanes.capacity());
+                    let record = &self.columns.record;
+                    record.push(&doc.label, found.map_err(String::clone));
+                    let held = held.map(Arc::new).map_err(Arc::new);
                     programs.push((Key::of(columns), held.clone()));
                     held
                 }
             }
-        }?;
+        };
+        let found = held.as_ref().map(|h| h.lanes.capacity());
+        crate::profile::host_read(&doc.label, found.map_err(|why| &**why));
+        let held = held.ok()?;
         let cap = held.lanes.capacity();
         let mut buffers = held.buffers();
         let mut done = Ok(());

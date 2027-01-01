@@ -3,7 +3,7 @@
 //! with the lift written into its equations.
 
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::lifted::{load_lifted_plan_files, LiftedSpec};
+use earthsci_integrator::lifted::{load_lifted_plan_files, test_host_columns, LiftedSpec};
 use earthsci_integrator::planned::load_plan_files;
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -222,9 +222,11 @@ fn compare_of(case: &str, column: &Value, host: &Value, rc: impl Fn(bool) -> Val
     let files = planned_of(&format!("{case}-recorded"), column, host, &rc(true)).unwrap();
     let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
     let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
-    for chunk in [1, 3, spec.cells()] {
+    for (chunk, columns) in [(1, Some(1)), (3, Some(2)), (spec.cells(), None)] {
         spec.set_chunk(chunk);
+        test_host_columns(columns);
         let got = recorded(&spec);
+        test_host_columns(None);
         assert_eq!(
             got.keys().collect::<Vec<_>>(),
             want.keys().collect::<Vec<_>>()
@@ -252,11 +254,34 @@ fn the_values_of_the_cells_are_evaluated_in_shared_calls() {
     let rc = run_config(By::Maps, true);
     let files = planned_of("together", &column(), &host(5, 1), &rc).unwrap();
     let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
-    let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
-    spec.set_chunk(5);
+    let spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
     take_max_cells_together();
     spec.forward().unwrap();
     assert_eq!(take_max_cells_together(), 5);
+}
+
+/// A lift of more columns than one call takes has calls of 16 and then the
+/// rest in one, whatever number of cells goes through the schedule together,
+/// and the plan's record names the documents called so.
+#[test]
+fn the_host_reads_sixteen_columns_a_call() {
+    use earthsci_integrator::lanes::take_max_cells_together;
+    let rc = |recorded| run_config(By::Maps, recorded);
+    compare("eighteen", &host(6, 3), rc);
+    let files = planned_of("eighteen-calls", &column(), &host(6, 3), &rc(true)).unwrap();
+    for chunk in [1, 18] {
+        let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+        let passes = plan.cell.passes.clone();
+        let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+        spec.set_chunk(chunk);
+        assert!(passes.host_reads().is_empty());
+        take_max_cells_together();
+        spec.forward().unwrap();
+        assert_eq!(take_max_cells_together(), 16);
+        let reads = passes.summary().host_reads;
+        assert!(!reads.is_empty());
+        assert!(reads.iter().all(|r| r.columns == Ok(16)), "{reads:?}");
+    }
 }
 
 /// A parameter that a caller gives one cell, before the run or at each step,
@@ -288,9 +313,9 @@ fn a_cells_own_parameter_is_its_own_in_a_shared_call() {
         let mut seen: Vec<States> = Vec::new();
         for given in 0..3 {
             let mut of_chunks: Vec<States> = Vec::new();
-            for chunk in [1, 2, 5] {
+            for columns in [1, 2, 5] {
                 let mut spec = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
-                spec.set_chunk(chunk);
+                test_host_columns(Some(columns));
                 let before = holding_calls();
                 let run = if given == 2 {
                     let row: Vec<Value> = (0..5).map(own).collect();
@@ -302,7 +327,9 @@ fn a_cells_own_parameter_is_its_own_in_a_shared_call() {
                     }
                     spec.forward().unwrap()
                 };
-                assert_eq!(holding_calls() > before, chunk > 1, "{name}, {chunk} cells");
+                test_host_columns(None);
+                let held = holding_calls() > before;
+                assert_eq!(held, columns > 1, "{name}, {columns} columns");
                 let states = spec.run_json(&run)["states"].clone();
                 of_chunks.push(serde_json::from_value(states).unwrap());
             }
@@ -337,8 +364,7 @@ fn a_column_that_only_a_shared_call_fails_for_ends_the_run() {
         (between, "lift.1.outputs", "x = 2"),
     ] {
         let plan = load_lifted_plan_files::<f64>(&files.unwrap(), &DataOptions::default()).unwrap();
-        let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
-        spec.set_chunk(3);
+        let spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
         test_fail_together(Some((document, 1)));
         let failed = spec.forward().map(|_| ()).unwrap_err().to_string();
         test_fail_together(None);
@@ -346,10 +372,11 @@ fn a_column_that_only_a_shared_call_fails_for_ends_the_run() {
             assert!(failed.contains(what), "{what} in {failed}");
         }
         // One column a call has no shared call to fail.
-        spec.set_chunk(1);
+        test_host_columns(Some(1));
         test_fail_together(Some((document, 1)));
         let alone = spec.forward().map(|_| ());
         test_fail_together(None);
+        test_host_columns(None);
         alone.unwrap();
     }
 }

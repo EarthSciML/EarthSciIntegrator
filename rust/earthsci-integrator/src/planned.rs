@@ -9337,7 +9337,7 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
-            columns: Default::default(),
+            columns: columns::ColumnLanes::new(files.builds.tally().host_reads_record()),
             whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
@@ -12243,9 +12243,10 @@ mod tests {
             );
         }
 
-        // A whole-column fallback spans a full batch and a singleton tail.
+        // Columns whose inputs no program holds share the calls of a program
+        // for whole columns.
         use crate::algebraic::{Columns, FrozenEval, Taken};
-        let params = [[1.0]; 65];
+        let params = [[1.0]; 16];
         let columns = Columns {
             of: params.len(),
             first: 0,
@@ -12269,7 +12270,7 @@ mod tests {
             .values_at(&columns, 0.0, &mut to)
             .map_err(|e| e.text)
             .unwrap();
-        assert_eq!(crate::lanes::take_max_cells_together(), 64);
+        assert_eq!(crate::lanes::take_max_cells_together(), 16);
         for (i, p) in params.iter().enumerate() {
             assert!(!ParamScope::has_binding_buffers(p));
             for row in values.chunks_exact(columns.of) {

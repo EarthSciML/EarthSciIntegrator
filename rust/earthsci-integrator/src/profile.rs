@@ -295,6 +295,9 @@ impl Layout {
 struct Table {
     layouts: Vec<Arc<Layout>>,
     documents: HashMap<String, [DocStats; 4]>,
+    /// By document that the host reads of a lift's columns
+    /// ([`crate::passes::HostRead`]).
+    host_reads: HashMap<String, Result<usize, String>>,
     runs: u64,
     xla_step_runs: u64,
     macro_steps: u64,
@@ -516,6 +519,19 @@ fn timed_document_because<R>(
         record_document(name, at, served, dt, whole);
     }
     r
+}
+
+/// Notes how the document `name` is evaluated for the host
+/// ([`crate::passes::HostRead`]).
+pub(crate) fn host_read(name: &str, columns: Result<usize, &String>) {
+    if !active() {
+        return;
+    }
+    let mut t = table();
+    if !t.host_reads.contains_key(name) {
+        t.host_reads
+            .insert(name.to_string(), columns.map_err(String::clone));
+    }
 }
 
 fn record_document(name: &str, at: At, served: usize, dt: f64, whole: Option<Arc<str>>) {
@@ -796,6 +812,11 @@ pub fn report() -> Value {
             if d.in_groups > 0 {
                 row["in_groups"] = json!(d.in_groups);
                 row["reason"] = json!(d.reasons.join("; "));
+            }
+            match t.host_reads.get(name) {
+                Some(Ok(n)) => row["host_columns"] = json!(n),
+                Some(Err(why)) => row["host_reason"] = json!(why),
+                None => {}
             }
             documents.push(row);
         }

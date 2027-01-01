@@ -265,6 +265,7 @@ pub struct PassTally {
     switches: PassSwitches,
     built: Arc<Mutex<Vec<(String, Built)>>>,
     whole_in_groups: WholeInGroups,
+    host_reads: HostReads,
 }
 
 /// A document that a subcycle's groups evaluate over the whole domain,
@@ -299,12 +300,41 @@ impl WholeInGroups {
     }
 }
 
+/// A document that a lift's columns evaluate for the components that are not
+/// lifted, and how many of them share a call (spec/partitioning.md §3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRead {
+    /// The document's name in the run profile (spec/profile.md §3.5).
+    pub document: String,
+    /// The columns of a call whose lanes hold what the columns differ in, or
+    /// why the document has no such call.
+    pub columns: Result<usize, String>,
+}
+
+/// The [`HostRead`]s of a plan, each once, in the order found.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HostReads(Arc<Mutex<Vec<HostRead>>>);
+
+impl HostReads {
+    pub(crate) fn push(&self, document: &str, columns: Result<usize, String>) {
+        let read = HostRead {
+            document: document.to_string(),
+            columns,
+        };
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !all.contains(&read) {
+            all.push(read);
+        }
+    }
+}
+
 impl PassTally {
     fn new(switches: PassSwitches) -> Self {
         PassTally {
             switches,
             built: Arc::default(),
             whole_in_groups: Default::default(),
+            host_reads: HostReads::default(),
         }
     }
 
@@ -319,6 +349,18 @@ impl PassTally {
     /// found when a group first needs it.
     pub fn whole_in_groups(&self) -> Vec<WholeInGroup> {
         let all = self.whole_in_groups.0.lock();
+        all.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Where the documents of this plan say how their host reads are called.
+    pub(crate) fn host_reads_record(&self) -> HostReads {
+        self.host_reads.clone()
+    }
+
+    /// The documents that the columns of a lift have evaluated for the host
+    /// so far: each is found at its first evaluation.
+    pub fn host_reads(&self) -> Vec<HostRead> {
+        let all = self.host_reads.0.lock();
         all.unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -423,6 +465,7 @@ impl PassTally {
             programs: builds.iter().filter(|(b, _)| b.program).count(),
             passes,
             whole_in_groups: self.whole_in_groups(),
+            host_reads: self.host_reads(),
         }
     }
 }
@@ -445,6 +488,9 @@ pub struct PassSummary {
     /// The documents that groups evaluate over the whole domain, and why
     /// ([`PassTally::whole_in_groups`]).
     pub whole_in_groups: Vec<WholeInGroup>,
+    /// How the values that the host reads of a lift's columns are evaluated
+    /// ([`PassTally::host_reads`]).
+    pub host_reads: Vec<HostRead>,
 }
 
 /// One pass in a [`PassSummary`].
@@ -487,8 +533,9 @@ impl PassSummary {
     /// The summary as JSON: `{"switches": "fuse=off", "builds": n,
     /// "programs": m, "measuring": [names], "passes": [{"name", "level",
     /// "backend", "on", "default_on", "may_change", "builds", "fired"},
-    /// ...], "whole_in_groups": [{"document", "sets", "reason"}, ...]}`, the
-    /// form a run's report carries.
+    /// ...], "whole_in_groups": [{"document", "sets", "reason"}, ...],
+    /// "host_reads": [{"document", "columns"} or {"document", "reason"},
+    /// ...]}`, the form a run's report carries.
     pub fn to_json(&self) -> Value {
         json!({
             "switches": self.switches.to_string(),
@@ -510,6 +557,10 @@ impl PassSummary {
                 "sets": w.sets,
                 "reason": w.reason,
             })).collect::<Vec<_>>(),
+            "host_reads": self.host_reads.iter().map(|r| match &r.columns {
+                Ok(n) => json!({"document": r.document, "columns": n}),
+                Err(why) => json!({"document": r.document, "reason": why}),
+            }).collect::<Vec<_>>(),
         })
     }
 }
@@ -558,6 +609,16 @@ impl fmt::Display for PassSummary {
                 w.sets.join(", "),
                 w.reason
             )?;
+        }
+        for r in &self.host_reads {
+            match &r.columns {
+                Ok(n) => writeln!(f, "  {} is evaluated for {n} columns a call", r.document)?,
+                Err(why) => writeln!(
+                    f,
+                    "  {} has no call that holds the inputs of several columns: {why}",
+                    r.document
+                )?,
+            }
         }
         Ok(())
     }
