@@ -53,7 +53,7 @@ export JAX_ENABLE_X64=1
 From the root of the repository, as CI does:
 
 ```sh
-pip install -r python/requirements-plan.txt -e "./python[plan,test,dev]"
+pip install -e "./python[plan,test,dev]"
 cargo build --manifest-path rust/Cargo.toml --locked -p earthsci-integrator-planner --example plan_one
 export EARTHSCI_PLANNER=$PWD/rust/target/debug/examples/plan_one
 export JAX_PLATFORMS=cpu
@@ -62,7 +62,6 @@ export JAX_PLATFORMS=cpu
 ruff check . && ruff format --check .
 ```
 
-`requirements-plan.txt` takes EarthSciAST from a fixed commit, because no release has the `jax` compiler yet.
 `EARTHSCI_PLANNER` is the example `plan_one` of the Rust planner, which makes the plans. Without the `plan` extra or
 the planner, the tests of plans are skipped. CI sets `EARTHSCI_SKIPS_FAIL=1`, which makes a skipped test fail.
 

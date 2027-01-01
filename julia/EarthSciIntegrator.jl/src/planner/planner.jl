@@ -98,6 +98,11 @@ backend), is a [`PlannerStageError`](@ref). Write the result with
 function plan(config_path::AbstractString; tspan = nothing, validate::Union{Nothing, AbstractString} = nothing, backend::PlanBackend = DiffBackend())
     validate === nothing || (validate = check_validate(validate))
     inp = read_inputs(config_path)                       # §4 steps 1–5
+    written = name_instances!(inp.config, inp.flat.metadata.placeholder_instances)
+    return at_written(() -> _plan(inp, backend; tspan, validate), written)
+end
+
+function _plan(inp::PlanInputs, backend::PlanBackend; tspan, validate)
     check_scope(inp.flat, inp.file)                      # step 6
     check_reserved_names(inp.file)                       # step 7
     ctx = plan_context(inp, backend; tspan)              # step 8: lifted shapes (§6.1.3), then axes and time

@@ -152,6 +152,11 @@ pub struct Planned {
     pub terms: Vec<Term>,
     /// Pass 2's class and radius of each term, in term order.
     pub term_localities: Vec<Locality>,
+    /// The operators whose documents are written once for several states
+    /// (§7.8), by name; their `writes` are those states.
+    pub applied: BTreeMap<String, earthsci_ast::AppliedOperators>,
+    /// Those of an operator's `held` that no state of its `applied` changes.
+    pub held_once: BTreeMap<String, Vec<String>>,
     /// The operators by name (passes 1–3).
     pub operators: BTreeMap<String, Operator>,
     /// The map operators' plan entries (§5.1.5, D132).
@@ -607,6 +612,9 @@ pub struct HostPlan {
     pub plan: Box<Planned>,
     /// The order in which the host and the cells run.
     pub pieces: Vec<crate::sides::Piece>,
+    /// The entry `following`: the values of the cells that follow the host's
+    /// state, and the steps that evaluate them.
+    pub following: Option<Value>,
 }
 
 /// §4 from step 8, once the run config and the model are read. Beside a
@@ -622,7 +630,17 @@ fn plan_read(
     let Some(mut lift) = info.lift.clone().filter(|l| l.has_host()) else {
         return plan_side(rc, info, options, bands, Vec::new(), BTreeSet::new());
     };
-    lift.check_outputs(&info, &rc)?;
+    lift.check_names(&rc)?;
+    let operators = rc.at("/operators").and_then(Value::as_object);
+    let operators = operators.into_iter().flatten();
+    let set = crate::kept::set_parameters(
+        &lift.host,
+        &rc.value,
+        &Value::Null,
+        &operators.map(|(n, e)| (n.clone(), e.clone())).collect(),
+    );
+    let follows = lift.follows(&info, &set)?;
+    std::sync::Arc::make_mut(&mut lift).host.following = follows.outputs.keys().cloned().collect();
     let owners = |model: &ModelInfo| -> BTreeSet<String> {
         let flat = &model.flat;
         let names = flat
@@ -637,9 +655,42 @@ fn plan_read(
     let host = owners(&lift.host).difference(&cell).cloned().collect();
     let components = BTreeMap::from([(Side::Host, host), (Side::Cell(0), cell)]);
     let axes: BTreeSet<String> = lift.axes.iter().map(|(a, _)| a.clone()).collect();
-    let mut split = crate::sides::split(&rc, &components, &[axes])?;
+    // Each side's model has the inline components of its own.
+    let own = |side: Side| {
+        let components = &components[&side];
+        move |c: &String| components.contains(c.split('.').next().unwrap_or(c))
+    };
+    info.inline.retain(own(Side::Cell(0)));
+    let lift_mut = std::sync::Arc::make_mut(&mut lift);
+    lift_mut.host.inline.retain(own(Side::Host));
+    let mut terms = crate::sides::Terms::new();
+    for (side, model) in [(Side::Host, &lift.host), (Side::Cell(0), &info)] {
+        let of = terms::terms(model)?.into_iter().map(|t| match t.owner {
+            Some(owner) => BTreeSet::from([owner]),
+            None => {
+                let names = terms::owner_names(model, &t.names);
+                let read = terms::read_components(&t.variable, &names, &model.inline);
+                read.into_iter().map(str::to_string).collect()
+            }
+        });
+        terms.insert(side, of.collect());
+    }
+    let mut split = crate::sides::split(&rc, &components, &terms, &[axes])?;
+    for (side, component, operator) in &split.given_up {
+        let model = if *side == Side::Host {
+            &lift.host
+        } else {
+            &info
+        };
+        check_given_up(&split.configs[side], model, component, operator)?;
+    }
     let mut config = |side| split.configs.remove(&side).expect("a config per side");
-    let (cell_config, host_config) = (config(Side::Cell(0)), config(Side::Host));
+    let (cell_config, mut host_config) = (config(Side::Cell(0)), config(Side::Host));
+    crate::sides::split_applied(
+        &mut host_config,
+        &lift.host.applied,
+        &lift.owners_of_other_terms(),
+    );
     let cuts = |of| -> Vec<usize> {
         let start = |p: &Piece| match p {
             Piece::Children { side, range } if *side == of => Some(range.start),
@@ -672,12 +723,17 @@ fn plan_read(
         cuts(Side::Host),
         sources(Side::Host),
     )?;
-    lift.check_set(&crate::kept::changeable_parameters(
+    lift.check_set(&crate::kept::set_parameters(
         &host.model,
         &host.run_config.value,
         &host.resolved_schedule,
         &host.maps,
     ))?;
+    // The host's plan lists the data that only an input of the cells reads
+    // too (§7.8), so that a run supplies it.
+    let handed = lift.data_handed_on()?;
+    schedule::crossing_refresh_hit(&rc, &host.model, &handed)?;
+    host.model.used.extend(handed);
     // The documents the host evaluates for the cells declare the data its
     // `ic` equations read, which its plan has found (§4.1, §6.3).
     std::sync::Arc::make_mut(&mut lift).host.used = host.model.used.clone();
@@ -711,21 +767,94 @@ fn plan_read(
             ));
         }
     }
-    let inputs = |d: &(String, &'static str, String, Vec<u8>)| d.0 == crate::lift::INPUTS_DOCUMENT;
-    if let Some(at) = planned.observed_docs.iter().position(inputs) {
+    let mut held = planned.held_inputs(&lift);
+    held.extend(follows.steady.iter().cloned());
+    std::sync::Arc::make_mut(&mut lift).hold(held, &follows)?;
+    planned.model.lift = Some(lift.clone());
+    if let Some(doc) = lift.inputs_document(&planned.model) {
         // The host evaluates it, at its own state.
-        host.observed_docs.push(planned.observed_docs.remove(at));
+        host.observed_docs.push((
+            crate::lift::INPUTS_DOCUMENT.to_string(),
+            "lift_inputs",
+            String::new(),
+            derived::to_bytes(&doc),
+        ));
     }
+    host.check_following(&follows, &rc)?;
+    let reads = host.documents_reading(&lift.host.following);
+    let mut following = lift.following(&planned.model, &follows, &reads)?;
+    for (side, documents) in [
+        (
+            &mut host,
+            following.as_mut().map(|f| std::mem::take(&mut f.host)),
+        ),
+        (
+            &mut planned,
+            following.as_mut().map(|f| std::mem::take(&mut f.cell)),
+        ),
+    ] {
+        for (path, document) in documents.into_iter().flatten() {
+            let bytes = derived::to_bytes(&document);
+            side.observed_docs
+                .push((path, crate::lift::STEP_KIND, String::new(), bytes));
+        }
+    }
+    let following = following.map(|f| {
+        let mut entry = f.entry;
+        entry["evaluations"] = host.evaluations(reads.keys());
+        entry
+    });
     planned.output = crate::output::resolve(&rc, &planned.model, planned.interval)?;
     planned.host = Some(HostPlan {
         plan: Box::new(host),
         pieces: split.pieces,
+        following,
     });
     Ok(planned)
 }
 
+/// Refuses the operator `operator` of the other side that names `component`, a
+/// component of `model`, where that decides a value: an observed of it that no
+/// operator of its own side names is held within a node by nobody (§5.4.1), so
+/// it must not change within one.
+fn check_given_up(
+    config: &RunConfig,
+    model: &ModelInfo,
+    component: &str,
+    operator: &str,
+) -> Result<()> {
+    if crate::follows::owners(config, component).next().is_some() {
+        return Ok(());
+    }
+    let own = |x: &&String| x.split('.').next() == Some(component);
+    let own = model.flat.observed_variables.keys().filter(own).cloned();
+    let read = crate::lift::Lift::closure(own, &crate::kept::observed_reads(model));
+    match read.iter().find(|n| *n == "t" || model.is_state(n)) {
+        None => Ok(()),
+        Some(x) => Err(refuse(
+            codes::UNSUPPORTED_LIFT,
+            format!("/operators/{}/select/components", crate::error::token(operator)),
+            format!("the operator names {component}, a component on the other side of a recorded lift, and a variable of {component} reads {x}: whether a node holds that variable depends on the operators that name it, and only those of its own side are known there"),
+        )),
+    }
+}
+
 /// [`plan_read`] of one side of a model, or of a model without sides.
 fn plan_side(
+    mut rc: RunConfig,
+    info: ModelInfo,
+    options: &Options,
+    bands: &dyn BandSource,
+    cuts: Vec<usize>,
+    crossing_sources: BTreeSet<String>,
+) -> Result<Planned> {
+    let recorded = &info.flat.metadata.placeholder_instances;
+    let written = crate::instances::name_instances(&mut rc, &|name| recorded.get(name));
+    plan_named(rc, info, options, bands, cuts, crossing_sources).map_err(|e| written.at(e))
+}
+
+/// [`plan_side`], every observed of the schedule by its name in the model.
+fn plan_named(
     rc: RunConfig,
     mut info: ModelInfo,
     options: &Options,
@@ -942,6 +1071,26 @@ fn plan_side(
         let usage = rc
             .at("/schedule")
             .and_then(|n| schedule::jacobian_use(n, name));
+        // §7.8: an operator held once is evaluated for each of its states, and
+        // has no Jacobian document.
+        let usage = match op.writes.iter().find(|x| info.stands_for(x).is_some()) {
+            None => usage,
+            Some(_)
+                if rc.at("/adjoint").is_none()
+                    && !rc
+                        .at("/schedule")
+                        .is_some_and(|n| schedule::differentiates(n, name)) =>
+            {
+                Some(schedule::JacobianUse::RhsOnly)
+            }
+            Some(x) => {
+                return Err(refuse(
+                    codes::UNSUPPORTED_LIFT,
+                    format!("/operators/{}", crate::error::token(name)),
+                    format!("the operator is written once for every state that {x} stands for, and a node of the schedule needs its Jacobian; only its right-hand side is evaluated for each of them yet, so a leaf that advances it names an explicit alg"),
+                ));
+            }
+        };
         let frozen = frozen_only.contains(name);
         let own_column = |b: &earthsci_astdiff::JacEntry| op.writes.contains(&b.v);
         let held_dependent;
@@ -1093,6 +1242,29 @@ fn plan_side(
         })
         .map(|(n, _)| n.clone())
         .collect();
+    // §7.8: from here on, an operator held once is known by the states it is
+    // evaluated for, and no longer by the one its documents are written for.
+    let mut applied: BTreeMap<String, earthsci_ast::AppliedOperators> = BTreeMap::new();
+    for (name, op) in ops.iter_mut() {
+        let states = |names: &[String]| -> Vec<String> {
+            let mut out = BTreeSet::new();
+            for x in names {
+                match info.stands_for(x) {
+                    Some(a) => out.extend(a.states.iter().cloned()),
+                    None => {
+                        out.insert(x.clone());
+                    }
+                }
+            }
+            out.into_iter().collect()
+        };
+        let of = op.writes.iter().find_map(|x| info.stands_for(x));
+        if let Some(a) = of {
+            applied.insert(name.clone(), a.clone());
+            op.writes = states(&op.writes);
+        }
+        op.reads = states(&op.reads);
+    }
     schedule::check(
         &root,
         &CheckContext {
@@ -1527,6 +1699,11 @@ fn plan_side(
     };
     let restart = crate::output::resolve_restart(&rc, &info, interval)?;
     let mut planned = Planned {
+        held_once: applied
+            .iter()
+            .filter_map(|(name, a)| Some((name.clone(), held_once(&info, a, held.get(name)?))))
+            .collect(),
+        applied,
         held: held.clone(),
         lagged: lagged.clone(),
         carried: carried.clone(),
@@ -1781,7 +1958,17 @@ fn plan_side(
                 extra: {
                     let mut e = frozen_docs.remove(name).unwrap_or_default();
                     // §6.9 (D165): the held-values document.
-                    if let Some(d) = held_docs.get(name) {
+                    let applied = planned.applied.get(name);
+                    if let Some(a) = applied {
+                        e.extend(held_for_several(
+                            &info,
+                            name,
+                            a,
+                            &held,
+                            &averaged,
+                            &step_start,
+                        ));
+                    } else if let Some(d) = held_docs.get(name) {
                         e.push(("held", derived::to_bytes(d)));
                     }
                     // D177: the lagged-values document.
@@ -1789,7 +1976,9 @@ fn plan_side(
                         e.push(("lagged", derived::to_bytes(d)));
                     }
                     // Different sample times need separate evaluation cones.
-                    if let (Some(avg), Some(start)) = (averaged.get(name), step_start.get(name)) {
+                    if let (Some(avg), Some(start), None) =
+                        (averaged.get(name), step_start.get(name), applied)
+                    {
                         for (kind, obs) in [("averaged", avg), ("step_start", start)] {
                             let doc = held_values_document(&info, name, obs);
                             e.push((kind, derived::to_bytes(&doc)));
@@ -2074,7 +2263,9 @@ fn plan_side(
             &planned.resolved_schedule,
             &planned.maps,
         ))?;
-        if let Some(doc) = lift.inputs_document(&planned.model) {
+        // Beside a host the plan of both sides gives it ([`plan_read`]).
+        let doc = lift.inputs_document(&planned.model);
+        if let Some(doc) = doc.filter(|_| !lift.has_host()) {
             planned.observed_docs.push((
                 crate::lift::INPUTS_DOCUMENT.to_string(),
                 "lift_inputs",
@@ -2467,6 +2658,17 @@ impl Planned {
         out.insert("locality".into(), self.locality_json(op));
         out.insert("writes".into(), json!(op.writes));
         out.insert("reads".into(), json!(op.reads));
+        // §7.8: the states its documents are evaluated for, one at a time.
+        if let Some(a) = self.applied.get(name) {
+            out.insert(
+                "applied".into(),
+                json!({"state": a.state, "states": a.states}),
+            );
+            let once = self.held_once.get(name).filter(|x| !x.is_empty());
+            if let Some(once) = once {
+                out["applied"]["held_once"] = json!(once);
+            }
+        }
         if !op.forcing.is_empty() {
             out.insert("forcing".into(), json!(op.forcing));
         }
@@ -2627,8 +2829,30 @@ impl Planned {
         }
     }
 
-    /// A leaf's resolved method (§5.5.3).
-    pub fn leaf_strategy(&self, n: &Node, facts: Option<&StructureFacts>) -> Result<LeafStrategy> {
+    /// The operators whose terms read, themselves or through observeds, a
+    /// value of the cells that follows the host's state (§7.8).
+    fn reads_following(&self) -> BTreeSet<&String> {
+        let following = &self.model.following;
+        if following.is_empty() {
+            return BTreeSet::new();
+        }
+        let of = crate::kept::observed_reads(&self.model);
+        let reads = |op: &&String| {
+            let terms = self.operators[*op].terms.iter();
+            let names = terms.flat_map(|i| self.terms[*i].names.iter().cloned());
+            !crate::lift::Lift::closure(names, &of).is_disjoint(following)
+        };
+        self.operators.keys().filter(reads).collect()
+    }
+
+    /// A leaf's resolved method (§5.5.3), where the operators `following` read
+    /// a value that only a whole field has.
+    fn leaf_strategy(
+        &self,
+        n: &Node,
+        facts: Option<&StructureFacts>,
+        following: &BTreeSet<&String>,
+    ) -> Result<LeafStrategy> {
         let mut value = n.value.clone();
         // A DAE's "auto" method is Rodas4 (spec/run-config.md §4.3).
         if crate::algebraic::is_solving(n, &self.operators)
@@ -2646,11 +2870,25 @@ impl Planned {
             .get("control")
             .and_then(|c| c.get("dt_scope"))
             .and_then(Value::as_str);
-        let holds = matches!(&n.kind, Kind::Leaf { ops, .. } if
-            ops.iter().any(|o| self.held.contains_key(o))
-                || schedule::frozen_ops(n).iter().any(|(o, _)| self.held.contains_key(o))
-        );
-        if holds && scope.is_none_or(|s| s == "auto") {
+        let of_leaf = |of: &dyn Fn(&String) -> bool| {
+            matches!(&n.kind, Kind::Leaf { ops, .. } if
+                ops.iter().any(of) || schedule::frozen_ops(n).iter().any(|(o, _)| of(o))
+            )
+        };
+        let open = scope.is_none_or(|s| s == "auto");
+        if open && of_leaf(&|o| self.held.contains_key(o)) {
+            resolved.dt_scope = "global".into();
+        }
+        if open && resolved.dt_scope == "cell" && of_leaf(&|o| following.contains(o)) {
+            // Cells that take the same steps by an explicit method have the
+            // same values whether they step alone or not; others do not.
+            if !(n.dt_given() && strategy::is_explicit(Some(&resolved.alg))) {
+                return Err(refuse(
+                    codes::UNSUPPORTED_LIFT,
+                    crate::error::ptr(&n.key_ptr("control"), "dt_scope"),
+                    format!("each cell of leaf {} would take its own steps, and the leaf reads a lifted value that follows the state of the components that are not lifted, which is evaluated for the whole field at one state; dt_scope \"global\" gives the leaf one step size and one error norm for the field", n.id()),
+                ));
+            }
             resolved.dt_scope = "global".into();
         }
         Ok(resolved)
@@ -2661,7 +2899,8 @@ impl Planned {
     /// classical-Rosenbrock check for those methods come before anything
     /// else writing the schedule can refuse.
     pub fn resolve_schedule(&self, facts: Option<&StructureFacts>) -> Result<Value> {
-        let strategy = |n: &Node| self.leaf_strategy(n, facts);
+        let following = self.reads_following();
+        let strategy = |n: &Node| self.leaf_strategy(n, facts, &following);
         let mut algs = BTreeMap::new();
         for n in self.schedule.leaves() {
             algs.insert(n.id().to_string(), strategy(n)?.alg);
@@ -3120,6 +3359,9 @@ impl Planned {
             let mut lifts = lift.to_json();
             if let Some(host) = &self.host {
                 lifts[0]["pieces"] = crate::sides::pieces_json(&host.pieces);
+                if let Some(following) = &host.following {
+                    lifts[0]["following"] = following.clone();
+                }
                 lifts[0]["host"] = host.plan.plan_json();
             }
             out.insert("lifts".into(), lifts);
@@ -3231,6 +3473,11 @@ fn hand_on_observeds(
         // the pass and keep their own observeds; a leaf whose method uses
         // its Jacobian does not read them (handed::node_docs).
         if d.rhs_kind != "rhs" {
+            continue;
+        }
+        // One document for several states (§7.8): what it reads differs
+        // between them.
+        if planned.applied.contains_key(op) {
             continue;
         }
         // An operator of an adaptive leaf with switching surfaces and no
@@ -3436,6 +3683,50 @@ fn held_values_document(info: &ModelInfo, name: &str, held: &[String]) -> Value 
         .collect();
     let refs: BTreeSet<String> = held.iter().cloned().collect();
     derived::frozen_residual_document(info, name, &extra, &refs)
+}
+
+/// The observeds of `held` that are the same for every state `a` stands for.
+fn held_once(info: &ModelInfo, a: &earthsci_ast::AppliedOperators, held: &[String]) -> Vec<String> {
+    let reads = |x: &String| {
+        crate::model::reads_through(&info.flat, &[], std::slice::from_ref(x)).contains(&a.state)
+    };
+    held.iter().filter(|x| !reads(x)).cloned().collect()
+}
+
+/// The held-values documents of an operator evaluated for several states: of
+/// the inputs that depend on the state, and of the others (§7.8).
+fn held_for_several(
+    info: &ModelInfo,
+    name: &str,
+    a: &earthsci_ast::AppliedOperators,
+    held: &BTreeMap<String, Vec<String>>,
+    averaged: &BTreeMap<String, Vec<String>>,
+    step_start: &BTreeMap<String, Vec<String>>,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let mut out = Vec::new();
+    let Some(all) = held.get(name) else {
+        return out;
+    };
+    let once = held_once(info, a, all);
+    let parts = [
+        (false, ["held", "averaged", "step_start"]),
+        (true, ["held_once", "averaged_once", "step_start_once"]),
+    ];
+    for (shared, kinds) in parts {
+        let [all, avg, start] = [held, averaged, step_start].map(|lists| {
+            let mut mine = lists.get(name).cloned().unwrap_or_default();
+            mine.retain(|x| once.contains(x) == shared);
+            mine
+        });
+        let mixed = !avg.is_empty() && !start.is_empty();
+        for (kind, names) in kinds.into_iter().zip([all, avg, start]) {
+            if !names.is_empty() && (mixed || kind == kinds[0]) {
+                let doc = held_values_document(info, name, &names);
+                out.push((kind, derived::to_bytes(&doc)));
+            }
+        }
+    }
+    out
 }
 
 /// Writes a plan directory's `files` ([`Planned::files`]) into `dir`:
