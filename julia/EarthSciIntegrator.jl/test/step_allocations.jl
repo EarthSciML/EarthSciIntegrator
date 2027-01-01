@@ -56,13 +56,19 @@ function measured()
     end
 end
 
-# The least of the steps 6 to 10, in the order of `CASES`: the highest of the
-# settings `-O0 --check-bounds=yes`, `--check-bounds=yes` and none, each with one
-# and four threads and measured 100 times. Julia's arrays take other sizes from
-# 1.11 on. All figures were the same each time but the first on 1.13, which was
-# 48 bytes lower in 60 of 100 measurements; the 48 added there allow for as much
-# the other way.
-const ALLOWED = VERSION < v"1.11" ? (1_164_800, 58_560, 299_520) : (1_003_664 + 48, 52_000, 279_216)
+# The least of the steps 6 to 10, in the order of `CASES`, measured ten times
+# where the suite runs this file (`-O0 --check-bounds=yes`, four threads): the
+# highest of each. Every figure was the same each time but the first on 1.13,
+# which took three values up to 48 bytes apart. Julia's arrays take other sizes
+# from 1.11 on. Run alone, this file gives lower figures on 1.13: part of the
+# difference comes with the number of entries in the caller's task storage, and
+# the cause of the rest is not known.
+#
+# A limit of the method: a step is the difference of two run lengths, so what
+# the shorter run allocates by chance lowers it. That is why each length is run
+# three times first. Without the kept buffers of a Rosenbrock step the first
+# figure is well above its ceiling.
+const ALLOWED = VERSION < v"1.11" ? (1_161_824, 58_560, 299_520) : (1_015_728, 52_800, 281_056)
 
 @testset "what a step after the first allocates" begin
     for ((name, _...), bytes, allowed) in zip(CASES, measured(), ALLOWED)
