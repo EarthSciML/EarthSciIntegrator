@@ -25,6 +25,7 @@ from ..kernels.algebraic import (
     Attempt,
     Blocks,
     Box,
+    KeptRows,
     PerUnknown,
     SolveWork,
     Start,
@@ -42,9 +43,10 @@ from ..kernels.iteration import (
     PseudoTimeStep,
     RelativeChange,
     iterate,
+    stopping_blocks,
 )
 from ..kernels.linear.krylov import GMRES, DiagonalPreconditioner
-from ..kernels.linear.rows import BlockLayout
+from ..kernels.linear.rows import BlockLayout, by_row
 from ..kernels.relaxation import Relaxation, relax
 from ..numerics import call_operator
 from ..operators.interface import (
@@ -73,6 +75,7 @@ from ..schedule import (
     UnderrelaxFrozen,
 )
 from .bindings import as_index
+from .carry import KeptJacobian
 from .context import BuildContext
 from .linearization import BLOCK_SOLVERS, SOLVE_LINSOLVES, build_solve_linearization
 from .storage import cell_numbers, group_numbers
@@ -125,17 +128,6 @@ UNSUPPORTED_OPTIONS: tuple[tuple[str, Callable[[SolveNode], bool]], ...] = (
                 isinstance(method.iteration, Newton)
                 and method.iteration.inexact
                 and method.iteration.shift is not None
-            ),
-        ),
-    ),
-    ("newton.chord 'subcycle'", keeps_jacobian_through_subcycle),
-    (
-        "ptc.step_limit",
-        lambda node: _any_method(
-            node,
-            lambda method: (
-                isinstance(method.iteration, PseudoTransient)
-                and method.iteration.step_limit is not None
             ),
         ),
     ),
@@ -239,6 +231,10 @@ class _Known(NamedTuple):
     fault: DocumentFault
 
 
+type _Attempted = tuple[Attempt, _Known, KeptRows | None]
+"""An attempt, what is known after it, and the Jacobian kept."""
+
+
 class _Ladder(NamedTuple):
     """What the loop over the attempts carries."""
 
@@ -248,6 +244,7 @@ class _Ladder(NamedTuple):
     known: _Known
     attempt: Attempt
     work: SolveWork
+    latest: KeptRows | None
 
 
 class Solved(NamedTuple):
@@ -263,6 +260,8 @@ class Solved(NamedTuple):
     element: jax.Array
     work: SolveWork
     fault: DocumentFault
+    latest: KeptRows | None
+    """What a solve that keeps its Jacobian has formed or was given."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -274,12 +273,14 @@ class _Row:
     frozen: Mapping[str, float] | None = None
     scales: ScaleParameter | None = None
     from_initial: bool = False
+    keeps: bool = False
+    """Whether what it forms outlives it, for a solve that keeps its Jacobian."""
 
 
 def _rows(node: SolveNode) -> tuple[list[_Row], list[NonlinearMethod]]:
     """Return the attempts in order, and the methods that they number."""
     initial = node.warm_start == "initial"
-    rows, methods = [_Row(from_initial=initial)], [node.method]
+    rows, methods = [_Row(from_initial=initial, keeps=True)], [node.method]
     for action in node.method.recover:
         row = _Row(from_initial=initial)
         match action:
@@ -399,10 +400,20 @@ class Invocation:
         forcing: Forcing,
         initial: jax.Array,
         ready: jax.Array,
+        kept: KeptJacobian | None = None,
     ) -> Solved:
-        """Solve at the model state `u`, or do nothing unless `ready`."""
+        """Solve at the model state `u`, or do nothing unless `ready`.
+
+        With `kept` the first attempt starts with the Jacobian there. If it then fails it is made
+        again with Jacobians of its own, before any recovery action (spec/methods.md §15.3).
+        """
         node, equations = self.node, self.equations
         rows, methods = _rows(node)
+        actions = list(range(len(rows)))
+        """The recovery actions up to each attempt."""
+        if kept is not None:
+            rows.insert(1, rows[0])
+            actions.insert(1, 0)
         start_fault = no_document_fault()
         held: _Values = {}
         if equations.invariant is not None:
@@ -450,15 +461,19 @@ class Invocation:
                 work=add_work(state.work, work),
             )
 
+        keeps = jnp.array([row.keeps for row in rows])
+        if kept is not None:
+            layout, blocks = self._keeping
+
         def start_of(row: jax.Array) -> jax.Array:
             return jnp.where(from_initial[row], initial, warm)
 
-        def attempt_with(number: int) -> Callable[[_Ladder], tuple[Attempt, _Known]]:
+        def attempt_with(number: int) -> Callable[[_Ladder], _Attempted]:
             method, system = methods[number], systems[number]
             run = self._method(method, system)
             reads = isinstance(method.iteration, Relax) or method.converged.rel_change is not None
 
-            def attempt(state: _Ladder) -> tuple[Attempt, _Known]:
+            def attempt(state: _Ladder) -> _Attempted:
                 row, limits = state.row, state.limits
                 z = limits.box.project(start_of(row))
                 known, work = _evaluated(system, state.known, z, state.p, g=True, values=reads)
@@ -473,18 +488,33 @@ class Invocation:
                         scale=limits.scale,
                         underrelax=underrelax[row],
                         frozen_factors={name: factor[row] for name, factor in factors.items()},
+                        kept=(
+                            kept.start._replace(has=kept.start.has & (row == 0))
+                            if kept is not None and number == 0
+                            else None
+                        ),
                     )
                 )
+                latest = state.latest
+                if latest is not None and number == 0:
+                    assert isinstance(made.formed, KeptRows)
+                    formed = made.formed.has & keeps[row]
+                    new = by_row(layout, blocks.spread(formed))
+                    latest = KeptRows(
+                        jnp.where(new, made.formed.jacobian, latest.jacobian), latest.has | formed
+                    )
+                made = made._replace(formed=())
                 made = made._replace(work=more_work(add_work(work, made.work), attempts=1))
                 if names and not isinstance(method.iteration, Relax):
                     made = _with_report(system, made, state.p, names)
                 # Only an attempt that took no iteration made its last evaluation here.
                 stays = (made.iterations == 0) & (known.fault.check < 0)
-                return made, known._replace(
+                known = known._replace(
                     has_g=known.has_g & stays,
                     has_values=known.has_values & stays,
                     fault=no_document_fault(),
                 )
+                return made, known, latest
 
             return attempt
 
@@ -499,17 +529,27 @@ class Invocation:
                 state,
             )
             # Nothing is attempted with bounds or scales that make no sense.
-            made, known = lax.cond(
+            made, known, latest = lax.cond(
                 (state.limits.invalid == 0) & (state.limits.fault.check < 0),
                 lambda state: lax.switch(method_of[row], attempts, state),
                 lambda state: (
                     state.attempt._replace(work=no_work(), fault=state.limits.fault),
                     state.known,
+                    state.latest,
                 ),
                 state,
             )
-            return state._replace(
-                row=row + 1, known=known, attempt=made, work=add_work(state.work, made.work)
+            if kept is not None:
+                # Without a kept Jacobian the first attempt is not made again.
+                row += (row == 0) & ~jnp.any(kept.start.has)
+            return _Ladder(
+                row=row + 1,
+                p=state.p,
+                limits=state.limits,
+                known=known,
+                attempt=made,
+                work=add_work(state.work, made.work),
+                latest=latest,
             )
 
         def keep_going(state: _Ladder) -> jax.Array:
@@ -549,6 +589,7 @@ class Invocation:
                     fault=start_fault,
                 ),
                 work=no_work(),
+                latest=None if kept is None else kept.latest,
             ),
         )
         made, box = end.attempt, end.limits.box
@@ -567,11 +608,12 @@ class Invocation:
             last_pass=jnp.concatenate([jnp.zeros(0), *made.report]),
             active=active,
             iterations=made.iterations,
-            actions=end.row - 1,
+            actions=jnp.array(actions, jnp.int32)[end.row - 1],
             invalid=end.limits.invalid,
             element=end.limits.element,
             work=end.work,
             fault=made.fault,
+            latest=end.latest,
         )
 
     # The equations and the methods
@@ -709,7 +751,28 @@ class Invocation:
                 accepts=method.on_maxiter == "accept",
             )
             return lambda start: relax(system, options, start)
+        step, test = self._iteration(method)
+        return lambda start: iterate(system, step, test, start)
 
+    @cached_property
+    def _keeping(self) -> tuple[BlockLayout, Blocks]:
+        """Return the layout of the Jacobian that the node's own method forms, and the blocks
+        that stop on their own, each of which keeps its rows of it."""
+        method, problem = self.node.method, self.context.problem
+        system = self._system(method, jnp.asarray(problem.u0), jnp.zeros(()), (), {})
+        assert system.layout is not None
+        return system.layout, stopping_blocks(system, *self._iteration(method))
+
+    def no_jacobian(self) -> KeptRows:
+        """Return what a solve that keeps its Jacobian has before it formed any."""
+        layout, blocks = self._keeping
+        return KeptRows(jnp.zeros(layout.shape), jnp.zeros(blocks.count, bool))
+
+    def _iteration(
+        self, method: NonlinearMethod
+    ) -> tuple[NewtonStep | PseudoTimeStep, Convergence]:
+        """Return the step of an iterative method, and when it has converged."""
+        iteration, converged = method.iteration, method.converged
         change = None
         if converged.rel_change is not None:
             slices = None
@@ -744,9 +807,14 @@ class Invocation:
             case PseudoTransient():
                 growth = np.inf if iteration.growth == "uncapped" else iteration.growth
                 step = PseudoTimeStep(
-                    dt0=iteration.dt0, growth=growth, dt_min=iteration.dt_min or 0.0
+                    dt0=iteration.dt0,
+                    growth=growth,
+                    dt_min=iteration.dt_min or 0.0,
+                    step_limit=iteration.step_limit,
                 )
-        return lambda start: iterate(system, step, test, start)
+            case _:
+                raise AssertionError(f"{type(iteration).__name__} does not iterate this way")
+        return step, test
 
     def _per_unknown(self, names: Mapping[str, str]) -> PerUnknown:
         """Return where the observed that `names` gives each unknown holds its values."""

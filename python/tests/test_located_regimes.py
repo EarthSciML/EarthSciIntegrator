@@ -16,6 +16,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -26,6 +27,7 @@ from earthsci_integrator.host.tape import LeafRecord
 from earthsci_integrator.kernels import location
 from earthsci_integrator.kernels.location import Location, fine_tolerance, location_tolerance
 from earthsci_integrator.problem import Capacities
+from earthsci_integrator.program import locating, subcycle
 from earthsci_integrator.schedule import (
     MacroStep,
     MapNode,
@@ -175,6 +177,58 @@ def test_a_map_that_jumps_at_the_switch(alg, most):
     assert result.final_state[1] == 0.0
     # The one substep of Forward Euler reaches the switch before its two halves.
     assert (plain.quartered > 0) == (alg == "ForwardEuler")
+
+
+def test_quarters_measure_before_the_endpoint_map():
+    child = sequence(FOLLOWS, one_leaf("carries back", "ForwardEuler"), EXPEL)
+    spec = spec_with(located(child, after="follows"), **WITH_MAP)
+    maps = dict(spec.problem.maps)
+    # Reset x just before z reaches the switch, without changing either regime.
+    maps["follows"] = replace(
+        maps["follows"],
+        writes=np.array([0]),
+        formula=lambda xp, u, p, t, dt: xp.where((p[1] <= u[2]) & (u[2] < p[1] + 1e-4), 0.0, u[:1]),
+    )
+    _, plain = compared(replace(spec, problem=replace(spec.problem, maps=maps)))
+    assert plain.quartered > 0
+
+
+def test_last_trial_can_finish(monkeypatch):
+    monkeypatch.setattr(subcycle, "MOST_SUBSTEPS", 1)
+    spec = spec_with(located(one_leaf("speeds up"), first_step=0.01), end=0.01)
+    result = run(spec)
+    assert result.succeeded, result.failure
+
+
+def test_interior_event_reuses_the_margin_sample(monkeypatch):
+    samples = []
+    original = locating.Locating._regimes
+
+    def sampled(self, carry, t, inputs):
+        jax.debug.callback(samples.append, t)
+        return original(self, carry, t, inputs)
+
+    monkeypatch.setattr(locating.Locating, "_regimes", sampled)
+    spec = spec_with(located(one_leaf("speeds up"), first_step=1.0, reltol=0.1), dt=1.0, end=1.0)
+    result = run(spec)
+    assert result.succeeded and result.locations.switches == 1
+    # Start, two ordinary pairs (middle and end), probe and event middles.
+    jax.effects_barrier()
+    assert len(samples) == 7 + 2 * (result.locations.iterates + result.locations.margins)
+
+
+def test_margin_scan_waits_for_a_bracket(monkeypatch):
+    scans = []
+    original = locating._Pairs._crosses_another
+
+    def checked(self, search, location, regimes):
+        jax.debug.callback(scans.append, location.found)
+        return original(self, search, location, regimes)
+
+    monkeypatch.setattr(locating._Pairs, "_crosses_another", checked)
+    result = run(spec_with(located(one_leaf("speeds up"))))
+    jax.effects_barrier()
+    assert result.succeeded and scans and all(scans)
 
 
 @pytest.mark.parametrize("functions", [(), (("on", "jump"), ("low", "low"))])

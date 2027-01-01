@@ -18,6 +18,7 @@ from . import composite
 from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs, make_interval
 from .context import BuildContext
 from .doubling import StepDoubling
+from .kept_jacobians import KeptJacobians, hand_on
 from .limits import StepLimits
 from .locating import Begin, Locating
 from .split_rules import observeds_of
@@ -42,12 +43,22 @@ def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
         raise UnsupportedError("a subcycle with group", node.id)
     staged = composite.Staged.of(node.child, node.after, context)
     if node.id in context.subcycle_numbers:
-        return _with_table_substeps(node, context, staged)
-    if node.tolerance is not None:
-        return _with_doubled_substeps(node, context, staged)
-    if node.n is None:
-        return _with_limited_substeps(node, context, staged)
-    return _with_equal_substeps(node.n, staged)
+        function = _with_table_substeps(node, context, staged)
+    elif node.tolerance is not None:
+        function = _with_doubled_substeps(node, context, staged)
+    elif node.n is None:
+        function = _with_limited_substeps(node, context, staged)
+    else:
+        function = _with_equal_substeps(node.n, staged)
+    kept = KeptJacobians.of(node, context)
+
+    def advance(
+        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
+    ) -> tuple[Carry, Local]:
+        after, local = function(kept.enter(carry), local, interval, inputs)
+        return kept.leave(after, carry), local
+
+    return advance
 
 
 def _with_table_substeps(
@@ -102,7 +113,7 @@ def _with_table_substeps(
             end = jnp.where(i == n - 1, interval.t1, starts[row + 1])
             carry, passed = staged.lead(carry, local, starts[row], inputs)
             part = make_interval(starts[row], end, interval.macro_dt)
-            return staged.rest(carry, local, passed, part, inputs)
+            return hand_on(staged.rest(carry, local, passed, part, inputs))
 
         used = jnp.stack([jnp.int32(1), n])
         carry = carry._replace(cursors=carry.cursors.at[table_number].add(used))
@@ -121,7 +132,7 @@ def _with_equal_substeps(n: int, staged: "Staged") -> NodeFunction:
             start, end = substep_bounds(jnp, interval.t0, interval.t1, n, i)
             carry, passed = staged.lead(carry, local, start, inputs)
             part = make_interval(start, end, interval.macro_dt)
-            return staged.rest(carry, local, passed, part, inputs)
+            return hand_on(staged.rest(carry, local, passed, part, inputs))
 
         return lax.fori_loop(0, n, substep, carry), local
 
@@ -179,7 +190,7 @@ def _with_limited_substeps(
             carry, passed, handed = staged.before_limits(carry, passed, t, inputs)
             carry, end = limits.next_end(carry, t, interval.t1, inputs, handed)
             part = make_interval(t, end, interval.macro_dt)
-            carry = staged.rest(carry, local, passed, part, inputs)
+            carry = hand_on(staged.rest(carry, local, passed, part, inputs))
             return Substeps(carry, end, taken + 1)
 
         start = Substeps(carry, interval.t0, jnp.int32(0))
@@ -205,6 +216,8 @@ def _with_doubled_substeps(
             carry, t, taken, proposal, begin = state
             if locating is None:
                 carry, passed = staged.lead(carry, local, t, inputs)
+            # Every run of a trial starts with those of the trial's start.
+            carry = hand_on(carry)
             carry, least, _ = limits.smallest(carry, t, inputs, {})
             most = jnp.minimum(least, interval.t1 - t)
             carry, size = lax.cond(
@@ -235,7 +248,9 @@ def _with_doubled_substeps(
                     is_first=is_first,
                 )
             reached = jnp.where(made.accepted, made.end, t)
-            return Substeps(made.carry, reached, taken + made.trials, made.proposal, begin)
+            # After a rejection they are those of the start again.
+            after = hand_on(made.carry)
+            return Substeps(after, reached, taken + made.trials, made.proposal, begin)
 
         proposal = jnp.float64(jnp.nan if first is None else first)
         begin = None

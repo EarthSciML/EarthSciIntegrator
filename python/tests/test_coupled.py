@@ -368,7 +368,7 @@ def test_relax_is_not_a_method_of_the_first_solve():
 
 
 KEPT_BY_A_SUBCYCLE = Newton(chord="subcycle")
-LIMITED = PseudoTransient(step_limit=0.5)
+LIMITED = PseudoTransient(dt0=0.1, step_limit=0.5)
 
 
 def test_a_jacobian_kept_through_a_subcycle_is_not_of_the_first_solve():
@@ -379,11 +379,24 @@ def test_a_jacobian_kept_through_a_subcycle_is_not_of_the_first_solve():
     refused(ConfigError, "solve_chord_invalid", initialize=recovers)
 
 
-def test_a_limit_of_the_steps_of_pseudo_time_in_the_first_solve():
-    limited = replace(system.INITIALIZE, iteration=LIMITED, linesearch="none")
-    refused(UnsupportedError, "ptc.step_limit", initialize=limited)
-    recovers = replace(system.INITIALIZE, recover=(AlternateMethod(iteration=LIMITED),))
-    refused(UnsupportedError, "ptc.step_limit", initialize=recovers)
+@pytest.mark.parametrize("recovers", [False, True])
+def test_a_limit_of_the_steps_of_pseudo_time_in_the_first_solve(recovers):
+    """The unknowns of the node have no bounds, so no step is shorter for it (spec/methods.md
+    §15.4). The equation has the sign with which the flow of pseudo-time ends at its root."""
+    problem = algebraic_problem()
+    falling = system.Part("g", 1, (2,), lambda xp, u, p, t: (-system.equation(u, p),), False)
+    problem = replace(problem, operators={**problem.operators, "g": falling})
+    made = []
+    for iteration in (LIMITED, PseudoTransient(dt0=0.1)):
+        method = replace(system.INITIALIZE, iteration=iteration, linesearch="none")
+        if recovers:
+            other = AlternateMethod(iteration=iteration, linesearch="none")
+            method = replace(system.INITIALIZE, maxiter=1, recover=(other,))
+        made.append(solved(problem, coupled("Rodas4", initialize=method)))
+    limited, free = made
+    assert limited.succeeded, limited.failure
+    np.testing.assert_array_equal(limited.states, free.states)
+    assert limited.solves == free.solves
 
 
 def test_frozen_operators():
