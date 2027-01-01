@@ -75,9 +75,10 @@ class Spans:
         self._tape = tape
         self._places: dict[str, int] = {}
         if tape is not None:
+            replayed = build_context(spec, replayed=True)  # refuses what has no replay
             clock = _clock_with(spec, tape, clock, context)
             self._places = {record.path: i for i, record in enumerate(tape.records)}
-            context = build_context(spec, replayed=True)
+            context = replayed
         self._spec, self._context = spec, context
         self._stepper = Stepper(spec, context, clock)
 
@@ -225,7 +226,9 @@ def recorded_clock(spec: RunSpec, clock: RunClock, context: BuildContext, tape: 
                     raise _mismatch(record, f"the reason is not {record.reason!r}")
             case SubcycleRecord() if isinstance(node, SubcycleNode):
                 n = len(expected.substeps)
-                if (record.n, record.groups) != (n, None):
+                # Tapes written before had no `groups` without `group`.
+                fits = record.groups is None or record.groups == expected.groups
+                if record.n != n or not fits:
                     raise _mismatch(record, f"the node takes {n} substeps, not {record.n}")
             case EveryRecord() if isinstance(node, EveryNode):
                 if (record.fired, record.interval) != (

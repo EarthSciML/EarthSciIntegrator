@@ -55,6 +55,11 @@ class Planned(NamedTuple):
     """Those of a `subcycle` node, equal ones too."""
     interval: float | None = None
     """The length of the interval of an `every` node's child, or `None` if it does not fire."""
+    groups: tuple[int, ...] | None = None
+    """For a `subcycle` node with a `group` or a `tolerance`, how many of the substeps are each
+    group's. They follow one another in the order of the groups."""
+    group: int | None = None
+    """The group that the node is in, if it is in one."""
     eval_time: float | None = None
     """The time at which a map is evaluated, if it is not the start of its interval."""
 
@@ -80,6 +85,7 @@ class Walk:
         self._substeps = substeps
         self._fired = dict(zip(context.every_numbers, fired.tolist(), strict=True))
         self._before = Counter[str]()
+        self._group: int | None = None
 
     def __iter__(self) -> Iterator[Planned]:
         root, after = self._context.config.schedule, self._context.config.step.after
@@ -96,7 +102,8 @@ class Walk:
         number = self._before[node.id]
         self._occurrences[node.id] += 1
         self._before[node.id] += 1
-        return Planned(path, t, dt, self._k, node, number, end)._replace(**details)
+        planned = Planned(path, t, dt, self._k, node, number, end, group=self._group)
+        return planned._replace(**details)
 
     def _staged(
         self, node: ScheduleNode, after: str | None, t0: float, t1: float, dt: float, floor: float
@@ -146,6 +153,18 @@ class Walk:
     def _subcycle(
         self, node: SubcycleNode, t0: float, t1: float, floor: float
     ) -> Iterator[Planned]:
+        if node.group:
+            counts, every = [], list[Substep]()
+            invocation, groups = self._before[node.id], self._context.groups[node.id].frame.count
+            for group in range(groups):
+                self._group = group
+                own = self._substeps(node, invocation * groups + group, t0, t1)
+                yield from self._over(node, own, floor)
+                counts.append(len(own))
+                every += own
+            self._group = None
+            yield self._planned(node, t0, t1 - t0, t1, substeps=tuple(every), groups=tuple(counts))
+            return
         if node.n is not None:
             starts, ends = substep_bounds(np, t0, t1, node.n, np.arange(node.n))
             substeps = tuple(
@@ -153,13 +172,20 @@ class Walk:
             )
         else:
             substeps = tuple(self._substeps(node, self._before[node.id], t0, t1))
+        yield from self._over(node, substeps, floor)
+        one = None if node.tolerance is None else (len(substeps),)
+        yield self._planned(node, t0, t1 - t0, t1, substeps=substeps, groups=one)
+
+    def _over(
+        self, node: SubcycleNode, substeps: Sequence[Substep], floor: float
+    ) -> Iterator[Planned]:
+        """Walk the child of a `subcycle` node over some substeps."""
         for i, (t, end, _) in enumerate(substeps):
             stamp = end - t
             if node.tolerance is not None and i % 2 == 0 and i + 1 < len(substeps):
                 # The leading nodes ran before the first of two halves was known to be one.
                 stamp = substeps[i + 1].end - t
             yield from self._staged(node.child, node.after, t, end, stamp, floor)
-        yield self._planned(node, t0, t1 - t0, t1, substeps=substeps)
 
 
 def _evaluated(node: ScheduleNode, t: float, floor: float) -> dict[str, float]:
@@ -192,7 +218,8 @@ class Chosen:
             self._rows[node_id] = rows, np.concatenate([[0], ends])
 
     def substeps(self, node: SubcycleNode, number: int) -> list[Substep]:
-        """Return the substeps of invocation `number` of a node."""
+        """Return the substeps of invocation `number` of a node. In a node with groups every group
+        counts as one."""
         rows, ends = self._rows[node.id]
         own, records = rows[ends[number] : ends[number + 1]], self._records
         names = self._reasons[node.id]

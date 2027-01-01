@@ -4,8 +4,7 @@ The substeps are the iterations of one device loop, so the program does not grow
 number.
 """
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -17,19 +16,13 @@ from ..time_arithmetic import substep_bounds
 from . import composite
 from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs, make_interval
 from .context import BuildContext
-from .doubling import StepDoubling
+from .groups import build_groups
 from .kept_jacobians import KeptJacobians, hand_on
-from .limits import StepLimits
-from .locating import Begin, Locating
 from .split_rules import observeds_of
-from .status import ReturnCode
+from .substeps import SubstepRule
 
 if TYPE_CHECKING:
     from .composite import Staged
-
-MOST_SUBSTEPS = 1_000_000
-"""The substeps an invocation of a `subcycle` node may choose. The specification sets no bound,
-and this one is that of the step attempts of a leaf (spec/methods.md §12)."""
 
 
 def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
@@ -40,16 +33,16 @@ def build_subcycle(node: SubcycleNode, context: BuildContext) -> NodeFunction:
     interval.
     """
     if node.group:
-        raise UnsupportedError("a subcycle with group", node.id)
-    staged = composite.Staged.of(node.child, node.after, context)
-    if node.id in context.subcycle_numbers:
-        function = _with_table_substeps(node, context, staged)
-    elif node.tolerance is not None:
-        function = _with_doubled_substeps(node, context, staged)
-    elif node.n is None:
-        function = _with_limited_substeps(node, context, staged)
+        return build_groups(context.groups[node.id])
+    if node.n is None and node.id not in context.subcycle_numbers:
+        function = _over_interval(SubstepRule.of(node, context))
     else:
-        function = _with_equal_substeps(node.n, staged)
+        staged = composite.Staged.of(node.child, node.after, context)
+        if node.id in context.subcycle_numbers:
+            function = _with_table_substeps(node, context, staged)
+        else:
+            assert node.n is not None
+            function = _with_equal_substeps(node.n, staged)
     kept = KeptJacobians.of(node, context)
 
     def advance(
@@ -139,124 +132,17 @@ def _with_equal_substeps(n: int, staged: "Staged") -> NodeFunction:
     return advance
 
 
-class Substeps(NamedTuple):
-    """What the loop over substeps that the program chooses carries."""
-
-    carry: Carry
-    t: jax.Array
-    """f64: the start of the next one."""
-    taken: jax.Array
-    """int32"""
-    proposal: jax.Array | float = jnp.nan
-    """f64: the size that the last pair of halves proposes for the next, NaN before the first."""
-    begin: Begin | None = None
-    """What the next starts from in a node that locates regime switches."""
-
-
-def run_substeps(
-    take: Callable[[Substeps], Substeps],
-    start: Substeps,
-    end: jax.Array,
-    limits: StepLimits,
-) -> Carry:
-    """Take substeps until one reaches `end`, and return the carry after the last.
-
-    The loop also ends at a fault, when a record does not fit, and after `MOST_SUBSTEPS`, which
-    is the failure `ReturnCode.MaxIters`.
-    """
-
-    def keep_going(state: Substeps) -> jax.Array:
-        carry = state.carry
-        usable = (carry.status.code == ReturnCode.Success) & ~carry.records.full
-        return (state.t < end) & usable & (state.taken < MOST_SUBSTEPS)
-
-    state = lax.while_loop(keep_going, take, start)
-    unfinished = (state.t < end) & (state.taken >= MOST_SUBSTEPS)
-    return limits.fault(state.carry, state.t, unfinished, ReturnCode.MaxIters)
-
-
-def _with_limited_substeps(
-    node: SubcycleNode, context: BuildContext, staged: "Staged"
-) -> NodeFunction:
-    """Return the function of a `subcycle` node whose substeps its limits choose."""
-    limits = StepLimits.of(node.limits, node.resolution, node.id, context)
+def _over_interval(rule: SubstepRule) -> NodeFunction:
+    """Return the function of a `subcycle` node whose substeps the program chooses."""
 
     def advance(
         carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
     ) -> tuple[Carry, Local]:
-        def substep(state: Substeps) -> Substeps:
-            carry, t, taken, *_ = state
-            carry, passed = staged.lead(carry, local, t, inputs)
-            carry, passed, handed = staged.before_limits(carry, passed, t, inputs)
-            carry, end = limits.next_end(carry, t, interval.t1, inputs, handed)
-            part = make_interval(t, end, interval.macro_dt)
-            carry = hand_on(staged.rest(carry, local, passed, part, inputs))
-            return Substeps(carry, end, taken + 1)
-
-        start = Substeps(carry, interval.t0, jnp.int32(0))
-        return run_substeps(substep, start, interval.t1, limits), local
-
-    return advance
-
-
-def _with_doubled_substeps(
-    node: SubcycleNode, context: BuildContext, staged: "Staged"
-) -> NodeFunction:
-    """Return the function of a `subcycle` node whose tolerance chooses its substeps, in pairs."""
-    limits = StepLimits.of(node.limits, node.resolution, node.id, context)
-    doubling = StepDoubling.of(node, context, staged, limits)
-    assert node.tolerance is not None
-    locating = Locating.of(node, doubling) if node.tolerance.locate else None
-    first = node.tolerance.first_step
-
-    def advance(
-        carry: Carry, local: Local, interval: Interval, inputs: SegmentInputs
-    ) -> tuple[Carry, Local]:
-        def pair(state: Substeps) -> Substeps:
-            carry, t, taken, proposal, begin = state
-            if locating is None:
-                carry, passed = staged.lead(carry, local, t, inputs)
-            # Every run of a trial starts with those of the trial's start.
-            carry = hand_on(carry)
-            carry, least, _ = limits.smallest(carry, t, inputs, {})
-            most = jnp.minimum(least, interval.t1 - t)
-            carry, size = lax.cond(
-                jnp.isnan(proposal),
-                lambda carry: doubling.first_size(carry, local, t, most, interval, inputs),
-                lambda carry: (carry, jnp.asarray(proposal)),
-                carry,
-            )
-            is_first = taken == 0
-            size = jnp.where(is_first, doubling.usable_first_size(size, t, most), size)
-            left = MOST_SUBSTEPS - taken
-            if locating is None:
-                made = doubling.accepted_pair(
-                    carry, size, local, passed, t, most, interval, inputs, left
-                )
-            else:
-                assert begin is not None
-                made, begin = locating.accepted_pair(
-                    carry,
-                    size,
-                    local,
-                    begin,
-                    t,
-                    most,
-                    interval,
-                    inputs,
-                    left,
-                    is_first=is_first,
-                )
-            reached = jnp.where(made.accepted, made.end, t)
-            # After a rejection they are those of the start again.
-            after = hand_on(made.carry)
-            return Substeps(after, reached, taken + made.trials, made.proposal, begin)
-
-        proposal = jnp.float64(jnp.nan if first is None else first)
-        begin = None
-        if locating is not None:
-            carry, begin = locating.begin(carry, local, interval.t0, inputs)
-        start = Substeps(carry, interval.t0, jnp.int32(0), proposal, begin)
-        return run_substeps(pair, start, interval.t1, limits), local
+        state = lax.while_loop(
+            lambda state: rule.goes_on(state, interval),
+            lambda state: rule.take(state, local, interval, inputs, True),
+            rule.begin(carry, local, interval, inputs),
+        )
+        return rule.end(state, interval), local
 
     return advance

@@ -898,7 +898,6 @@ NOT_IMPLEMENTED = [
         "a subcycle with tolerance.reuse_jacobian 'trial'",
         parse_node({"subcycle": LEAF, "tolerance": {"reuse_jacobian": "trial"}}),
     ),
-    ("a subcycle with group", replace(parse_node({"subcycle": LEAF, "n": 2}), group=("i",))),
     (
         "an every node with hold 'tendency'",
         EveryNode(id="n", child=parse_node(LEAF), period=1.0, hold="tendency"),

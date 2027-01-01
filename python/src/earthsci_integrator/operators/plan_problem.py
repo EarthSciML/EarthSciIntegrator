@@ -36,6 +36,7 @@ from .documents import (
     compile_document,
     is_local_to,
 )
+from .groups import GroupDocument, at_group, grouped_nodes
 from .interface import (
     AlgebraicEquations,
     DataWindow,
@@ -254,6 +255,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     by_parameters = any(wrt.startswith(("params:", "fields:")) for wrt in wanted)
     fixed: dict[str, float] = {}
     in_use: dict[int, BoundDocument] = {}
+    in_groups: dict[int, GroupDocument] = {}
 
     def bound(
         path: str, observeds: Sequence[str] = (), component: str | None = None
@@ -604,9 +606,14 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             parameters=tuple(computed.outputs[target] for target in numbers),
         )
 
+    grouped = grouped_nodes(files.config.schedule)
+    limits_of_groups = {limit.source for node in grouped for limit in node.limits}
+
     def planned_limit(name: str) -> PlannedLimit:
         document = limits[name]
-        if (size := prod(document.shapes[f"{_VALUES}.frozen_1"])) != 1:
+        size = prod(document.shapes[f"{_VALUES}.frozen_1"])
+        # A group of a subcycle can have a value of its own.
+        if size != 1 and name not in limits_of_groups:
             raise ConfigError(f"{document.path} computes {size} elements, not one limit")
         return PlannedLimit(name, sampler(document.path, [name], handed_to(document.path)))
 
@@ -635,9 +642,14 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     _refuse_bindings(files.config.schedule, fixed)
 
     def explain(document: int, check: int, details: np.ndarray) -> str:
-        return in_use[document].describe(check, details.tolist())
+        return (in_groups.get(document) or in_use[document]).describe(check, details.tolist())
 
-    return Problem(
+    def numbered(document: GroupDocument) -> int:
+        paths.append(f"{document.path} (at one group)")
+        in_groups[len(paths) - 1] = document
+        return len(paths) - 1
+
+    problem = Problem(
         name=files.config.model,
         layout=layout,
         u0=u0,
@@ -664,6 +676,8 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         surfaces=first_slots[-1],
         explain_surface=explain_surface,
     )
+    groups = {node.id: at_group(problem, node, numbered) for node in grouped}
+    return replace(problem, groups=groups, documents=tuple(paths))
 
 
 def _sites(files: "PlanFiles", names: Sequence[str]) -> tuple[Sites, dict[str, dict[int, bool]]]:

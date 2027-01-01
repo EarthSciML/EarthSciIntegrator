@@ -93,23 +93,27 @@ def boundary_now(carry: Carry) -> Boundary:
     return jax.tree.map(lambda x: np.array(x)[None], Boundary.of(carry))
 
 
+def _leaf_on_host(leaf: LeafCarry) -> LeafCheckpoint:
+    if np.ndim(leaf.dt):
+        kept = {name: np.asarray(x) for name, x in leaf.controller._asdict().items()}
+        return LeafCheckpoint(dt=np.asarray(leaf.dt), **kept)
+    return LeafCheckpoint(
+        dt=float(leaf.dt),
+        eold=float(leaf.controller.eold),
+        pid_history=tuple(leaf.controller.pid_history.tolist()),
+        accepted_any=bool(leaf.controller.accepted_any),
+        reject_last=bool(leaf.controller.reject_last),
+        reject_more=bool(leaf.controller.reject_more),
+    )
+
+
 def _on_host(boundary: Boundary) -> Checkpoint:
     return Checkpoint(
         macro_index=int(boundary.macro_index),
         t=float(boundary.t),
         u=np.asarray(boundary.u),
         p=np.asarray(boundary.p),
-        leaves=tuple(
-            LeafCheckpoint(
-                dt=float(leaf.dt),
-                eold=float(leaf.controller.eold),
-                pid_history=tuple(leaf.controller.pid_history.tolist()),
-                accepted_any=bool(leaf.controller.accepted_any),
-                reject_last=bool(leaf.controller.reject_last),
-                reject_more=bool(leaf.controller.reject_more),
-            )
-            for leaf in boundary.leaves
-        ),
+        leaves=tuple(map(_leaf_on_host, boundary.leaves)),
         held=tuple(map(np.asarray, boundary.held)),
         fired=np.asarray(boundary.fired),
         warm=tuple(map(np.asarray, boundary.warm)),

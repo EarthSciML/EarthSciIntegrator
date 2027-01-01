@@ -43,7 +43,9 @@ def _unknowns():
 
 
 @pytest.mark.parametrize("rounding", ROUNDINGS)
-@pytest.mark.parametrize("made", [lambda: one_leaf("BS3", "final"), _unknowns], ids=["a leaf", "unknowns"])
+@pytest.mark.parametrize(
+    "made", [lambda: one_leaf("BS3", "final"), _unknowns], ids=["a leaf", "unknowns"]
+)
 def test_every_program_of_a_run_is_compiled_with_it(monkeypatch, made, rounding):
     asked = []
     original = jax.stages.Lowered.compile

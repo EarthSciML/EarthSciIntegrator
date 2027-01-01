@@ -67,6 +67,9 @@ from .run_files import RunFiles
 from .tape import Recorded, make_tape
 from .walk import walk_of
 
+_ROWS_PER_GROUP = 16
+"""The least rows of a record buffer for each group of a `subcycle` node."""
+
 _MOST_MACRO_STEPS = 1024
 """The macro steps one call takes at most, when `Capacities.macro_steps` does not say. It
 bounds the memory of the step tables. A call costs little beside so many macro steps."""
@@ -417,6 +420,8 @@ class Program:
         context, clock = self.context, self.clock
         capacities = context.options.capacities
         many = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
+        groups = max((own.frame.count for own in context.groups.values()), default=0)
+        many = max(many, _ROWS_PER_GROUP * groups)
         steps = many if context.recorded_leaves else 0
         clips = _CLIP_RECORDS if context.clip_bytes else 0
         intervals = self._most_steps if context.has_limited_steps else 0
@@ -781,7 +786,7 @@ def _drain(records: Records, fill: np.ndarray) -> _Drained:
     """Return what a call recorded, copied to the host."""
 
     recorded, maps = fill[MASKS:].tolist(), len(records.masks)
-    return _Drained(
+    drained = _Drained(
         steps=drain_rows(records.steps, fill[STEPS]),
         recoveries=drain_rows(records.recoveries, fill[RECOVERIES]),
         clips=drain_rows(records.clips, fill[CLIPS]),
@@ -789,6 +794,47 @@ def _drain(records: Records, fill: np.ndarray) -> _Drained:
         masks=tuple(map(drain_rows, records.masks, recorded[:maps])),
         solutions=tuple(map(drain_rows, records.solutions, recorded[maps:])),
         states=drain_rows(records.states, fill[STATES]),
+    )
+    if records.groups is None:
+        return drained
+    return _in_group_order(
+        drained,
+        [np.asarray(drain_rows(*each)) for each in zip(records.groups, fill.tolist(), strict=True)],
+    )
+
+
+def _in_group_order(drained: _Drained, groups: Sequence[np.ndarray]) -> _Drained:
+    """Return the records in the order of a run that advances the groups of each `subcycle`
+    node one after another. `groups` is `Records.groups`."""
+
+    def order(position: int) -> np.ndarray:
+        first, group = groups[position].T
+        return np.lexsort((group, np.where(first < 0, np.arange(first.size), first)))
+
+    def ordered[T](position: int, rows: T) -> T:
+        own = order(position)
+        return jax.tree.map(lambda x: x[own], rows)
+
+    steps, tags = ordered(STEPS, drained.steps), groups[STEPS][order(STEPS)]
+    invocation = np.array(steps.invocation)
+    for leaf in np.unique(steps.leaf[tags[:, 1] >= 0]):
+        # Each group counted its own from 0.
+        own = np.flatnonzero(steps.leaf == leaf)
+        keys = np.column_stack([tags[own], invocation[own]])
+        begins = np.any(keys[1:] != keys[:-1], axis=1)
+        invocation[own] = np.concatenate([[0], np.cumsum(begins)])
+    clips, of_group = ordered(CLIPS, drained.clips), groups[CLIPS][order(CLIPS)][:, 1] >= 0
+    step = np.array(clips.step)
+    step[of_group] = np.argsort(order(STEPS))[step[of_group]]
+    solutions = MASKS + len(drained.masks)
+    return _Drained(
+        steps=steps._replace(invocation=invocation),  # type: ignore[arg-type]
+        recoveries=ordered(RECOVERIES, drained.recoveries),
+        clips=clips._replace(step=step),  # type: ignore[arg-type]
+        intervals=ordered(INTERVALS, drained.intervals),
+        masks=tuple(ordered(MASKS + k, each) for k, each in enumerate(drained.masks)),
+        solutions=tuple(ordered(solutions + k, each) for k, each in enumerate(drained.solutions)),
+        states=ordered(STATES, drained.states),
     )
 
 

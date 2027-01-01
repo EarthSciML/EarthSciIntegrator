@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import jax
 import numpy as np
@@ -24,6 +24,9 @@ from .operators.interface import (
 )
 from .output_checks import check_output, check_restart
 from .schedule import RunConfig
+
+if TYPE_CHECKING:
+    from .operators.groups import AtCell, GroupFrame
 
 
 @dataclass(frozen=True)
@@ -126,6 +129,15 @@ class Problem:
     """The switching surfaces of all the operators, two that share one counting it once."""
     explain_surface: Callable[[int], str] | None = None
     """From the number of a surface, counted from 0, to what is compared there."""
+    groups: Mapping[str, "Problem"] = field(default_factory=dict)
+    """For each `subcycle` node with `group`, by its id, what one of its groups integrates."""
+    frame: "GroupFrame | None" = None
+    """For one of those, where its states are in the state of the whole model."""
+    own_surfaces: "AtCell | None" = None
+    """For one of those, which of the surfaces of the whole model it has."""
+    compared: tuple[np.ndarray, ...] = ()
+    """For one of those whose node locates regime switches, bool[groups, elements] for each of
+    `SubcycleTolerance.switching_entries`: which of the elements each group compares."""
 
     def invariant_values(self, u: np.ndarray) -> np.ndarray:
         """Evaluate the invariants of one state or a batch of states."""

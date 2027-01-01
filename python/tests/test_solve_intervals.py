@@ -15,7 +15,7 @@ import pytest
 
 import plain_solve as plain
 from agree import assert_same_choices
-from earthsci_integrator import ConfigError, RunOptions, UnsupportedError, load_plan, replay, run
+from earthsci_integrator import ConfigError, RunOptions, load_plan, replay, run
 from earthsci_integrator.host.tape import (
     LeafRecord,
     MacroRecord,
@@ -266,19 +266,12 @@ def test_a_plan_whose_substeps_follow_from_a_tolerance():
     assert np.all(np.abs(value("Box.x") - exact) <= 0.05 * exact + 1e-6)
 
 
-@needs_compiler
-@pytest.mark.parametrize("case", ["limits", "faq", "tolerance"])
-def test_a_plan_with_groups_is_refused(case):
-    with pytest.raises(UnsupportedError, match="a subcycle with group") as error:
-        load_plan(FIXTURES / f"toy_subcycle_groups/{case}.golden")
-    assert error.value.node == "groups"
-
-
 # Limits that read observeds which a sequence hands on
 
 
-def handing(tmp_path, *, passes=True):
-    """Plan the substeps of `toy_subcycle_limit` with a map that reads the limit's observed."""
+def handing(tmp_path, *, passes=True, **more):
+    """Plan the substeps of `toy_subcycle_limit` with a map that reads the limit's observed. `more`
+    goes into the node."""
     fixture = FIXTURES / "toy_subcycle_limit"
     config = json.loads((fixture / "after.run.json").read_text())
     model = json.loads((fixture / config["model"]).read_text())
@@ -292,6 +285,7 @@ def handing(tmp_path, *, passes=True):
     box["equations"].append(still)
     config["operators"]["keep"] = {"map": {"Box.w": "Box.k"}}
     config["schedule"]["subcycle"]["sequence"].insert(1, {"id": "keep", "map": "keep"})
+    config["schedule"].update(more)
     config["passes"] = {"handed_observeds": passes}
     tmp_path.mkdir(exist_ok=True)
     (tmp_path / "model.esm").write_text(json.dumps(model))

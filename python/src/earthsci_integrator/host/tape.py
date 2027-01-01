@@ -16,7 +16,7 @@ from ..errors import ConfigError, UnsupportedError
 from ..program.context import BuildContext
 from ..program.records import ClipRecords, IntervalRecords, SolutionRecords, StepRecords
 from ..schedule import EveryNode, MapNode, SolveNode, StepOptions, SubcycleNode
-from .walk import walk_of
+from .walk import Planned, walk_of
 
 if TYPE_CHECKING:
     from .results import Checkpoint
@@ -51,6 +51,8 @@ class SubcycleRecord(Invocation):
 
     n: int
     groups: tuple[int, ...] | None = None
+    """For a node with a `group` or a `tolerance`, the substeps of each group. Their sum is `n`, and
+    without `group` there is one. The records of a group precede those of the next."""
     substeps: tuple[tuple[float, float, str], ...] = ()
     """The start and the size of each substep that `limits` or `tolerance` chose, and what gave
     it its size: a limit, or `"remaining"` for the rest of the interval. Under a tolerance it
@@ -201,14 +203,18 @@ def make_tape(
                 chosen = planned.substeps if node.n is None else ()
                 substeps = tuple((t, end - t, reason) for t, end, reason in chosen)
                 n = len(planned.substeps)
-                records.append(SubcycleRecord(path=path, t=t, dt=dt, n=n, substeps=substeps))
+                records.append(
+                    SubcycleRecord(
+                        path=path, t=t, dt=dt, n=n, groups=planned.groups, substeps=substeps
+                    )
+                )
             case EveryNode():
                 interval = planned.interval
                 fired = interval is not None
                 records.append(EveryRecord(path=path, t=t, dt=dt, fired=fired, interval=interval))
             case SolveNode():
                 solutions = recorded.solutions[context.solve_numbers[node.id]]
-                records.append(_solve_record(node, context, solutions, number, path, t, dt))
+                records.append(_solve_record(context, solutions, planned))
             case StepOptions() if chooses_macro_steps(context):
                 records.extend(_one_macro_step_each(leaves[node.id], node.id, clock))
                 break
@@ -222,27 +228,30 @@ def make_tape(
 
 
 def _solve_record(
-    node: SolveNode,
-    context: BuildContext,
-    solutions: SolutionRecords,
-    row: int,
-    path: str,
-    t: float,
-    dt: float,
+    context: BuildContext, solutions: SolutionRecords, planned: Planned
 ) -> SolveRecord:
+    node, row = planned.node, planned.number
+    assert isinstance(node, SolveNode)
     size, first = solutions.z.shape[1], 0
+    own, model = context.owner(node.id), context.problem
+    # A record names elements of the unknowns of the whole model, and a group has some of them.
+    places = np.arange(model.layout.size)
+    if (frame := own.problem.frame) is not None and planned.group is not None:
+        places = frame.positions(planned.group)
     active = np.unpackbits(np.asarray(solutions.active[row]), axis=1, count=size)
     sets = {}
-    for state in context.states(node):
-        own = (np.flatnonzero(x[first : first + state.size]).tolist() for x in active)
-        lower, upper, degenerate = map(tuple, own)
+    for state in own.states(node):
+        elements = places[state.offset : state.offset + state.size]
+        elements = elements - model.layout.positions(state.name)[0]
+        found = (elements[x[first : first + state.size] != 0].tolist() for x in active)
+        lower, upper, degenerate = map(tuple, found)
         if lower or upper:
             sets[state.name] = ActiveSet(lower=lower, upper=upper, degenerate=degenerate)
         first += state.size
     return SolveRecord(
-        path=path,
-        t=t,
-        dt=dt,
+        path=planned.path,
+        t=planned.t,
+        dt=planned.dt,
         z=tuple(solutions.z[row].tolist()),
         iterations=int(solutions.iterations[row]),
         recover=node.recovery_actions[: int(solutions.actions[row])],

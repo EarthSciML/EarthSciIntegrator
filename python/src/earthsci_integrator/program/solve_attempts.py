@@ -52,6 +52,7 @@ from ..kernels.relaxation import Relaxation, relax
 from ..numerics import call_operator
 from ..operators.interface import (
     AlgebraicEquations,
+    ArrayAtGroup,
     Bound,
     DocumentFault,
     Evaluation,
@@ -149,14 +150,14 @@ type _Values = Mapping[str, jax.Array]
 class Quantity:
     """A bound or a scale of each unknown."""
 
-    parts: tuple[tuple[int, Bound | np.ndarray | slice], ...]
+    parts: tuple[tuple[int, Bound | np.ndarray | slice | ArrayAtGroup], ...]
     """For each state, its size and where the value of its elements comes from. A slice is of the
     parameters of the run."""
     absent: float
     """The value where there is none."""
     parameters: Mapping[str, int]
 
-    def __call__(self, p: jax.Array, values: _Values) -> jax.Array:
+    def __call__(self, p: jax.Array, values: _Values, forcing: Forcing) -> jax.Array:
         found = []
         for size, source in self.parts:
             value: jax.Array | np.ndarray | float
@@ -164,6 +165,8 @@ class Quantity:
                 value = self.absent
             elif isinstance(source, slice):
                 value = p[source]
+            elif callable(source):
+                value = source(forcing)
             elif not isinstance(source, str):
                 value = source
             else:
@@ -189,9 +192,9 @@ def _quantity(
     array parameter (spec/run-config.md §4.10)."""
     parameters = problem.param_names
     sizes = equations.observeds.sizes if equations.observeds is not None else {}
-    parts: list[tuple[int, Bound | np.ndarray | slice]] = []
+    parts: list[tuple[int, Bound | np.ndarray | slice | ArrayAtGroup]] = []
     for state in states:
-        source: Bound | np.ndarray | slice = sources.get(state.name)
+        source: Bound | np.ndarray | slice | ArrayAtGroup = sources.get(state.name)
         if isinstance(source, str) and source not in parameters:
             if source in sizes:
                 size = sizes[source]
@@ -380,10 +383,12 @@ class Invocation:
         names = iteration.snap if isinstance(iteration, Relax) else {}
         return np.concatenate([np.full(state.size, state.name in names) for state in self.states])
 
-    def _limits(self, p: jax.Array, values: _Values, fault: DocumentFault) -> _Limits:
+    def _limits(
+        self, p: jax.Array, values: _Values, forcing: Forcing, fault: DocumentFault
+    ) -> _Limits:
         """Return the bounds and the scales, and the first thing that is wrong with them."""
-        box = Box(self.lower(p, values), self.upper(p, values))
-        scale = self.scale(p, values)
+        box = Box(self.lower(p, values, forcing), self.upper(p, values, forcing))
+        scale = self.scale(p, values, forcing)
         wrong = jnp.stack(
             [
                 ~(jnp.isfinite(scale) & (scale > 0)),
@@ -465,7 +470,7 @@ class Invocation:
                 known, work = _evaluated(systems[0], known, known.z, own, g=False, values=True)
             return state._replace(
                 p=own,
-                limits=self._limits(own, known.values, known.fault),
+                limits=self._limits(own, known.values, forcing, known.fault),
                 known=known._replace(fault=no_document_fault()),
                 work=add_work(state.work, work),
             )
@@ -646,7 +651,7 @@ class Invocation:
             if self._needs_values:
                 assert system.observeds is not None
                 values = system.observeds(z, p).values
-            below, above = z - self.lower(p, values), z - self.upper(p, values)
+            below, above = z - self.lower(p, values, forcing), z - self.upper(p, values, forcing)
             return made._replace(value=jnp.where(lower, below, jnp.where(upper, above, made.value)))
 
         return equations

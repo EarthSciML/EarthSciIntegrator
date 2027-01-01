@@ -282,9 +282,10 @@ def _checkpoint_map(checkpoint: Checkpoint, context: BuildContext) -> dict[str, 
         "leaves": [
             {
                 "node": node,
-                "proposal": None if np.isnan(leaf.dt) else leaf.dt,
+                # A number, or one for each group.
+                "proposal": None if np.ndim(leaf.dt) == 0 and np.isnan(leaf.dt) else leaf.dt,
                 "eold": leaf.eold,
-                "pid_history": list(leaf.pid_history),
+                "pid_history": leaf.pid_history,
                 "accepted_any": leaf.accepted_any,
                 "reject_last": leaf.reject_last,
                 "reject_more": leaf.reject_more,
@@ -308,6 +309,16 @@ def _checkpoint_from(raw: Any, context: BuildContext, start: Checkpoint) -> Chec
     def arrays(values: Any, like: Sequence[np.ndarray]) -> tuple[np.ndarray, ...]:
         return tuple(array(*pair) for pair in zip(values, like, strict=True))
 
+    def leaf(raw: Any, like: LeafCheckpoint) -> LeafCheckpoint:
+        kept = {name: raw[name] for name in vars(like) if name != "dt"}
+        if isinstance(like.dt, np.ndarray):
+            own = {name: array(value, getattr(like, name)) for name, value in kept.items()}
+            return LeafCheckpoint(dt=array(raw["proposal"], like.dt), **own)
+        kept["pid_history"] = tuple(kept["pid_history"])
+        return LeafCheckpoint(
+            dt=float("nan") if raw["proposal"] is None else raw["proposal"], **kept
+        )
+
     if [leaf["node"] for leaf in raw["leaves"]] != list(context.adaptive_numbers):
         raise ValueError("the leaves of its checkpoint are not the run's")
     return Checkpoint(
@@ -315,17 +326,7 @@ def _checkpoint_from(raw: Any, context: BuildContext, start: Checkpoint) -> Chec
         t=float(raw["t"]),
         u=array(raw["u"], start.u),
         p=array(raw["p"], start.p),
-        leaves=tuple(
-            LeafCheckpoint(
-                dt=float("nan") if leaf["proposal"] is None else leaf["proposal"],
-                eold=leaf["eold"],
-                pid_history=tuple(leaf["pid_history"]),
-                accepted_any=leaf["accepted_any"],
-                reject_last=leaf["reject_last"],
-                reject_more=leaf["reject_more"],
-            )
-            for leaf in raw["leaves"]
-        ),
+        leaves=tuple(map(leaf, raw["leaves"], start.leaves)),
         held=arrays(raw["held"], start.held),
         fired=array([raw["every"][node] for node in context.every_numbers], start.fired),
         warm=arrays(raw["warm"], start.warm),

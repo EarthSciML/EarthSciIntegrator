@@ -237,6 +237,8 @@ class BoundDocument:
     positions of its elements in the model's parameters."""
     blocks: Mapping[str, Block] = field(repr=False)
     """Where the derivative of each state is in what it computes."""
+    index_sets: Mapping[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
+    """`CompiledDocument.index_sets`."""
 
     @classmethod
     def bind(
@@ -322,6 +324,7 @@ class BoundDocument:
             model_parameters=len(places),
             forcing=tuple(numbers[name] for name in slots),
             blocks=blocks,
+            index_sets=document.index_sets,
         )
 
     @property
@@ -336,8 +339,7 @@ class BoundDocument:
 
     def describe(self, check: int, details: Sequence[int]) -> str:
         """Return the code and the message of a check that failed."""
-        failed = self.program.program.checks[check]
-        return f"{failed.code}: {failed.template.format(*details)} in {failed.rule}"
+        return describe_check(self.program, check, details)
 
     def __call__(
         self,
@@ -356,31 +358,50 @@ class BoundDocument:
             made = [_elements(part, u, values or {}) for part in parts]
             return made[0] if len(made) == 1 else jnp.concatenate([u[:0], *made])
 
-        own = p if p.size == self.model_parameters else p[: self.model_parameters]
-        own = own if self.parameters is None else own[self.parameters]
         result, record = self.program.fragment(
-            vector(self.written),
-            vector(self.read),
-            own,
+            vector(self.written), vector(self.read), *self.arguments(p, t, forcing)
+        )
+        return Evaluation(result, fault_of(self.program, self.number, record))
+
+    def arguments(
+        self, p: jax.Array, t: jax.Array, forcing: Forcing
+    ) -> tuple[jax.Array, jax.Array, Forcing]:
+        """Return its own parameters, the time and its own buffers, from the model's."""
+        own = p if p.size == self.model_parameters else p[: self.model_parameters]
+        return (
+            own if self.parameters is None else own[self.parameters],
             t,
             tuple(p[i] if isinstance(i, slice) else forcing[i] for i in self.forcing),
-        )
-        if not self.program.program.checks:
-            return Evaluation(result, no_document_fault())
-        number = jnp.where(record.index >= 0, jnp.int32(self.number), jnp.int32(-1))
-        return Evaluation(
-            result, DocumentFault(number, record.index, record.element, record.details)
         )
 
     def take(self, values: jax.Array, names: Sequence[str]) -> jax.Array:
         """Return the elements of some states, one state after another."""
-        parts: list[Part] = []
-        for name in names:
-            parts = _joined(parts, self.blocks[name])
-        if parts == [(0, values.size)]:
-            return values
-        slices = [_elements(part, values, {}) for part in parts]
-        return slices[0] if len(slices) == 1 else jnp.concatenate([values[:0], *slices])
+        return take_blocks(self.blocks, values, names)
+
+
+def fault_of(program: Any, number: int, record: Any) -> DocumentFault:
+    """Return the failed check of an evaluation of the document with this number, if any."""
+    if not program.program.checks:
+        return no_document_fault()
+    document = jnp.where(record.index >= 0, jnp.int32(number), jnp.int32(-1))
+    return DocumentFault(document, record.index, record.element, record.details)
+
+
+def describe_check(program: Any, check: int, details: Sequence[int]) -> str:
+    """Return the code and the message of a check of a program that failed."""
+    failed = program.program.checks[check]
+    return f"{failed.code}: {failed.template.format(*details)} in {failed.rule}"
+
+
+def take_blocks(blocks: Mapping[str, Block], values: jax.Array, names: Sequence[str]) -> jax.Array:
+    """Return the blocks of some states from what a document computes, one after another."""
+    parts: list[Part] = []
+    for name in names:
+        parts = _joined(parts, blocks[name])
+    if parts == [(0, values.size)]:
+        return values
+    slices = [_elements(part, values, {}) for part in parts]
+    return slices[0] if len(slices) == 1 else jnp.concatenate([values[:0], *slices])
 
 
 def is_local_to(program: Any, sets: Sequence[str]) -> bool:

@@ -38,6 +38,7 @@ def begin_segment(carry: Carry) -> Carry:
             fill=jnp.zeros_like(records.fill),
             needed=jnp.zeros_like(records.needed),
             full=jnp.zeros_like(records.full),
+            groups=jax.tree.map(lambda rows: jnp.full_like(rows, -1), records.groups),
         ),
     )
 

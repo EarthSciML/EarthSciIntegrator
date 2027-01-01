@@ -27,7 +27,7 @@ from earthsci_integrator.host.tape import LeafRecord
 from earthsci_integrator.kernels import location
 from earthsci_integrator.kernels.location import Location, fine_tolerance, location_tolerance
 from earthsci_integrator.problem import Capacities
-from earthsci_integrator.program import locating, subcycle
+from earthsci_integrator.program import locating, substeps
 from earthsci_integrator.schedule import (
     MacroStep,
     MapNode,
@@ -194,7 +194,7 @@ def test_quarters_measure_before_the_endpoint_map():
 
 
 def test_last_trial_can_finish(monkeypatch):
-    monkeypatch.setattr(subcycle, "MOST_SUBSTEPS", 1)
+    monkeypatch.setattr(substeps, "MOST_SUBSTEPS", 1)
     spec = spec_with(located(one_leaf("speeds up"), first_step=0.01), end=0.01)
     result = run(spec)
     assert result.succeeded, result.failure

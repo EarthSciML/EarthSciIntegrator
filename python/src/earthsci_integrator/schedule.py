@@ -615,11 +615,16 @@ def matches(pattern: str, name: str) -> bool:
     return re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), name, re.S) is not None
 
 
-def walk(node: ScheduleNode) -> Iterator[ScheduleNode]:
-    """Yield a node and everything below it, a node before its children."""
+def walk(node: ScheduleNode, *, into_groups: bool = True) -> Iterator[ScheduleNode]:
+    """Yield a node and everything below it, a node before its children.
+
+    Without `into_groups` nothing below a `subcycle` node with `group` is yielded.
+    """
     yield node
+    if isinstance(node, SubcycleNode) and node.group and not into_groups:
+        return
     for child in children(node):
-        yield from walk(child)
+        yield from walk(child, into_groups=into_groups)
 
 
 # The rest of the run configuration

@@ -65,14 +65,17 @@ class SolveCounts(NamedTuple):
 
 @dataclass(frozen=True, kw_only=True, eq=False)
 class LeafCheckpoint:
-    """What an adaptive leaf keeps between macro steps, on the host."""
+    """What an adaptive leaf keeps between macro steps, on the host.
 
-    dt: float
-    eold: float
-    pid_history: tuple[float, float]
-    accepted_any: bool
-    reject_last: bool
-    reject_more: bool
+    That of a leaf in the groups of a `subcycle` node has arrays with a leading axis of groups.
+    """
+
+    dt: float | np.ndarray
+    eold: float | np.ndarray
+    pid_history: tuple[float, float] | np.ndarray
+    accepted_any: bool | np.ndarray
+    reject_last: bool | np.ndarray
+    reject_more: bool | np.ndarray
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)

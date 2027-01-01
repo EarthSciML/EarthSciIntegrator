@@ -514,6 +514,17 @@ type Bound = float | str | None
 bound. An array has one value for each element."""
 
 
+class ArrayAtGroup(Protocol):
+    """An array parameter of which one group of a `subcycle` node reads its own elements."""
+
+    @property
+    def size(self) -> int:
+        """The number of these."""
+
+    def __call__(self, forcing: Forcing) -> jax.Array:
+        """Return them, column-major."""
+
+
 @dataclass(frozen=True, eq=False)
 class AlgebraicEquations:
     """What a `solve` node needs of an algebraic operator besides its residual.
@@ -525,7 +536,7 @@ class AlgebraicEquations:
 
     bounds: Mapping[str, tuple[Bound, Bound]] = field(default_factory=dict)
     """The lower and the upper bound of each unknown that has one."""
-    arrays: Mapping[str, np.ndarray] = field(default_factory=dict)
+    arrays: Mapping[str, np.ndarray | ArrayAtGroup] = field(default_factory=dict)
     """The elements of the array parameters that a bound or a scale names, column-major."""
     observeds: SolveObserveds | None = None
     is_local_to: Callable[[tuple[str, ...]], bool] | None = None

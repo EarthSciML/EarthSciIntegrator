@@ -1086,7 +1086,6 @@ _NOT_SUPPORTED: tuple[
         "an abstol that names a model value",
         lambda node, _: node.tolerance is not None and names_a_value(node.tolerance.abstol),
     ),
-    (SubcycleNode, "a subcycle with group", lambda node, _: bool(node.group)),
     (EveryNode, "an every node with hold 'tendency'", lambda node, _: node.hold != "none"),
     *((SolveNode, construct, _applies(test)) for construct, test in UNSUPPORTED_OPTIONS),
     *(

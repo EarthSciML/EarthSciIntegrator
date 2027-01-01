@@ -162,7 +162,9 @@ def _subcycle(node: SubcycleNode, context: BuildContext, wanted: Wanted) -> Reve
     """Return the reverse of a subcycle, of a given number of substeps or of those of the tape."""
     for option in ("group", "tolerance"):
         if getattr(node, option):
-            raise UnsupportedError(f"the adjoint of a subcycle with {option}", node.id)
+            raise UnsupportedError(
+                f"unsupported_subcycle_adjoint: the adjoint of a subcycle with {option}", node.id
+            )
     function = _staged(node.child, node.after, context, wanted)
     table_number = len(context.table_numbers) + context.subcycle_numbers[node.id]
 
