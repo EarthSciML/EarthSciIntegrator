@@ -182,6 +182,33 @@ end
     end
 end
 
+"""
+Right-hand sides that give only some of a state's three cells: a label, the
+expression, the definitions it uses, the starts with `k` = 5 and with `a` =
+[4, 5, 6] (else 2 and [1, 2, 3]; the state's default is -1), and whether the
+run's program gives them. A partial `faq` leaves the other cells at the
+default, a `makearray` holds 0 there (esm-spec §4.3.2).
+"""
+function partial_starts()
+    cells(name) = Dict(
+        "op" => "faq", "args" => Any[], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 2]),
+        "expr" => Dict("op" => "index", "args" => [name, "i"])
+    )
+    array(value) = Dict("op" => "makearray", "args" => Any[], "regions" => [[[2, 3]]], "values" => Any[value])
+    call(name, arg) = Dict("op" => name, "args" => [arg])
+    part = Dict("params" => ["src"], "body" => cells("src"))
+    outer = Dict("params" => ["s"], "body" => call("part", "s"))
+    first_two = ([1, 2, -1], [4, 5, -1])
+    last_two = ([0, 5, 5], [0, 2, 2])
+    return (
+        ("a faq", cells("M.a"), Dict(), first_two..., false),
+        ("a definition with a faq", call("part", "M.a"), Dict("part" => part), first_two..., false),
+        ("a definition that calls one", call("outer", "M.a"), Dict("part" => part, "outer" => outer), first_two..., false),
+        ("a makearray", array("M.k"), Dict(), last_two..., true),
+        ("a definition with a makearray", call("some", "M.k"), Dict("some" => Dict("params" => ["v"], "body" => array("v"))), last_two..., true),
+    )
+end
+
 # A run's initial state is built from the document loaded once, with the
 # run's scalar and array parameters as overrides: the run of the plan with its
 # defaults edited.
@@ -270,22 +297,21 @@ end
             @test run.u0[fresh.dofs["M.y"]] == [8.0]
         end
     end
-    @testset "partial initial equations preserve the uncovered default" begin
+    @testset "partial initial equations start as a build does: $label" for (label, rhs, operators, k, a, program) in partial_starts()
         mktempdir() do dir
-            a = [1.0, 2.0, 3.0]
-            doc = model(2.0, a)
+            doc = model(2.0, [1.0, 2.0, 3.0])
             doc["index_sets"]["cell"]["size"] = 3
             m = doc["models"]["M"]
             m["variables"]["x"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => -1.0)
-            m["equations"][2]["rhs"] = Dict(
-                "op" => "faq", "args" => Any[], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 2]),
-                "expr" => Dict("op" => "index", "args" => ["M.a", "i"])
-            )
-            s = ESI.PlanServer(planned(dir, 2.0, a; doc))
-            values = Dict("M.a" => [4, 5, 6])
-            u = ESI.serve_run!(s, values).u0
-            @test u == ESI.rebuild_initial(s, values, Dict())
-            @test u[s.dofs["M.x"]] == [4, 5, -1]
+            m["equations"][2]["rhs"] = rhs
+            isempty(operators) || (m["operators"] = operators)
+            s = ESI.PlanServer(planned(dir, 2.0, [1.0, 2.0, 3.0]; doc))
+            for (values, want) in ((Dict{String, Any}("M.k" => 5.0), k), (Dict{String, Any}("M.a" => [4, 5, 6]), a))
+                u = ESI.serve_run!(s, values).u0
+                @test reinterpret(UInt64, u) == reinterpret(UInt64, ESI.rebuild_initial(s, values, Dict()))
+                @test u[s.dofs["M.x"]] == want
+            end
+            @test (s.ic_program isa ESI.InitialProgram) == program
         end
     end
     @testset "states without initial values are seeded before rebuilding" begin

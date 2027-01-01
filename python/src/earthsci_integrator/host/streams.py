@@ -160,7 +160,8 @@ class Stream:
             raise RunError(f"output arrays have changed at {path}")
         committed = committed_records(read_output_manifest(str(path)))
         times = zarr.open_array(str(path / "time"), mode="r")
-        found = int(np.searchsorted(times[: len(committed)], time, side="right"))
+        committed_times = np.asarray(times[: len(committed)])
+        found = int(np.searchsorted(committed_times, time, side="right"))
         if found != records:
             kind = BehindError if found < records else RunError
             raise kind(
