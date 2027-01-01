@@ -36,6 +36,7 @@ from .context import BuildContext
 from .linearization import Linearization
 from .method import Equations, StepResult
 from .status import ReturnCode, Status, first_document_fault, first_fault
+from .step_start import StepConstants, unset_constants
 
 _DIFFERENCE = 6.055454452393343e-06
 """The cube root of the machine epsilon: the relative size of the differences of §16.4."""
@@ -141,6 +142,8 @@ class Switching:
     """Whether the leaf's method can integrate a sliding mode."""
     buffers: frozenset[int]
     """The numbers of the forcing buffers that the switching functions read."""
+    unset: StepConstants
+    """Zeros like the constants of the leaf's steps, which are part of every rate."""
 
     @classmethod
     def of(cls, node: StepOptions, context: BuildContext) -> "Switching | None":
@@ -187,6 +190,7 @@ class Switching:
                 for surfaces in found.values()
                 if surfaces.buffers is None or number in surfaces.buffers
             ),
+            unset=unset_constants(node, context),
         )
 
     @property
@@ -235,7 +239,7 @@ class Located:
     """The surfaces of a leaf during one invocation.
 
     Where it takes the leaf's `Equations`, they are those of the step that a state belongs to,
-    whose frozen tendencies are part of every rate.
+    whose constants are part of every rate.
     """
 
     surfaces: Switching
@@ -776,20 +780,16 @@ class Watch(NamedTuple):
     monitors: jax.Array
     """[kinds, surfaces]: those at the leaf's state, in its mode."""
     bracket: Bracket
-    added: jax.Array | None
-    """The frozen tendencies of the last step, which belong to every rate. `None` for a leaf
-    without any."""
+    constants: StepConstants
+    """Those of the last step, which are part of every rate."""
 
     @classmethod
-    def unset(cls, surfaces: Switching, frozen: jax.Array | None) -> "Watch":
-        """Return one of the right shape, before there is a mode.
-
-        `frozen` is an array like the frozen tendencies, if the leaf has any.
-        """
+    def unset(cls, surfaces: Switching) -> "Watch":
+        """Return one of the right shape, before there is a mode."""
         count = surfaces.count
         mode = Mode(jnp.ones(count, jnp.int8), jnp.zeros(count, bool))
         kinds = 3 if surfaces.may_slide else 1
-        return cls(mode, jnp.zeros((kinds, count)), Bracket.none(), frozen)
+        return cls(mode, jnp.zeros((kinds, count)), Bracket.none(), surfaces.unset)
 
 
 class Sizes(NamedTuple):
@@ -814,7 +814,7 @@ class Ending(NamedTuple):
     retried: jax.Array
     """bool: whether the leaf is to try another size from the same state because of a surface.
     The step then counts neither as accepted nor as rejected."""
-    added: jax.Array | None
+    constants: StepConstants
     fault: DocumentFault
 
 
@@ -822,14 +822,11 @@ class Ending(NamedTuple):
 class Watcher:
     """Follows the mode of a leaf through the steps of one invocation.
 
-    `equations` are the leaf's own, without the frozen tendencies of a step.
+    `equations` are the leaf's own, without the constants of a step.
     """
 
     located: Located
     equations: Equations
-
-    def _in_step(self, added: jax.Array | None) -> Equations:
-        return self.equations if added is None else replace(self.equations, added=added)
 
     def in_mode(self, watch: Watch) -> Equations:
         """Return the equations as the next step evaluates them."""
@@ -839,40 +836,41 @@ class Watcher:
         self,
         u: jax.Array,
         t: jax.Array,
-        frozen: Callable[[], tuple[jax.Array, DocumentFault]] | None,
+        constants: Callable[[], tuple[StepConstants, DocumentFault]] | None,
     ) -> tuple[Watch, Hindrance]:
         """Return the mode and the monitors at the start of the invocation.
 
-        `frozen` evaluates the frozen tendencies of the first step, if the leaf has any.
+        `constants` evaluates those of the first step, if the leaf has any.
         """
         value, fault = self.located.functions(self.equations, u, t)
-        added = None
-        if frozen is not None:
-            added, failed = lax.cond(
-                jnp.any(value == 0.0), frozen, lambda: (jnp.zeros_like(u), no_document_fault())
+        held = self.located.surfaces.unset
+        if constants is not None:
+            unset = held
+            held, failed = lax.cond(
+                jnp.any(value == 0.0), constants, lambda: (unset, no_document_fault())
             )
             fault = first_failed(fault, failed)
-        equations = self._in_step(added)
-        # A failed frozen evaluation cannot supply a direction for a decision.
-        if frozen is not None:
+        equations = self.equations.holding(held)
+        # Constants whose evaluation failed cannot supply a direction for a decision.
+        if constants is not None:
             value = jnp.where(fault.check >= 0, jnp.inf, value)
         mode, hindrance = self.located.start(equations, value, u, t)
         monitors, failed = self.located.monitors(equations, mode, u, t)
         fault = first_failed(first_failed(fault, hindrance.fault), failed)
-        return Watch(mode, monitors, Bracket.none(), added), hindrance._replace(fault=fault)
+        return Watch(mode, monitors, Bracket.none(), held), hindrance._replace(fault=fault)
 
     def decide_again(
         self,
         watch: Watch,
         u: jax.Array,
         t: jax.Array,
-        frozen: Callable[[], tuple[jax.Array, DocumentFault]] | None,
+        constants: Callable[[], tuple[StepConstants, DocumentFault]] | None,
     ) -> tuple[Watch, Hindrance]:
         """Return the same as `begin` for another attempt at the first step.
 
         What is known of a crossing from there stays.
         """
-        begun, hindrance = self.begin(u, t, frozen)
+        begun, hindrance = self.begin(u, t, constants)
         return begun._replace(bracket=watch.bracket), hindrance
 
     def size(self, watch: Watch, t: jax.Array, size: jax.Array, stop: jax.Array) -> Sizes:
@@ -896,23 +894,23 @@ class Watcher:
         t: jax.Array,
         end: jax.Array,
         made: StepResult,
-        added: jax.Array | None,
+        constants: StepConstants,
         computed: jax.Array,
         skipped: jax.Array,
         accepted: jax.Array,
     ) -> Ending:
         """Return the monitors at the end of a step from `t` to `end`, and what follows.
 
-        `accepted` is whether the controller accepts it, and `added` are its frozen tendencies,
-        if it was `computed` and not `skipped`.
+        `accepted` is whether the controller accepts it, and `constants` are its own, if
+        it was `computed` and not `skipped`.
         """
         mode, before = watch.mode, watch.monitors
-        added = _of_step(watch, added, computed)
+        constants = _of_step(watch, constants, computed)
         searched = computed & sizes.searching
         taken = accepted | skipped | (searched & (made.failure == Failure.NONE))
         monitors, fault = lax.cond(
             taken,
-            lambda: self.located.monitors(self._in_step(added), mode, made.u, end),
+            lambda: self.located.monitors(self.equations.holding(constants), mode, made.u, end),
             lambda: Evaluation(before, no_document_fault()),
         )
         begins = accepted & ~sizes.searching & ~sizes.crosses
@@ -920,7 +918,7 @@ class Watcher:
         bracket = watch.bracket.after(sizes.h, before, monitors, made.failure != Failure.NONE)
         bracket = _where(searched, bracket, watch.bracket)
         bracket = _where(begins, Bracket.of_step(t, sizes.h, before, monitors), bracket)
-        return Ending(monitors, bracket, searched | begins, added, fault)
+        return Ending(monitors, bracket, searched | begins, constants, fault)
 
     def settle(
         self,
@@ -936,7 +934,7 @@ class Watcher:
 
         `moved` is whether the leaf changed the state after the step, `None` if it never does.
         """
-        equations, mode = self._in_step(ending.added), watch.mode
+        equations, mode = self.equations.holding(ending.constants), watch.mode
 
         def decided() -> tuple[Mode, jax.Array, Hindrance]:
             end, fault = ending.monitors, no_document_fault()
@@ -957,20 +955,20 @@ class Watcher:
         )
         monitors = jnp.where(advances, monitors, watch.monitors)
         bracket = _where(ending.retried, ending.bracket, Bracket.none())
-        return Watch(now, monitors, bracket, ending.added), ~_same(now, mode), hindrance
+        return Watch(now, monitors, bracket, ending.constants), ~_same(now, mode), hindrance
 
     def repeat(
         self,
         watch: Watch,
         u: jax.Array,
         t: jax.Array,
-        added: jax.Array | None,
+        constants: StepConstants,
         computed: jax.Array,
     ) -> tuple[Watch, jax.Array, Hindrance]:
         """Return the same as `settle` after a recorded step that ended at `u` and `t`."""
-        added = _of_step(watch, added, computed)
+        constants = _of_step(watch, constants, computed)
         yes = jnp.bool_(True)
-        ending = Ending(watch.monitors, watch.bracket, ~yes, added, no_document_fault())
+        ending = Ending(watch.monitors, watch.bracket, ~yes, constants, no_document_fault())
         return self.settle(watch, ending, u, t, yes, yes)
 
     def recorded(self, status: Status, hindrance: Hindrance, **where: Any) -> Status:
@@ -993,11 +991,9 @@ class Watcher:
         )
 
 
-def _of_step(watch: Watch, added: jax.Array | None, computed: jax.Array) -> jax.Array | None:
-    """Return the frozen tendencies of a step, or those before it if it was not computed."""
-    if added is None or watch.added is None:
-        return None
-    return jnp.where(computed, added, watch.added)
+def _of_step(watch: Watch, constants: StepConstants, computed: jax.Array) -> StepConstants:
+    """Return the constants of a step, or those before it if it was not computed."""
+    return _where(computed, constants, watch.constants)
 
 
 def _first_of_two(faults: DocumentFault) -> DocumentFault:
