@@ -148,7 +148,9 @@ end
 
 function _flatten_numbers!(out, x::AbstractVector, offset, stride)::Bool
     for (i, y) in enumerate(x)
-        if !(y isa Float64)
+        if y isa Int
+            y = Float64(y)
+        elseif !(y isa Float64)
             (y isa Real && !(y isa Bool)) || return false
             y = Float64(y)::Float64
         end

@@ -55,9 +55,12 @@ end
     @test_throws ragged ESI.flatten_default(Any[Any[1.0, "x"], Any[1.0]])
     @test_throws other ESI.flatten_default(Any[Any["x", 1.0], Any[1.0]])
     # The numbers are written once, without a box for each.
-    row = Any[float(i) for i in 1:10_000]
-    ESI.flatten_default(Any[row])
-    @test (@allocated ESI.flatten_default(Any[row])) < 2 * sizeof(Float64) * length(row)
+    for row in (Any[float(i) for i in 1:10_000],
+                Any[i for i in 1:10_000],
+                Any[isodd(i) ? i : float(i) for i in 1:10_000])
+        ESI.flatten_default(Any[row])
+        @test (@allocated ESI.flatten_default(Any[row])) < 2 * sizeof(Float64) * length(row)
+    end
 end
 
 # D218: a plan loaded once and run once per request, each with its own
