@@ -138,3 +138,19 @@ fn the_storage_ends_with_the_run() {
         assert_eq!(held, 0, "a living thread keeps the storage");
     });
 }
+
+#[test]
+fn factor_visits_each_lane_only_for_validation_and_factorization() {
+    let run = Run::new(1, 3);
+    let w = run
+        .m
+        .static_block_workspace::<f64>(2, 1, run.pattern.clone());
+    let visits = Cell::new(0);
+    let input = (0..3).map(|l| {
+        visits.set(visits.get() + 1);
+        (l, &w, 0.1)
+    });
+    let mut lanes = StaticLanes::default();
+    assert_eq!(lanes.factor(&run.m, input).unwrap(), &[true; 3]);
+    assert_eq!(visits.get(), 6);
+}

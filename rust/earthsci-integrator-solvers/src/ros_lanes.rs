@@ -119,15 +119,9 @@ impl<T: Scalar> StaticLanes<T> {
         works: impl Iterator<Item = (usize, &'w RosWork<T>, f64)> + Clone,
     ) -> Option<&[bool]> {
         self.serves = false;
-        let mut pattern: Option<&Arc<StaticBlockPattern>> = None;
-        for (_, w, _) in works.clone() {
-            let (p, _) = static_lane(w)?;
-            if !pattern.is_none_or(|q| Arc::ptr_eq(p, q)) {
-                return None;
-            }
-            pattern = Some(p);
-        }
-        let pattern = pattern?;
+        let mut check = works.clone();
+        let (first, w, _) = check.next()?;
+        let (pattern, _) = static_lane(w)?;
         if !self
             .lu
             .as_ref()
@@ -142,7 +136,14 @@ impl<T: Scalar> StaticLanes<T> {
         let lu = self.lu.as_mut().expect("just set");
         let index = lu.index();
         index.clear();
-        index.extend(works.clone().map(|(l, ..)| l));
+        index.push(first);
+        for (l, w, _) in check {
+            let (p, _) = static_lane(w)?;
+            if !Arc::ptr_eq(pattern, p) {
+                return None;
+            }
+            index.push(l);
+        }
         let n = index.len();
         lu.factor_iter(
             n,
