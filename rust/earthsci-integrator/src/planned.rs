@@ -3552,12 +3552,13 @@ impl Document {
         // parameters are equal.
         let mut own: Vec<usize> = Vec::new();
         if let Some(of) = &lanes {
-            let bound = crate::lanes::round_own();
-            if !bound.is_empty() {
-                own.extend((self.p_index.iter().enumerate()).filter_map(|(k, s)| {
-                    matches!(s, ParamSource::P(i) if bound.contains(i)).then_some(k)
-                }));
-            }
+            crate::lanes::with_round_own(|bound| {
+                if !bound.is_empty() {
+                    own.extend((self.p_index.iter().enumerate()).filter_map(|(k, s)| {
+                        matches!(s, ParamSource::P(i) if bound.contains(i)).then_some(k)
+                    }));
+                }
+            });
             if !own.is_empty() {
                 match of.holding(&own) {
                     Some(holding) => lanes = Some(holding),

@@ -915,7 +915,8 @@ impl<'a, T: Scalar, S> HostLanes<'_, 'a, T, S> {
         let lanes = &mut *self.lanes;
         // The lanes run one leaf, which binds the same parameters in each.
         let first = ls.first().and_then(|&l| lanes[l].as_ref());
-        let own = first.map_or(Vec::new(), |r| r.leaf.binds.iter().map(|b| b.0).collect());
+        let leaf = first.map(|r| r.leaf);
+        let own = leaf.iter().flat_map(|l| l.binds.iter().map(|b| b.0));
         let run = |l: usize| {
             let _s = scope(l);
             f(lanes[l].as_mut().expect("an active lane"));
