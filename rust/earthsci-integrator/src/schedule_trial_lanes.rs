@@ -29,6 +29,7 @@ use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext, Stages};
 use crate::planned::wide::{WidePoint, WideResults, WideScope, WideState};
 use crate::planned::{invariant_docs, GroupScope, InvariantScope, PlannedFrozen, PlannedMap};
 use crate::trials::Phase;
+use earthsci_integrator_solvers::ros_lanes::StaticLanes;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -174,6 +175,44 @@ struct Places<'t, 'p: 't, 'm, T: Scalar> {
     lanes: Vec<Option<Lane<'t, 'p, T>>>,
     parked: Vec<RefCell<Parked>>,
     done: Vec<(usize, GroupDone<T>, u64)>,
+    /// The places whose lanes stand at the position.
+    here: Vec<usize>,
+    leaf: LeafLists<'m, T>,
+}
+
+/// What a leaf of several lanes works in, kept from one leaf to the next.
+struct LeafLists<'m, T: Scalar> {
+    groups: Vec<usize>,
+    runs: Vec<Option<LaneLeaf<'m, T>>>,
+    /// Each lane's invocation, and its result.
+    of: Vec<LeafRun>,
+    results: Vec<Option<Result<(), Error>>>,
+    attempting: Vec<usize>,
+    trying: Vec<usize>,
+    /// One lane's leaf state.
+    x: Vec<T>,
+}
+
+/// One lane's invocation of a leaf.
+struct LeafRun {
+    idx: usize,
+    path: String,
+    t: f64,
+    to: f64,
+}
+
+impl<T: Scalar> Default for LeafLists<'_, T> {
+    fn default() -> Self {
+        LeafLists {
+            groups: Vec::new(),
+            runs: Vec::new(),
+            of: Vec::new(),
+            results: Vec::new(),
+            attempting: Vec::new(),
+            trying: Vec::new(),
+            x: Vec::new(),
+        }
+    }
 }
 
 impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
@@ -185,10 +224,11 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         self.lanes.iter().any(|l| l.is_some())
     }
 
-    /// The places whose lanes stand at `at`.
-    fn at(&self, at: At) -> Vec<usize> {
+    /// The places whose lanes stand at `at`, in `to`.
+    fn at(&self, at: At, to: &mut Vec<usize>) {
         let here = |p: &usize| self.lanes[*p].as_ref().is_some_and(|l| l.trials.at == at);
-        (0..self.lanes.len()).filter(here).collect()
+        to.clear();
+        to.extend((0..self.lanes.len()).filter(here));
     }
 
     /// Runs `f` for the lane of `place`, within its scopes, on the results
@@ -396,10 +436,17 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
 
     /// The position `at` for the lanes that stand there.
     fn position(&mut self, at: At) {
-        let mut places = self.at(at);
-        let Some(&first) = places.first() else {
-            return;
-        };
+        let mut places = std::mem::take(&mut self.here);
+        self.at(at, &mut places);
+        if let Some(&first) = places.first() {
+            self.run_position(at, first, &mut places);
+        }
+        self.here = places;
+    }
+
+    /// The position `at` for the lanes `places`, the first of which is
+    /// `first`.
+    fn run_position(&mut self, at: At, first: usize, places: &mut Vec<usize>) {
         crate::profile::round(places.len());
         let leaf = match at {
             At::Rest(i) => match &self.lane(first).trials.set.nodes().0[i] {
@@ -410,15 +457,21 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         };
         let invariants = match leaf {
             Some(_) => Vec::new(),
-            None => self.invariants(at, &mut places),
+            None => self.invariants(at, places),
         };
         let from = match leaf {
-            None if !places.is_empty() => self.evaluate(at, &places, &invariants),
+            None if !places.is_empty() => self.evaluate(at, places, &invariants),
             _ => Rc::default(),
         };
-        let mut ran = leaf.map(|i| self.leaf(i, &places).into_iter());
+        if let Some(i) = leaf {
+            self.leaf(i, places);
+        }
         for (k, &place) in places.iter().enumerate() {
-            let ran = ran.as_mut().map(|r| r.next().expect("one per lane"));
+            let ran = leaf.map(|_| {
+                self.leaf.results[k]
+                    .take()
+                    .expect("every lane ran the leaf")
+            });
             InvariantScope::offer(invariants.get(k).cloned().flatten());
             let (r, fault) = self.visit(place, (&from, k), |lane, u| {
                 lane.runs += 1;
@@ -434,21 +487,29 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
     }
 
     /// The leaf at child `i` for the lanes `places`, each over its own
-    /// interval, in lock step.
-    fn leaf(&mut self, i: usize, places: &[usize]) -> Vec<Result<(), Error>> {
-        struct Of {
-            idx: usize,
-            path: String,
-            t: f64,
-            to: f64,
-        }
+    /// interval, in lock step. Leaves each lane's result in
+    /// [`LeafLists::results`].
+    fn leaf(&mut self, i: usize, places: &[usize]) {
         let (seed, model) = (self.seed, self.model);
-        let gs: Vec<usize> = places.iter().map(|&p| self.lane(p).g).collect();
+        let mut lists = std::mem::take(&mut self.leaf);
+        let LeafLists {
+            groups: gs,
+            runs,
+            of,
+            results,
+            attempting,
+            trying,
+            x,
+        } = &mut lists;
+        gs.clear();
+        gs.extend(places.iter().map(|&p| self.lane(p).g));
+        let gs = &*gs;
         let (parked, sets, groups) = (&self.parked, self.sets, self.groups);
         let scope = |n: usize| Active::enter(&parked[places[n]], sets, groups, gs[n]);
-        let mut results: Vec<Option<Result<(), Error>>> = places.iter().map(|_| None).collect();
-        let mut runs: Vec<Option<LaneLeaf<'_, T>>> = Vec::with_capacity(places.len());
-        let mut of: Vec<Of> = Vec::with_capacity(places.len());
+        results.clear();
+        results.resize_with(places.len(), || None);
+        runs.clear();
+        of.clear();
         for (n, &place) in places.iter().enumerate() {
             let lane = self.lanes[place].as_mut().expect("a lane at the position");
             let SNode::Leaf { idx, .. } = lane.trials.set.nodes().0[i] else {
@@ -460,13 +521,14 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             let path = ex.path(&leaf.id);
             crate::profile::invoked(&leaf.id);
             let _a = scope(n);
-            let x0: Vec<T> = {
+            x.clear();
+            x.extend({
                 let m = model.borrow();
-                leaf.dofs.iter().map(|&j| m[j]).collect()
-            };
+                leaf.dofs.iter().map(move |&j| m[j])
+            });
             let run = LaneLeaf::begin(
                 leaf,
-                &x0,
+                x,
                 model,
                 ex.persist[idx - ex.persist_start].clone(),
                 ex.p.of_run(seed.p),
@@ -476,7 +538,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                 ex.macro_index,
                 ex.tight_newton,
             );
-            of.push(Of { idx, path, t, to });
+            of.push(LeafRun { idx, path, t, to });
             runs.push(match run {
                 Ok(run) => Some(run),
                 Err(e) => {
@@ -490,7 +552,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         };
         let stages = Stages::default();
         loop {
-            let mut attempting = Vec::with_capacity(places.len());
+            attempting.clear();
             for (n, run) in runs.iter_mut().enumerate() {
                 let Some(run) = run else { continue };
                 let _a = scope(n);
@@ -502,10 +564,10 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             if attempting.is_empty() {
                 break;
             }
-            let mut trying = attempting.clone();
+            trying.clone_from(attempting);
             while !trying.is_empty() {
                 let host = &mut HostLanes {
-                    lanes: &mut runs,
+                    lanes: runs,
                     factors: &mut self.factors,
                     scope: &scope,
                     stages: &stages,
@@ -514,28 +576,27 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                     direct: true,
                     batch: (!self.compact).then_some(self.lanes.len()),
                 };
-                earthsci_integrator_solvers::ros_lanes::attempt(method, host, &trying);
+                earthsci_integrator_solvers::ros_lanes::attempt(method, host, trying);
                 trying.retain(|&n| runs[n].as_mut().expect("attempting").again());
             }
-            for &n in &attempting {
+            for &n in attempting.iter() {
                 runs[n].as_mut().expect("attempting").decide();
             }
         }
-        for (n, (run, of)) in runs.into_iter().zip(of).enumerate() {
+        for (n, (run, of)) in runs.drain(..).zip(of.drain(..)).enumerate() {
             let Some(run) = run else { continue };
             let leaf = &seed.sched.leaves[of.idx];
             let ex = &mut self.lanes[places[n]].as_mut().expect("at the leaf").ex;
-            let mut x = vec![T::from_f64(0.0); leaf.dofs.len()];
-            let (out, persist) = run.end(&mut x);
+            x.clear();
+            x.resize(leaf.dofs.len(), T::from_f64(0.0));
+            let (out, persist) = run.end(x);
             let slot = of.idx - ex.persist_start;
             ex.persist[slot] = persist;
-            put_own(&mut model.borrow_mut(), &leaf.dofs, &x);
+            put_own(&mut model.borrow_mut(), &leaf.dofs, x);
             let _a = scope(n);
             results[n] = Some(ex.leaf_record(of.idx, of.path, of.t, of.to - of.t, &out, None));
         }
-        (results.into_iter())
-            .map(|r| r.expect("every lane ran the leaf"))
-            .collect()
+        self.leaf = lists;
     }
 }
 
@@ -600,6 +661,8 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         lanes: (0..places).map(|_| None).collect(),
         parked: (0..places).map(|_| RefCell::default()).collect(),
         done: Vec::with_capacity(batch.len()),
+        here: Vec::with_capacity(places),
+        leaf: LeafLists::default(),
     };
     loop {
         // An empty place takes the next group.

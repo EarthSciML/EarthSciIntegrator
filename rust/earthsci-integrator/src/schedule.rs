@@ -939,11 +939,11 @@ impl LimitSpec {
         p: &[f64],
         t: f64,
         g: usize,
-    ) -> Result<(f64, String), Error> {
+    ) -> Result<(f64, &str), Error> {
         // With a cell program, the limit reads only the values it needs at
         // the active group's cells.
         let read = |j: usize| u[j].to_f64();
-        let (mut best, mut src) = (f64::INFINITY, String::new());
+        let (mut best, mut src) = (f64::INFINITY, "");
         for e in &self.entries {
             let (v, s) = match e {
                 LimitEntry::Observed(name, f) => {
@@ -956,9 +956,9 @@ impl LimitSpec {
                             g + 1
                         ))
                     })?;
-                    (v, name.clone())
+                    (v, &name[..])
                 }
-                LimitEntry::Max(d) => (*d, "max".to_string()),
+                LimitEntry::Max(d) => (*d, "max"),
             };
             if v.is_nan() {
                 return Err(Error::Run(format!(
@@ -1016,7 +1016,7 @@ impl LimitSpec {
         let (h, reason) = if best <= tau - t {
             (best, src)
         } else {
-            (tau - t, tail.to_string())
+            (tau - t, tail)
         };
         let (h, isstop) = crate::leaf::stop_rule(t, h, tau);
         // A step too small to move the clock at `t` would never advance it.
@@ -1025,7 +1025,7 @@ impl LimitSpec {
                 "DtLessThanMin: step limit {reason} gives h = {h}, which does not advance t = {t}"
             )));
         }
-        Ok((h, reason, isstop))
+        Ok((h, reason.to_string(), isstop))
     }
 }
 

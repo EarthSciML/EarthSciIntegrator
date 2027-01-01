@@ -20,7 +20,7 @@ pub(super) struct TrialSetup<'t> {
     loc: Option<ActiveGroupLocate<'t>>,
     /// The DOFs the group's child writes (every DOF when it may write
     /// anywhere).
-    writes: Vec<usize>,
+    writes: Cow<'t, [usize]>,
     /// The positions of the error elements and of the pure outputs among
     /// `writes`.
     err_at: Vec<usize>,
@@ -47,9 +47,9 @@ impl<'t> TrialSetup<'t> {
             let leaves = gr.leaves.iter().map(|&k| &sched.leaves[k]);
             ActiveGroupLocate::new(l, leaves)
         });
-        let writes: Vec<usize> = match &gr.writes {
-            Some(w) => w.to_vec(),
-            None => (0..n).collect(),
+        let writes: Cow<'t, [usize]> = match &gr.writes {
+            Some(w) => Cow::Borrowed(w),
+            None => Cow::Owned((0..n).collect()),
         };
         let at = |j: &usize| writes.binary_search(j).expect("a written DOF");
         let err_at = gr.err.iter().map(at).collect();
@@ -57,7 +57,7 @@ impl<'t> TrialSetup<'t> {
         // D289: what a kept Jacobian's key holds of the state and the
         // parameters. A child that may write anywhere may change them all.
         let varies = group_varies(tol.jacobian_reuse_mode(), || crate::leaf::GroupVaries {
-            state: writes.clone(),
+            state: writes.to_vec(),
             params: match gr.writes {
                 Some(_) => increment_params(&gr.child),
                 None => (0..ex.p.len()).collect(),
@@ -91,8 +91,10 @@ impl<'t> TrialSetup<'t> {
         }
     }
 
-    fn own<T: Scalar>(&self, u: &[T]) -> Vec<T> {
-        self.writes.iter().map(|&j| u[j]).collect()
+    /// The group's values of `u`, in `to`.
+    fn own<T: Scalar>(&self, u: &[T], to: &mut Vec<T>) {
+        to.clear();
+        to.extend(self.writes.iter().map(|&j| u[j]));
     }
 
     fn keep_jacobians<T: Scalar>(&self, a: f64) -> Option<crate::leaf::JacReuseScope> {
@@ -102,20 +104,24 @@ impl<'t> TrialSetup<'t> {
             .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, mode, v))
     }
 
-    /// What every leaf holds of the located regimes `regime` in a trial
-    /// (D212).
-    fn preset(&self, regime: &Option<Regime>) -> Arc<crate::forcing::Preset> {
-        match (&self.loc, regime) {
-            (Some(l), Some(r)) => {
-                let n = l.located.len();
-                r.copied("switching values pinned for a trial", n);
-                Arc::new(crate::forcing::Preset {
-                    values: r.values[..n].to_vec(),
-                    held: r.held.clone(),
-                })
-            }
-            _ => Arc::default(),
+    /// Makes `to` what every leaf holds of the located regimes `regime` in a
+    /// trial (D212), in its memory when no trial holds it any more.
+    fn preset(&self, regime: &Option<Regime>, to: &mut Arc<crate::forcing::Preset>) {
+        let (Some(l), Some(r)) = (&self.loc, regime) else {
+            debug_assert!(to.values.is_empty(), "a trial whose regimes are gone");
+            return;
+        };
+        let n = l.located.len();
+        r.copied("switching values pinned for a trial", n);
+        if Arc::get_mut(to).is_none() {
+            *to = Arc::default();
         }
+        let to = Arc::get_mut(to).expect("nothing else holds it");
+        to.values.resize_with(n, Vec::new);
+        for (to, v) in to.values.iter_mut().zip(&r.values) {
+            to.clone_from(v);
+        }
+        to.held.clone_from(&r.held);
     }
 
     /// The error of `fine` against `coarse` in the trial that starts at `from`, over
@@ -221,6 +227,8 @@ pub(super) struct TrialLane<'t, 'p: 't, T: Scalar> {
     carried: Option<Carried>,
     /// The one substep's values and, before a switch, its parameters.
     y1: Option<(Vec<T>, Option<ExecParams<'p>>)>,
+    /// The memory of `y1` while it has none.
+    spare: Vec<T>,
     y2: Vec<T>,
     /// The history a run's second half goes on with.
     history: Vec<Vec<f64>>,
@@ -246,7 +254,9 @@ pub(super) struct TrialLane<'t, 'p: 't, T: Scalar> {
     unstable: Option<Error>,
     /// Where the leading nodes' records start.
     r0: usize,
-    before_end: Option<(HashMap<String, usize>, ExecParams<'p>)>,
+    /// The counts and the parameters before the leading nodes at a trial's
+    /// end.
+    before_end: (HashMap<String, usize>, Option<ExecParams<'p>>),
     /// Counts before the quarters, which leave none.
     counts: (u64, f64, usize),
     // The thread's scopes while the group runs, innermost first.
@@ -281,6 +291,7 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
             start: None,
             carried: None,
             y1: None,
+            spare: Vec::new(),
             y2: Vec::new(),
             history: Vec::new(),
             middle: None,
@@ -296,7 +307,7 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
             failed: None,
             unstable: None,
             r0: 0,
-            before_end: None,
+            before_end: Default::default(),
             counts: (0, 0.0, 0),
             role: None,
             trial: None,
@@ -357,8 +368,30 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
 
     /// The group's values are the trial's start's, and a run begins.
     fn rewind(&mut self, u: &mut [T]) {
-        put_own(u, &self.set.writes, &self.at().y);
-        self.history = self.at().history.clone();
+        let start = self.start.as_ref().expect("a trial has its start");
+        put_own(u, &self.set.writes, &start.y);
+        self.history.clone_from(&start.history);
+    }
+
+    /// Keeps the group's values of `u`, those of the one substep, with the
+    /// parameters `p` there.
+    fn keep_y1(&mut self, u: &[T], p: Option<ExecParams<'p>>) {
+        self.drop_y1();
+        let mut y1 = std::mem::take(&mut self.spare);
+        self.set.own(u, &mut y1);
+        self.y1 = Some((y1, p));
+    }
+
+    fn drop_y1(&mut self) {
+        if let Some((y1, _)) = self.y1.take() {
+            self.spare = y1;
+        }
+    }
+
+    /// The leading nodes' history is that of the run that goes on.
+    fn history_from_led(&mut self) {
+        std::mem::swap(&mut self.history, &mut self.led);
+        self.led.clear();
     }
 
     /// The group's values are the trial's start's.
@@ -376,9 +409,23 @@ impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
             let at = k - ex.persist_start;
             ex.persist[at] = p.clone();
         }
-        ex.occ = s.occ.clone();
+        set_counts(&mut ex.occ, &s.occ);
         ex.p = s.p.clone();
         self.chords.discard();
+    }
+}
+
+/// Makes `to` the counts `from`. A trial begins and ends with the same nodes
+/// counted, whose names stay.
+fn set_counts(to: &mut HashMap<String, usize>, from: &HashMap<String, usize>) {
+    to.retain(|id, _| from.contains_key(id));
+    for (id, &n) in from {
+        match to.get_mut(id) {
+            Some(count) => *count = n,
+            None => {
+                to.insert(id.clone(), n);
+            }
+        }
     }
 }
 
@@ -440,7 +487,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         u: &mut [T],
     ) -> Result<(), Error> {
         lane.regime = None;
-        lane.led = Vec::new();
+        lane.led.clear();
         if lane.d.opens() {
             self.check_stop()?;
             lane.progress.trials += 1;
@@ -478,11 +525,13 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 let (y1, p1) = lane.y1.take().expect("the one substep ran");
                 self.p = p1.expect("kept before a switch");
                 put_own(u, &lane.set.writes, &y1);
+                lane.spare = y1;
             }
             Phase::End => {
                 // What the leading nodes at b change besides the state, to
                 // drop their run when no trial follows.
-                lane.before_end = Some((self.occ.clone(), self.p.clone()));
+                set_counts(&mut lane.before_end.0, &self.occ);
+                lane.before_end.1 = Some(self.p.clone());
                 lane.r0 = self.tape_out.len();
                 put_own(u, &lane.set.writes, &lane.y2);
             }
@@ -574,7 +623,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             Phase::TrySecond | Phase::Enter => lane.trial = None,
             Phase::Quarter if lane.d.k == 3 => {
                 lane.trial = None;
-                lane.y1 = Some((lane.set.own(u), None));
+                lane.keep_y1(u, None);
             }
             _ => {}
         }
@@ -691,9 +740,9 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 lane.to_start(u);
                 let entered = regime.filter(|r| lane.changed(&lane.masks, r));
                 if entered.is_some() {
-                    let preset = lane.set.preset(&entered);
                     let start = lane.start.as_mut().expect("a trial has its start");
-                    (start.regime, start.preset) = (entered, preset);
+                    lane.set.preset(&entered, &mut start.preset);
+                    start.regime = entered;
                     // The Jacobians of the run are those of the regimes
                     // left, and so are the solves' kept ones (D310).
                     lane.chords.clear();
@@ -707,12 +756,12 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 // switch the error is that of the trial up to it, and the
                 // event trial itself takes its halves alone.
                 let p1 = lane.d.probing().then(|| self.p.clone());
-                lane.y1 = Some((lane.set.own(u), p1));
+                lane.keep_y1(u, p1);
                 lane.discard(self);
                 lane.d.ran_whole();
             }
             Phase::First => {
-                lane.history = std::mem::take(&mut lane.led);
+                lane.history_from_led();
                 // D215: a trial tested for crossing is tested at its
                 // midpoint too, after the leading nodes there, whose
                 // records belong to the second half.
@@ -722,7 +771,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 lane.d.ran_first();
             }
             Phase::Second => {
-                lane.y2 = lane.set.own(u);
+                lane.set.own(u, &mut lane.y2);
                 lane.trial = None;
                 let y1 = lane.y1.as_ref().map(|(y1, _)| &y1[..]);
                 let e = lane.set.error(lane.at(), y1, &lane.y2);
@@ -749,7 +798,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 self.trial_judged(lane, was, u);
             }
             Phase::Quarter => {
-                lane.history = std::mem::take(&mut lane.led);
+                lane.history_from_led();
                 let last = lane.d.k == 3;
                 let was = lane.d;
                 let left = !regime.is_some_and(|r| !lane.changed(&lane.masks, &r));
@@ -769,7 +818,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             }
             Phase::End => return self.trial_ended(lane, u, regime.expect("tested for crossing")),
             Phase::TryFirst => {
-                lane.history = std::mem::take(&mut lane.led);
+                lane.history_from_led();
                 lane.middle = regime;
                 lane.d.tried_first();
             }
@@ -794,8 +843,24 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             Some(scales) => scales,
             None => self.trial_scales(lane, u)?,
         };
-        let (history, records, regime) = match lane.carried.take() {
-            Some(c) => (c.history, c.records, Some(c.regime)),
+        // The start before gives its memory.
+        let mut start = lane.start.take().unwrap_or_else(|| Start {
+            y: Vec::new(),
+            scales: scales.clone(),
+            history: Vec::new(),
+            records: 0..0,
+            mark: 0,
+            persist: Vec::new(),
+            occ: HashMap::new(),
+            p: self.p.clone(),
+            regime: None,
+            preset: Arc::default(),
+        });
+        let (records, regime) = match lane.carried.take() {
+            Some(c) => {
+                start.history = c.history;
+                (c.records, Some(c.regime))
+            }
             None => {
                 // After an event, the regime of the switched iterate the
                 // event trial repeats: its end is in it by construction,
@@ -804,27 +869,21 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
                 let post = lane.pre_event.as_ref().map(|(_, post)| post.clone());
                 let regime = regime.or(post.filter(|_| lane.set.loc.is_some()));
                 let records = lane.r0..self.tape_out.len();
-                (std::mem::take(&mut lane.led), records, regime)
+                std::mem::swap(&mut start.history, &mut lane.led);
+                lane.led.clear();
+                (records, regime)
             }
         };
-        let preset = lane.set.preset(&regime);
-        let gr = lane.set.gr;
-        lane.start = Some(Start {
-            y: lane.set.own(u),
-            scales,
-            history,
-            records,
-            mark: self.tape_out.len(),
-            persist: gr
-                .leaves
-                .iter()
-                .map(|&k| self.persist[k - self.persist_start].clone())
-                .collect(),
-            occ: self.occ.clone(),
-            p: self.p.clone(),
-            regime,
-            preset,
-        });
+        lane.set.own(u, &mut start.y);
+        lane.set.preset(&regime, &mut start.preset);
+        set_counts(&mut start.occ, &self.occ);
+        start.persist.clear();
+        let persist = |&k: &usize| self.persist[k - self.persist_start].clone();
+        (start.persist).extend(lane.set.gr.leaves.iter().map(persist));
+        start.p = self.p.clone();
+        (start.scales, start.records, start.regime) = (scales, records, regime);
+        start.mark = self.tape_out.len();
+        lane.start = Some(start);
         let first = lane.d.unsized_pair();
         lane.d.started(lane.lim, lane.pair);
         // D315: an invocation that starts on a threshold takes the regimes
@@ -836,7 +895,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             }
         }
         lane.unstable = None;
-        lane.y1 = None;
+        lane.drop_y1();
         lane.event_from = None;
         Ok(())
     }
@@ -881,7 +940,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             // Rejected, or the check before a switch passed.
             _ => {
                 lane.discard(self);
-                lane.y1 = None;
+                lane.drop_y1();
                 if !lane.d.event() {
                     lane.progress.rejected += 1;
                     lane.unstable = None;
@@ -903,7 +962,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         rb: Regime,
     ) -> Result<(), Error> {
         let (a, b) = (lane.d.a, lane.d.b);
-        let (occ_b, p_b) = lane.before_end.take().expect("kept before the run");
+        let p_b = lane.before_end.1.take().expect("kept before the run");
         let (r0, r1) = (lane.r0, self.tape_out.len());
         let history = std::mem::take(&mut lane.led);
         let l = lane.set.loc.as_ref().expect("tested for crossing");
@@ -973,7 +1032,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             // nodes there is dropped (the next invocation runs them at its
             // own start).
             self.tape_out.truncate(r0);
-            self.occ = occ_b;
+            set_counts(&mut self.occ, &lane.before_end.0);
             self.p = p_b;
             put_own(u, &lane.set.writes, &lane.y2);
         } else {
@@ -1115,7 +1174,7 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
         crate::lanes::count(&LOCATE_STATS[0], 1);
         let from = lane.at().regime.clone().expect("a located regime");
         lane.event_from = Some((from, regime));
-        lane.y1 = None;
+        lane.drop_y1();
     }
 }
 
