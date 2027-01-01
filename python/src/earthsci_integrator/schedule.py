@@ -425,6 +425,13 @@ class SubcycleTolerance:
     error_outputs: bool = False
     uncontrolled: tuple[str, ...] = ()
 
+    @property
+    def switching_entries(self) -> tuple[str, ...]:
+        """A name for each entry of the switching document (spec/plan.md §6.10): the located
+        regimes, then the switching functions."""
+        functions = range(1, len(self.switching) + 1)
+        return (*self.locate, *(f"switching_{number}" for number in functions))
+
 
 @dataclass(frozen=True, kw_only=True)
 class SubcycleNode:
