@@ -267,6 +267,8 @@ fn a_cell_starts_from_the_values_set_for_it() {
     let plain = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
     let plain = plain.forward().unwrap();
     let mut spec = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
+    // Every cell in one chunk, against one cell at a time.
+    spec.set_chunk(X * Y);
     let values = json!({
         "Column.T": [1.5, 0.75, 1.25], "Column.flux": 0.375, "Column.mix": 0.25,
         "Column.start": 0.8, "Column.profile": [0.3, 0.1, 0.2]
@@ -361,10 +363,15 @@ fn a_cell_takes_the_inputs_of_each_step() {
     let inputs = spec.step_inputs(&fed).unwrap();
     assert_eq!((inputs.width(), inputs.lens().collect()), (4, vec![3, 1]));
     let mut runs = Vec::new();
-    for chunk in [1, 4, X * Y] {
-        spec.set_chunk(chunk);
+    for chunk in [None, Some(1), Some(4), Some(X * Y)] {
+        if let Some(size) = chunk {
+            spec.set_chunk(size);
+        }
         let mut next = (0, 0);
         let run = spec.forward_with(&inputs, |at: &StepCells, rows| {
+            if chunk.is_none() {
+                assert_eq!(at.cells.len(), 1);
+            }
             // The chunks of a step one after another, then the next step.
             assert_eq!((at.step, at.cells.start), next);
             assert_eq!(at.t, 0.25 * at.step as f64);
