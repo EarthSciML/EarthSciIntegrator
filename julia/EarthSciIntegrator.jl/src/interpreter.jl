@@ -303,7 +303,7 @@ function build_run(
         s === nothing && continue
         part = partition === nothing ? Dict{String, Any}() : partition
         s.nshards = max(Int(get(get(part, "shards", Dict()), l.id, 1)), 1)
-        s.capacity = Int(get(get(part, "lanes", Dict()), l.id, DEFAULT_LANES))
+        s.capacity = Int(get(get(part, "lanes", Dict()), l.id, default_lanes(s.kind)))
         s.capacity >= 1 || throw(ConfigError("leaf $(l.id): lanes = $(s.capacity)"))
         r = get(get(part, "reshard", Dict()), l.id, "none")
         if r == "none"
@@ -469,9 +469,6 @@ function build_run(
             n isa LeafNode && n.scope !== nothing && n.scope.kind === :cell && throw(
                 UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell leaf is not implemented: its tape holds no steps (spec/partitioning.md §11)")
             )
-            n isa LeafNode && n.scope !== nothing && any(name -> occursin('[', name), prob.pnames) && throw(
-                UnsupportedError("leaf $(n.id): a dt_scope shard adjoint with gridded parameters is not implemented (spec/partitioning.md §11)")
-            )
             # The frozen sum depends on each step's start state; its adjoint
             # is not implemented (D145).
             n isa LeafNode && has_frozen(n.ops) &&
@@ -528,11 +525,6 @@ function build_run(
         end
         sort!(unique!(wrt_p))
         sort!(unique!(wrt_forcing))
-        isempty(wrt_forcing) || for n in nodes
-            n isa LeafNode && n.scope !== nothing && throw(
-                UnsupportedError("leaf $(n.id): a gradient with respect to forcing (adjoint.wrt \"forcing:\") is not implemented for a dt_scope shard leaf")
-            )
-        end
         # operator-interface.md §3: vjp_p is required when an adjoint is taken
         # with respect to p; a Rosenbrock adjoint needs hess_u, and hess_p with
         # respect to p, and ft_vjp_u, ft_vjp_p for operators that depend on t

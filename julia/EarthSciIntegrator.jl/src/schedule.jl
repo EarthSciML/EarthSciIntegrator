@@ -1020,7 +1020,7 @@ function build_leaf(spec::AbstractDict, prob::ToyProblem, id::String, workspace_
         pointwise = all(o -> _locality_class(o) in ("", "pointwise"), ops)
         st isa BlockDiagonalStructure && pointwise ||
             throw(ConfigError("leaf $id: dt_scope \"$scope\" needs block_diagonal storage, so that its cells can step alone (spec/partitioning.md §2.1)"))
-        scopestate = ScopeState(Symbol(scope), st.ncells, st.n, 1, nothing, DEFAULT_LANES)
+        scopestate = ScopeState(Symbol(scope), st.ncells, st.n, 1, nothing, default_lanes(Symbol(scope)))
     end
     # Defaults when control omits them are OrdinaryDiffEq's (reltol 1e-3, abstol 1e-6).
     tol = nothing

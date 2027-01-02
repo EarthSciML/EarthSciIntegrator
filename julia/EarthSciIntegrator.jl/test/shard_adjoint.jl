@@ -8,6 +8,7 @@
 using EarthSciIntegrator: plan, write_plan, plan_problem, build_run, build_plan_run, forward!, gradient
 
 @isdefined(RESULTS_DIR) || include("conformance.jl")
+@isdefined(forcing_dot_mismatch) || include("forcing_dot.jl")
 
 function shard_adjoint_run(fixture, adjoint, dir; threads = 1, whole_state = false, tspan = (82500.0, 83400.0))
     fx = joinpath(PFIX, "reseact_mini")
@@ -26,13 +27,18 @@ function shard_adjoint_run(fixture, adjoint, dir; threads = 1, whole_state = fal
     return build_plan_run(pd; adjoint = adj, model = rc["model"], threads, whole_state)[1]
 end
 
-same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
+same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3]) && isequal(a[4:end], b[4:end])
 
 @testset "the adjoint of a shard leaf" begin
     dir = mktempdir()
     # Neither Mini.dtrec nor Mini.omega (m4.jl).
-    adjoint = Dict{String, Any}("wrt" => ["u0"; ["params:Mini.$x" for x in ("dx", "e0", "j0", "k0", "kmix", "u", "vd")]])
-    for fixture in ("adjoint_rosenbrock", "adjoint_params")
+    scalars = ["params:Mini.$x" for x in ("dx", "e0", "j0", "k0", "kmix", "u", "vd")]
+    cases = (
+        ("adjoint_rosenbrock", []), ("adjoint_params", []), ("adjoint_fields", ["fields:Mini.escale"]),
+        ("adjoint_forcing_rosenbrock", ["forcing:Mini.TS"]),
+    )
+    for (fixture, arrays) in cases
+        adjoint = Dict{String, Any}("wrt" => ["u0"; scalars; arrays])
         @testset "$fixture" begin
             run = forward!(shard_adjoint_run(fixture, adjoint, dir))
             @test run.retcode == "Success"
@@ -41,15 +47,33 @@ same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
             # Shards take different steps, and the third macro step re-composes them.
             @test any(r -> length(unique(length(s.steps) for s in r.shards)) > 1, recs)
             @test any(r -> any(s -> s.cells !== nothing, r.shards), recs[2:end])
+            held = EarthSciIntegrator.SHARD_ELEMENTS[]
             grad = gradient(run)
+            # Together the shards hold each element once in an invocation.
+            held = EarthSciIntegrator.SHARD_ELEMENTS[] - held
+            @test fixture == "adjoint_fields" ? 0 < held <= 24 * length(recs) : held == 0
             @test all(isfinite, grad[2]) && all(isfinite, grad[3][run.wrt_p])
             check_kept_steps(run, grad)
+            if fixture == "adjoint_fields"
+                # The source is e0·escale with escale ≡ 1.
+                names = run.prob.pnames
+                e0 = findfirst(==("Mini.e0"), names)
+                field = findall(startswith("Mini.escale["), names)
+                @test length(field) == 24
+                @test sum(grad[3][field]) ≈ run.p[e0] * grad[3][e0] rtol = 1.0e-10
+            end
             # Every reverse product is evaluated at the shards' own cells.
             scopes = [l.scope for l in values(run.leaves) if l.scope !== nothing]
             @test length(scopes) == 1 && !isempty(only(scopes).lanes[1].products)
             @test isempty(EarthSciIntegrator.products_over_state(only(scopes)))
             case = Dict{String, Any}("id" => "shard.$fixture")
-            check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
+            if length(grad) == 4
+                # The identity with directions in the forcing's records too.
+                @test first.(grad[4]["Mini.TS"]) == [79200.0, 82800.0, 86400.0]
+                @test forcing_dot_mismatch("shard.$fixture", run, grad) <= 1.0e-11
+            else
+                check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
+            end
             check_replay(case, run, Dict())
             check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]), grad)
             for threads in (2, 5)
@@ -61,6 +85,9 @@ same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
             g = gradient(whole)
             @test g[2] ≈ grad[2] rtol = 1.0e-11
             @test g[3][run.wrt_p] ≈ grad[3][run.wrt_p] rtol = 1.0e-11
+            for (x, records) in (length(grad) == 4 ? grad[4] : Dict()), (a, b) in zip(records, g[4][x])
+                @test a[1] === b[1] && isapprox(a[2], b[2]; rtol = 1.0e-11)
+            end
         end
     end
 end
@@ -107,8 +134,11 @@ function shard_decay_run(over, every; pnames = String[])
 end
 
 @testset "root shard observations, held integral and recorded clips" begin
-    # Even a u0-only adjoint would replicate an unrelated field per shard.
-    @test_throws "gridded parameters" shard_decay_run("time", "none"; pnames = ["a[$i]" for i in 1:8])
+    # A field the shards do not read costs them nothing.
+    field = shard_decay_run("time", "none"; pnames = ["a[$i]" for i in 1:8])
+    held = EarthSciIntegrator.SHARD_ELEMENTS[]
+    @test gradient(field)[2] == gradient(shard_decay_run("time", "none"))[2]
+    @test EarthSciIntegrator.SHARD_ELEMENTS[] == held
     for over in ("time", "saveat")
         run = shard_decay_run(over, Dict("every" => 2))
         @test run.retcode == "Success"

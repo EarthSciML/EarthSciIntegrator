@@ -4242,6 +4242,14 @@ pub(crate) fn has_array_parameters(names: &[String]) -> bool {
     names.last().is_some_and(|n| n.ends_with(']'))
 }
 
+/// The number of scalar parameters, which come first in p.
+pub(crate) fn scalar_parameters(names: &[String]) -> usize {
+    names
+        .iter()
+        .rposition(|n| !n.ends_with(']'))
+        .map_or(0, |i| i + 1)
+}
+
 // Full records would copy every field element into every shard step.
 fn check_shard_recording<T: Scalar>(
     schedule: &Schedule<T>,
@@ -4250,7 +4258,7 @@ fn check_shard_recording<T: Scalar>(
     if has_array_parameters(param_names) {
         if let Some(leaf) = schedule.leaves.iter().find(|leaf| leaf.scope.is_some()) {
             return Err(Error::Unimplemented(format!(
-                "leaf {}: a dt_scope shard adjoint with gridded parameters is not implemented (spec/partitioning.md §11)", leaf.id
+                "leaf {}: full records of a dt_scope shard leaf with gridded parameters are not implemented", leaf.id
             )));
         }
     }
@@ -7486,7 +7494,6 @@ impl<T: Scalar> RunSpec<T> {
                     )));
                 }
             }
-            check_shard_recording(&schedule, &problem.param_names)?;
             wrt_forcing.sort();
             wrt_forcing.dedup();
             if wrt_p.iter().any(|&selected| selected) {
@@ -7507,12 +7514,6 @@ impl<T: Scalar> RunSpec<T> {
             }
             if !wrt_forcing.is_empty() {
                 for leaf in &schedule.leaves {
-                    if leaf.scope.is_some() {
-                        return Err(Error::Unimplemented(format!(
-                            "leaf {}: a gradient with respect to forcing (adjoint.wrt \"forcing:\") is not implemented for a dt_scope shard leaf",
-                            leaf.id
-                        )));
-                    }
                     for (k, op) in leaf.ops.iter().enumerate() {
                         let in_w = leaf.imex_implicit.get(k).copied().unwrap_or(true);
                         let missing = op

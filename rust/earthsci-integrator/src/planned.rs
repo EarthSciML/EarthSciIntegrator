@@ -702,6 +702,7 @@ pub mod field_work {
     pub(crate) static TAPED_PARAMETER_BYTES: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_OUTPUTS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_ELEMENTS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SHARD_ELEMENTS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_BOX_CHECKS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_RECORD_CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -727,6 +728,9 @@ pub mod field_work {
         pub forcing_outputs: u64,
         /// Elements of those outputs added: each output's box.
         pub forcing_elements: u64,
+        /// Array parameters' elements the shards' adjoints held, one shard
+        /// and invocation at a time (spec/partitioning.md §11).
+        pub shard_elements: u64,
         /// Checks of a forcing output's box against its buffer.
         pub forcing_box_checks: u64,
         /// Completions of forcing records the reverse pass made (one after
@@ -746,6 +750,7 @@ pub mod field_work {
                 taped_parameter_bytes: self.taped_parameter_bytes - earlier.taped_parameter_bytes,
                 forcing_outputs: self.forcing_outputs - earlier.forcing_outputs,
                 forcing_elements: self.forcing_elements - earlier.forcing_elements,
+                shard_elements: self.shard_elements - earlier.shard_elements,
                 forcing_box_checks: self.forcing_box_checks - earlier.forcing_box_checks,
                 forcing_completions: self.forcing_completions - earlier.forcing_completions,
                 forcing_record_checks: self.forcing_record_checks - earlier.forcing_record_checks,
@@ -761,6 +766,7 @@ pub mod field_work {
             taped_parameter_bytes: TAPED_PARAMETER_BYTES.load(Relaxed),
             forcing_outputs: FORCING_OUTPUTS.load(Relaxed),
             forcing_elements: FORCING_ELEMENTS.load(Relaxed),
+            shard_elements: SHARD_ELEMENTS.load(Relaxed),
             forcing_box_checks: FORCING_BOX_CHECKS.load(Relaxed),
             forcing_completions: FORCING_COMPLETIONS.load(Relaxed),
             forcing_record_checks: FORCING_RECORD_CHECKS.load(Relaxed),
@@ -4811,7 +4817,8 @@ impl PlannedOperator {
             .collect()
     }
 
-    /// How the reverse product `kind` (`vjp` or a second-order product) reads
+    /// How the reverse product `kind` (`vjp`, a second-order or a forcing
+    /// product) reads
     /// the model, when the plan gives it: for its lanes.
     pub(crate) fn product_map(&self, kind: &str) -> Option<crate::lanes::ProductMap<'_>> {
         if kind == "vjp" {
@@ -4824,9 +4831,12 @@ impl PlannedOperator {
                 w: vec![],
                 time: false,
                 out: &v.out,
+                fout: &[],
+                two: vec![],
             });
         }
-        let h = self.hvp.get(kind)?;
+        let h = self.hvp.get(kind).or_else(|| self.fprod.get(kind))?;
+        let records = &self.rhs.timeline.adjoint.records;
         Some(crate::lanes::ProductMap {
             doc: &h.doc,
             names: &h.names,
@@ -4835,7 +4845,18 @@ impl PlannedOperator {
             w: h.w.iter().map(Vec::as_slice).collect(),
             time: h.time,
             out: &h.out,
+            fout: &h.fout,
+            two: h
+                .fout
+                .iter()
+                .map(|f| records.get(&f.0) == Some(&2))
+                .collect(),
         })
+    }
+
+    /// The index sets of model state `i` of `states`.
+    pub(crate) fn state_sets(&self, i: usize) -> Option<&Vec<String>> {
+        self.shapes.get(i)
     }
 
     /// Adds the second-order product `kind` (spec/plan.md §6.6, D130) at
@@ -10955,12 +10976,7 @@ pub(crate) struct PlannedHvp {
     /// A forcing product's outputs (spec/plan.md §6.6, D286): each matched
     /// data-fed parameter's box of its buffer, record axis included, as
     /// `(name, offset, length, box)` in the program's output.
-    pub(crate) fout: Vec<(
-        String,
-        usize,
-        usize,
-        Option<crate::forcing_adjoint::ForcingBox>,
-    )>,
+    pub(crate) fout: Vec<crate::lanes::ForcingOutput>,
 }
 
 /// What a shifted product is built from (spec/methods.md §16.7, D254).

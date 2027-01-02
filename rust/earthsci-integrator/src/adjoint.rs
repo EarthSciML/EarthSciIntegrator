@@ -148,7 +148,15 @@ impl<T: Scalar> RunSpec<T> {
                         let l = &self.schedule.leaves[leaf];
                         let plan = l.scope.as_ref().expect("a sharded leaf");
                         crate::scope::adjoint(
-                            l, plan, units, background, &mut lam, &mut pbar, &bound,
+                            l,
+                            plan,
+                            units,
+                            background,
+                            &mut lam,
+                            &mut pbar,
+                            &bound,
+                            crate::schedule::scalar_parameters(&self.problem.param_names),
+                            forcing.as_ref().map(|g| g.adjoint.as_ref()),
                         )?;
                         l.psi_const_adjoint(&mut lam, span);
                     }

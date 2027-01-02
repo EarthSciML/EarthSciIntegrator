@@ -92,6 +92,19 @@ struct CotangentInput
 end
 
 """
+A model state over some of the leaf's index sets, or none, that a reverse
+product reads: the block of `aux` or `u` at offset `off` takes, at a cell, the
+element at canonical DOF `start` plus the cell's index less one along each of
+the leaf's index sets times its stride (zero along a set the state lacks).
+"""
+struct PartInput
+    aux::Bool
+    off::Int
+    start::Int
+    strides::Vector{Int}
+end
+
+"""
     LaneDoc
 
 One derived document of a planned operator over the cells of one leaf: its
@@ -101,9 +114,9 @@ at a cell (`fill`, `(block offset, species, start)`: the unit's state of leaf
 species `species` when it is positive, else the model state at canonical DOF
 `start + cell - 1`, a constant of the leaf). A block with no entry (a band
 field) is zero, as in the whole-domain evaluation. A reverse product's
-document also has `aux_fill`, the same for the blocks of `aux`, and the
-`cotangents` ([`CotangentInput`](@ref)); `shares` names its blocks that are
-shares of a total. Workspaces are pooled, each a `LaneWork`.
+document also has `aux_fill`, the same for the blocks of `aux`, `parts`
+([`PartInput`](@ref)) and the `cotangents` ([`CotangentInput`](@ref)).
+Workspaces are pooled, each a `LaneWork`.
 
 Lanes past a call's count `nb` are never read: EarthSciAST's lane program pads
 a short batch itself, each padding lane a copy of an active lane's inputs
@@ -118,8 +131,8 @@ struct LaneDoc
     array_inputs::ArrayInputs
     fill::Vector{NTuple{3, Int}}
     aux_fill::Vector{NTuple{3, Int}}
+    parts::Vector{PartInput}
     cotangents::Vector{CotangentInput}
-    shares::Set{String}
     nu::Int
     na::Int
     offsets::Dict{String, Int}
@@ -137,7 +150,7 @@ end
 function LaneDoc(
         path, lp, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what;
         kept::Union{Nothing, KeptValues} = nothing, store::Union{Nothing, ArrayStore} = nothing,
-        inputs::Union{Nothing, Dict{String, Any}} = nothing
+        inputs::Union{Nothing, Dict{String, Any}} = nothing, strides::Dict{String, Vector{Int}} = Dict{String, Vector{Int}}()
     )
     lay = EarthSciAST.lane_layout(lp)
     isempty(lay.aux) || inputs !== nothing || throw(ConfigError("$what: its lane program has auxiliary blocks $(join((b.name for b in lay.aux), ", ")), which a leaf's lane pool does not fill"))
@@ -149,9 +162,12 @@ function LaneDoc(
     ]
     fill, aux_fill = NTuple{3, Int}[], NTuple{3, Int}[]
     cotangents = CotangentInput[]
+    parts = PartInput[]
     offsets = Dict{String, Int}()
     for (aux, blocks) in ((false, lay.u), (true, lay.aux)), b in blocks
-        isempty(b.sets) || throw(ConfigError("$what: its lane block $(b.name) has index sets $(b.sets) beside the cell's; only per-cell blocks are supported (spec/partitioning.md §2.3)"))
+        known = b.name in species || haskey(layout.offset, b.name) || (inputs !== nothing && haskey(inputs, b.name))
+        # An output of a reverse product may have axes of its own.
+        isempty(b.sets) || (inputs !== nothing && !known) || throw(ConfigError("$what: its lane block $(b.name) has index sets $(b.sets) beside the cell's; only per-cell blocks are supported (spec/partitioning.md §2.3)"))
         aux || (offsets[b.name] = b.offset)
         if inputs !== nothing && haskey(inputs, b.name)
             c = inputs[b.name]
@@ -163,6 +179,8 @@ function LaneDoc(
         i = findfirst(==(b.name), species)
         if i !== nothing
             push!(into, (b.offset, i, 0))
+        elseif haskey(strides, b.name)
+            push!(parts, PartInput(aux, b.offset, layout.offset[b.name] + 1, strides[b.name]))
         elseif haskey(layout.offset, b.name)
             prod(layout.extents[b.name]; init = 1) == ncells ||
                 throw(ConfigError("$what: it reads state $(b.name), which is not over the leaf's cells"))
@@ -173,8 +191,8 @@ function LaneDoc(
     # The first workspace fixes the pool's element type.
     w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        path, lp, L, pidx, ArrayInputs(lp, pnames; kept, store), fill, aux_fill, cotangents,
-        Set{String}(b.name for b in lay.u if b.share), lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        path, lp, L, pidx, ArrayInputs(lp, pnames; kept, store), fill, aux_fill, parts, cotangents,
+        lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
         ReentrantLock()
     )
 end
@@ -249,6 +267,16 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords, pair
                 V[off * L + l] = i > 0 ? Float64(x[(i - 1) * m + k]) : bg[start + cells[k] - 1]
             end
         end
+        for q in d.parts
+            V = q.aux ? w.aux : U
+            @inbounds for l in 1:nb
+                at_cell = q.start
+                for (a, stride) in enumerate(q.strides)
+                    at_cell += (coords[a, cells[at + l]] - 1) * stride
+                end
+                V[q.off * L + l] = bg[at_cell]
+            end
+        end
         for c in d.cotangents
             c.pair <= length(pairs) || continue
             v = pairs[c.pair][c.second ? 2 : 1]
@@ -297,16 +325,61 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords, pair
 end
 
 """
+    ArrayShare
+
+A block of a cell's contributions to an array (EarthSciAST's API_SPEC §5.8,
+"Shares of a total"), at `offset` in the lanes' output. Its slot `f` belongs to
+the array's element `base + free[f]` plus the cell's index along lane set `a`
+times `stride` for each `(a, stride)` of `cell`. `index` says what each element
+is: a parameter, or an element (from 0) of the buffer of the product's forcing
+output `of`.
+"""
+struct ArrayShare
+    offset::Int
+    base::Int
+    cell::Vector{Tuple{Int, Int}}
+    free::Vector{Int}
+    index::Vector{Int}
+    of::Int
+end
+
+"""The [`ArrayShare`](@ref) of a block with `positions` and free `extents` to an array of shape `shape`."""
+function array_share(offset, shape, positions, extents, index, of)
+    base, stride = 1, 1
+    cell = Tuple{Int, Int}[]
+    free = [0]
+    next = Iterators.Stateful(extents)
+    for (n, q) in zip(shape, positions)
+        if q.kind === :fixed
+            base += (q.offset - 1) * stride
+        elseif q.kind === :cell
+            base += (q.offset - 1) * stride
+            push!(cell, (q.set, stride))
+        else
+            base += q.offset * stride
+            # Column-major, the first free axis fastest.
+            free = [f + (i - 1) * stride for i in 1:popfirst!(next) for f in free]
+        end
+        stride *= n
+    end
+    return ArrayShare(offset, base, cell, free, index, of)
+end
+
+"""
     LaneProduct
 
 A reverse product (spec/plan.md §6.6) over lanes: its document, its number of
-stage pairs, and its outputs as `(block offset, to)`, `to` a leaf species of a
-product over the states, else the parameter whose total the lanes have shares of.
+stage pairs, its outputs as `(block offset, to)`, `to` a leaf species of a
+product over the states, else the scalar parameter whose total the lanes have
+shares of, its contributions to `arrays` ([`ArrayShare`](@ref)), and a forcing
+product's parameters `forcing`, each with whether its buffer holds two records.
 """
 struct LaneProduct
     doc::LaneDoc
     pairs::Int
     out::Vector{NTuple{2, Int}}
+    arrays::Vector{ArrayShare}
+    forcing::Vector{Tuple{String, Bool}}
 end
 
 """
@@ -408,7 +481,8 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
             coords[d, c] = I[d]
         end
     end
-    build_product(kind) = lane_product(op, kind, species, sets, ncells, capacity, pnames)
+    shapes = Dict{String, Vector{String}}(x => String[String(n) for n in something(v.shape, ())] for (x, v) in flat.state_variables)
+    build_product(kind) = lane_product(op, kind, species, sets, shapes, ncells, capacity, pnames)
     return LaneOps(
         op, op.forcing, rhs, jac, time, rhs_out, jac_out, time_out, coords,
         Dict{String, Union{String, LaneProduct}}(), build_product, ReentrantLock()
@@ -416,29 +490,51 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
 end
 
 """
-    lane_product(op, kind, species, sets, ncells, capacity, pnames) -> LaneProduct or String
+The stride of a state over index sets `shape`, of extents `ext`, along each of
+the leaf's index sets `sets`, zero along one it lacks; `nothing` when it has an
+index set that they lack.
+"""
+function cell_strides(shape, ext, sets)
+    strides = zeros(Int, length(sets))
+    stride = 1
+    for (x, n) in zip(shape, ext)
+        a = findfirst(==(x), sets)
+        (a === nothing || strides[a] != 0) && return nothing
+        strides[a] = stride
+        stride *= n
+    end
+    return strides
+end
+
+"""
+    lane_product(op, kind, species, sets, shapes, ncells, capacity, pnames) -> LaneProduct or String
 
 The lanes of operator `op`'s reverse product `kind`, or the reason it has
-none: the plan does not give it, or it has no form per cell, as an output for a gridded
-parameter, whose elements are not totals over the cells, or a document
-EarthSciAST refuses lanes for (`range_box_invalid`, `compiler_refused_rule`).
-A scoped leaf locates no switching surface (spec/methods.md §16.3), so the
-products are the plan's own, without shifts.
+none: the plan does not give it, or it has no form per cell, as one that reads
+a state with an index set the leaf lacks, or a document EarthSciAST refuses
+lanes for (`range_box_invalid`, `compiler_refused_rule`). `shapes` gives every
+model state's index sets. A scoped leaf locates no switching surface
+(spec/methods.md §16.3), so the products are the plan's own, without shifts.
 """
-function lane_product(op::PlannedOperator, kind::String, species, sets, ncells, capacity, pnames)
-    P = kind == "vjp" ? op.vjp : get(op.hvp, kind, nothing)
+function lane_product(op::PlannedOperator, kind::String, species, sets, shapes, ncells, capacity, pnames)
+    forcing = endswith(kind, "_forcing")
+    P = kind == "vjp" ? op.vjp : get(forcing ? op.fprod : op.hvp, kind, nothing)
     P === nothing && return "the plan does not give it"
     L = op.layout
     Lv = canonical_layout(P.doc)
     first_dof = Dict(o + 1 => x for (x, o) in Lv.offset)
-    mu, w = P isa ParamProduct ? ([P.lam], Vector{Int}[]) : (P.mu, P.w)
+    mu, w = P isa ParamProduct ? ([P.lam], Vector{Int}[]) : (P.mu, filter(!isempty, P.w))
     time = startswith(kind, "ft_")
     inputs = Dict{String, Any}()
+    strides = Dict{String, Vector{Int}}()
     for (x, o) in L.offset
         i = findfirst(==(x), species)
         for (second, vs) in ((false, mu), (true, time ? Vector{Int}[] : w)), (k, v) in enumerate(vs)
             v[o + 1] == 0 || (inputs[first_dof[v[o + 1]]] = i === nothing ? nothing : (k, second, i))
         end
+        (i !== nothing || get(shapes, x, sets) == sets) && continue
+        q = cell_strides(shapes[x], L.extents[x], sets)
+        q === nothing || (strides[x] = q)
     end
     if time
         for (k, v) in enumerate(w)
@@ -446,37 +542,70 @@ function lane_product(op::PlannedOperator, kind::String, species, sets, ncells, 
         end
     end
     over_states = kind in ("hess_u", "ft_vjp_u")
-    starts = Dict(L.offset[x] + 1 => i for (i, x) in enumerate(species))
-    # Each output variable by its first element: what it adds to.
-    firsts = [(first_dof[o], k) for (k, o) in P.out if haskey(first_dof, o)]
-    for (x, _) in firsts
-        over_states || prod(Lv.extents[x]; init = 1) == 1 || return "its output $x is an array over the grid"
-    end
     d = try
         LaneDoc(
             P.doc.path, lane_program(P.doc, sets, capacity; shares = true), capacity, pnames, species, L, ncells,
             "operator '$(op.name)': derived/$(op.name).$kind.esm";
-            kept = P.doc.array_inputs.kept, store = P.doc.array_inputs.store, inputs
+            kept = P.doc.array_inputs.kept, store = P.doc.array_inputs.store, inputs, strides
         )
     catch e
         why = sprint(showerror, e)
         e isa ConfigError || occursin(r"range_box_invalid|compiler_refused_rule", why) || rethrow()
         return why
     end
+    lay = EarthSciAST.lane_layout(d.lp)
     out = NTuple{2, Int}[]
-    for (x, k) in firsts
-        to = over_states ? get(starts, k, 0) : k
-        # A state outside the leaf has no row in the unit.
-        to == 0 && continue
-        if haskey(d.offsets, x)
-            (x in d.shares) == over_states && return "its output $x has no lanes of its kind"
-            push!(out, (d.offsets[x], to))
-        elseif over_states
-            return "its output $x has no lanes of its kind"
+    arrays = ArrayShare[]
+    if over_states
+        starts = Dict(L.offset[x] + 1 => i for (i, x) in enumerate(species))
+        for (k, o) in P.out
+            x = get(first_dof, o, nothing)
+            i = get(starts, k, 0)
+            # A state outside the leaf has no row in the unit.
+            (x === nothing || i == 0) && continue
+            blocks = EarthSciAST.lane_blocks(lay, x)
+            length(blocks) == 1 && !only(blocks).share || return "its output $x has no lanes of its kind"
+            push!(out, (only(blocks).offset, i))
         end
-        # A total that is zero everywhere has no block.
+        return LaneProduct(d, length(mu), sort!(out; by = last), arrays, Tuple{String, Bool}[])
     end
-    return LaneProduct(d, length(mu), sort!(out; by = last))
+    # Each output variable: what each of its elements is.
+    outputs = Tuple{String, Vector{Int}, Int}[]
+    if forcing
+        for (of, (_, o, len, bx)) in enumerate(P.outs)
+            push!(outputs, (first_dof[o + 1], [bx === nothing ? e : box_element(bx, e) for e in 0:(len - 1)], of))
+        end
+    else
+        to = Dict(o => k for (k, o) in P.out)
+        for (x, o) in Lv.offset
+            index = [get(to, o + e, 0) for e in 1:prod(Lv.extents[x]; init = 1)]
+            all(iszero, index) && continue
+            any(iszero, index) && return "its output $x is not one whole parameter"
+            push!(outputs, (x, index, 0))
+        end
+    end
+    axes_of = Ref{Any}(nothing)     # the document's state variables, read once
+    for (x, index, of) in outputs, b in EarthSciAST.lane_blocks(lay, x)
+        # A total that is zero everywhere has no block.
+        ext = Lv.extents[x]
+        if isempty(ext)
+            b.share || return "its output $x has no lanes of its kind"
+            forcing || (push!(out, (b.offset, only(index))); continue)
+        end
+        positions = if b.share
+            b.positions
+        else
+            # An array over every lane set: each cell has elements of its own.
+            axes_of[] === nothing && (axes_of[] = EarthSciAST.flatten(EarthSciAST.load_path(P.doc.path)).state_variables)
+            [
+                EarthSciAST.SharePosition(a === nothing ? :free : :cell, something(a, 0), 0)
+                    for a in (findfirst(==(String(n)), sets) for n in axes_of[][x].shape)
+            ]
+        end
+        push!(arrays, array_share(b.offset, ext, positions, b.extents, index, of))
+    end
+    two = forcing ? Tuple{String, Bool}[(n, op.forcing.records[n] == 2) for (n, _, _, _) in P.outs] : Tuple{String, Bool}[]
+    return LaneProduct(d, length(mu), sort!(out; by = last), arrays, two)
 end
 
 """The lanes of reverse product `kind`, built at its first use, or why it has none."""
@@ -487,7 +616,8 @@ lane_product!(lo::LaneOps, kind::String) = lock(() -> get!(() -> lo.build_produc
 
 Evaluate reverse product `P` at the unit's cells, with the stage pairs `pairs`
 over the unit's state: `add(to, k, v)` gets, in the order of the unit's cells
-`k`, each output's value there.
+`k`, each output's value there. For a forcing product, `add(f, e, v)` gets each
+contribution to element `e` (from 0) of the buffer of its `f`-th parameter.
 """
 function lane_product_eval(add, lo::LaneOps, P::LaneProduct, cells, x, bg, p, t, pairs)
     length(pairs) <= P.pairs ||
@@ -497,6 +627,20 @@ function lane_product_eval(add, lo::LaneOps, P::LaneProduct, cells, x, bg, p, t,
         lane_eval(d, lo.forcing, cells, at, nb, m, x, bg, p, t, lo.coords, pairs) do du, L
             for (off, to) in P.out, l in 1:nb
                 add(to, at + l, du[off * L + l])
+            end
+            # Cell by cell, so that the batches change no sum.
+            isempty(P.arrays) || for l in 1:nb
+                c = cells[at + l]
+                for a in P.arrays
+                    first = a.base
+                    for (set, stride) in a.cell
+                        first += lo.coords[set, c] * stride
+                    end
+                    for (f, free) in enumerate(a.free)
+                        to, v = a.index[first + free], du[(a.offset + f - 1) * L + l]
+                        isempty(P.forcing) ? add(to, at + l, v) : add(a.of, to, v)
+                    end
+                end
             end
         end
     end
@@ -1031,13 +1175,29 @@ for (call, kind, one, second) in (
         P = _product_lanes(o, $kind, x, p, t)
         if P === nothing
             w = $(one ? :(_leaf_cotangent(o, μ)) : :(_leaf_cotangents(o, μ)))
-            return $call(o.base, out, _leaf_vector(o, x), p, t, w)
+            length(out) == length(p) && return $call(o.base, out, _leaf_vector(o, x), p, t, w)
+            all = $call(o.base, zeros(length(p)), _leaf_vector(o, x), p, t, w)
+            return add_totals!(add -> foreach(add, eachindex(all), all), out)
         end
-        lane_product_eval(o.lanes, P, o.target.cells, x, o.target.bg, p, t, $(one ? :(((μ, $second),)) : :μ)) do q, _, v
-            out[q] += v
+        return add_totals!(out) do add
+            lane_product_eval((q, _, v) -> add(q, v), o.lanes, P, o.target.cells, x, o.target.bg, p, t, $(one ? :(((μ, $second),)) : :μ))
         end
-        return out
     end
+end
+
+forcing_active(o::UnitOperator) = forcing_active(o.base)
+function forcing_cotangent!(o::UnitOperator, kind::Symbol, x, p, t, v)
+    P = _product_lanes(o, FORCING_KINDS[kind], x, p, t)
+    if P === nothing
+        w = kind === :hess ? _leaf_cotangents(o, v) : _leaf_cotangent(o, v)
+        return forcing_cotangent!(o.base, kind, _leaf_vector(o, x), p, t, w)
+    end
+    F = o.lanes.forcing
+    pairs = kind === :vjp ? ((v, nothing),) : kind === :ft ? ((v, 1.0),) : v
+    add_contributions!(F.adjoint, P.forcing, t) do add
+        lane_product_eval(add, o.lanes, P, o.target.cells, x, o.target.bg, p, t, pairs)
+    end
+    return nothing
 end
 
 # ---------------------------------------------------------------------------
@@ -1076,8 +1236,13 @@ mutable struct ScopeState
     lock::ReentrantLock
 end
 
-"""The default lane capacity when the plan gives none (spec/partitioning.md §10.1: the runtime chooses; it changes no result)."""
-const DEFAULT_LANES = 8
+"""
+The lane capacity of a leaf of `dt_scope` `kind` when the plan gives none
+(spec/partitioning.md §10.1: the runtime chooses; it changes no result). Each
+call of a lane program costs about the same beside its cells' work, which 8 cells
+do not outweigh. On reseact 32 take a third of the forward time of 8.
+"""
+default_lanes(kind::Symbol) = kind === :shard ? 32 : 8
 
 ScopeState(kind::Symbol, ncells, n, nshards, reshard_every, capacity) = ScopeState(
     kind, ncells, n, max(nshards, 1), reshard_every, max(capacity, 1), 1, false, ControllerState[], Vector{Int}[], -1,
@@ -1810,8 +1975,9 @@ end
 
 Reverse one invocation of a `shard` leaf (spec/adjoint.md §5.1): every shard's
 steps over its own state vector, on the executor threads. Each shard sums its
-parameter cotangents by itself, and the sums are added in shard order, so the
-thread count changes no bit.
+cotangents of the scalar parameters by itself, and its contributions to array
+parameters and to forcing ([`ShardShare`](@ref)); they are added in shard order, so the thread count
+changes no bit.
 """
 function scoped_adjoint!(entry, λ, p̄, seeds)
     _, leaf, rec, x, bg, units, stops, traces, pnames, tspan = entry
@@ -1829,19 +1995,23 @@ function scoped_adjoint!(entry, λ, p̄, seeds)
     results = Vector{Any}(undef, length(units))
     each_shard(leaf, s, units, x, bg, pnames, tspan) do i, ul, cells
         mine = Int[dofs[(sp - 1) * nc + c] for sp in 1:n for c in cells]
-        pu = zeros(length(p̄))
+        pu = zeros(scalar_parameters(pnames))
         states = traces[i]
         traces[i] = nothing
+        share = ShardShare()
         λu = task_local_storage(STEP_PARAMS_KEY, nothing) do
-            _leaf_adjoint!(
-                (:leaf, ul, nothing, nothing, nothing, stops, states), λ[mine], pu, Dict(τ => seeds[τ][mine] for τ in inner)
-            )
+            task_local_storage(SHARD_SHARE_KEY, share) do
+                _leaf_adjoint!(
+                    (:leaf, ul, nothing, nothing, nothing, stops, states), λ[mine], pu, Dict(τ => seeds[τ][mine] for τ in inner)
+                )
+            end
         end
-        results[i] = (mine, λu, pu)
+        results[i] = (mine, λu, pu, share)
     end
-    for (mine, λu, pu) in results
+    for (mine, λu, pu, share) in results
         λo[mine] = λu
-        p̄ .+= pu
+        @views p̄[1:length(pu)] .+= pu
+        merge_share!(share, p̄)
     end
     held_cotangent!(λo, leaf, rec.dt)
     return λo

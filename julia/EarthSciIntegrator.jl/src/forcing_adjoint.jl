@@ -48,6 +48,9 @@ function forcing_box(box, full, len, bad)
     return isempty(jumps) ? nothing : ForcingBox(base, jumps)
 end
 
+"""The buffer element (from 0) of the box's element `l` (from 0)."""
+box_element(bx::ForcingBox, l::Int) = bx.base + l + sum((l ÷ period * skip for (period, skip) in bx.jumps); init = 0)
+
 """
     ForcingProduct
 
@@ -203,6 +206,9 @@ const FORCING_WORK = (
     completions = Threads.Atomic{Int}(0), checks = Threads.Atomic{Int}(0),
 )
 
+"""The array parameters' elements the shards' adjoints have held so far, for the tests."""
+const SHARD_ELEMENTS = Threads.Atomic{Int}(0)
+
 """`(outputs, elements)` added into forcing records so far (see [`FORCING_WORK`](@ref))."""
 forcing_work() = (FORCING_WORK.outputs[], FORCING_WORK.elements[])
 
@@ -212,6 +218,121 @@ reverse passes made ([`complete_records!`](@ref)), and the records they
 compared with the pass's time.
 """
 forcing_completion_work() = (FORCING_WORK.completions[], FORCING_WORK.checks[])
+
+"""
+    ShardShare
+
+What one shard of a leaf adds to the gradients of gridded parameters and of
+forcing (spec/partitioning.md §11): the elements the shard contributes to, of the
+parameter vector (`fields`) and per forcing parameter and record anchor
+(`records`). Shards run on any task, so each keeps its own, and
+[`merge_share!`](@ref) adds them in shard order. `slots` is a call's parameters: the number of records, and where
+the epoch's records are in `records`; zeros for one the gradient does not want.
+"""
+mutable struct ShardShare
+    A::Union{Nothing, ForcingAdjoint}
+    fields::Dict{Int, Float64}
+    records::Vector{Tuple{String, Float64, Dict{Int, Float64}}}
+    slots::Vector{NTuple{3, Int}}
+end
+ShardShare() = ShardShare(nothing, Dict{Int, Float64}(), Tuple{String, Float64, Dict{Int, Float64}}[], NTuple{3, Int}[])
+
+# The share of the shard whose adjoint this task takes, if any.
+const SHARD_SHARE_KEY = :esi_shard_share
+shard_share() = get(task_local_storage(), SHARD_SHARE_KEY, nothing)::Union{Nothing, ShardShare}
+
+"""Where the share keeps the record of parameter `n` with anchor `a`."""
+function share_record!(s::ShardShare, n::String, a::Float64)
+    for (i, (m, b, _)) in enumerate(s.records)
+        m == n && b == a && return i
+    end
+    push!(s.records, (n, a, Dict{Int, Float64}()))
+    return length(s.records)
+end
+
+_add_share!(s::ShardShare, i::Int, e::Int, v::Float64) = _add_share!(s.records[i][3], e, v)
+function _add_share!(acc::Dict{Int, Float64}, e::Int, v::Float64)
+    iszero(v) && return nothing
+    acc[e] = get(acc, e, 0.0) + v
+    return nothing
+end
+
+"""
+    add_contributions!(product, A, outputs, t)
+
+Adds a lane product's contributions to the task's [`ShardShare`](@ref):
+`outputs` lists its parameters and whether each has two records, and `product(add)`
+hands `add(f, e, v)` each contribution `v` to element `e` (from 0) of the buffer
+of output `f` of a call at `t` (spec/operator-interface.md §8.4.6).
+"""
+function add_contributions!(product, A::ForcingAdjoint, outputs, t)
+    s = shard_share()::ShardShare
+    s.A = A
+    empty!(s.slots)
+    ks, kt = forcing_key(A.F, t)
+    for (n, two) in outputs
+        if insorted(n, A.names)
+            ts = A.anchors[(n, two ? kt : ks)]
+            push!(s.slots, (length(ts), share_record!(s, n, ts[1]), share_record!(s, n, ts[end])))
+        else
+            push!(s.slots, (0, 0, 0))
+        end
+    end
+    scale = forcing_scale()
+    count = Ref(0)
+    product() do f, e, v
+        R, first, second = s.slots[f]
+        R == 0 && return nothing
+        count[] += 1
+        _add_share!(s, e % R == 0 ? first : second, e ÷ R + 1, scale * v)
+    end
+    Threads.atomic_add!(FORCING_WORK.outputs, length(s.slots))
+    Threads.atomic_add!(FORCING_WORK.elements, count[])
+    return nothing
+end
+
+"""The number of scalar parameters, which come before the array parameters' elements in `p`."""
+scalar_parameters(pnames) = something(findlast(n -> !endswith(n, ']'), pnames), 0)
+
+"""
+    add_totals!(f, out)
+
+Adds parameter totals: `f(add)` hands `add(q, v)` each contribution `v` to
+parameter `q`. In a shard's adjoint `out` holds the scalar parameters only, and
+the array parameters' elements go to the task's [`ShardShare`](@ref), times the
+factor the step gives the call.
+"""
+function add_totals!(f, out)
+    s, scale = shard_share(), forcing_scale()
+    f() do q, v
+        if q <= length(out)
+            out[q] += v
+        else
+            _add_share!((s::ShardShare).fields, q, scale * v)
+        end
+        return nothing
+    end
+    return out
+end
+
+"""Adds a shard's contributions to the parameter gradient `p̄` and the forcing gradient's records."""
+function merge_share!(s::ShardShare, p̄)
+    Threads.atomic_add!(SHARD_ELEMENTS, length(s.fields))
+    for (q, v) in s.fields
+        p̄[q] += v
+    end
+    A = s.A
+    A === nothing && return nothing
+    lock(A.lock) do
+        for (n, a, values) in s.records
+            acc = get!(() -> zeros(record_length(A.F, n)), A.acc[n], a)
+            for (e, v) in values
+                acc[e] += v
+            end
+        end
+    end
+    return nothing
+end
 
 """
 Adds the slot cotangent of parameter `n` of a call at `t`, its `len`
@@ -230,6 +351,15 @@ function accumulate_forcing!(A::ForcingAdjoint, n::String, t, du, perm, off::Int
     k = R == 2 ? kt : ks
     ts = A.anchors[(n, k)]
     m = record_length(F, n)
+    s = shard_share()
+    if s !== nothing
+        s.A = A
+        for l in 0:(len - 1)
+            e = bx === nothing ? l : box_element(bx, l)
+            _add_share!(s, share_record!(s, n, ts[e % R + 1]), e ÷ R + 1, scale * du[perm[off + l + 1]])
+        end
+        return nothing
+    end
     lock(A.lock)
     try
         accs = A.acc[n]
