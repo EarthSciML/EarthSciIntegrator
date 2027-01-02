@@ -31,12 +31,12 @@ pub const SWITCH: &str = "/passes/solve_invariants";
 /// them.
 pub const READERS: [&str; 2] = ["residual", "frozen_residual"];
 
-/// Whether the pass runs for this run config: the switch is `true`,
+/// Whether the pass runs for this run config: the switch is not `false`,
 /// and the run config has no `adjoint` (a solve's adjoint differentiates
 /// its residual with respect to the states it holds, through the
 /// observeds that read them).
 pub fn enabled(run_config: &Value) -> bool {
-    run_config.pointer(SWITCH) == Some(&Value::Bool(true)) && run_config.get("adjoint").is_none()
+    run_config.pointer(SWITCH) != Some(&Value::Bool(false)) && run_config.get("adjoint").is_none()
 }
 
 /// A solved operator (§6.13): the parameters its solves' `scale_param`

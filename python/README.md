@@ -19,7 +19,7 @@ derived, never from JAX. A plan without output streams does not keep the `adjoin
 
 A `coupled` node without algebraic operators is a leaf. One with them integrates an index-1 system, and solves for
 its unknowns at the start of each of its invocations. No `coupled` node takes `frozen` operators yet, and one with
-algebraic operators needs `step.dt` or `step.limits`, and no `ptc.step_limit` in `initialize`. It has no gradient if a
+algebraic operators needs `step.dt` or `step.limits`. It has no gradient if a
 parameter is bound to a step size with `bind_dt`, or if `initialize` recovers with `scale_param`. With a Rosenbrock
 method the gradient also needs second derivatives of the residual, which a plan does not hold: such a plan has no
 gradient by parameters, and one by the initial state only if the residual is linear.
@@ -36,6 +36,12 @@ Julia and Rust runtimes refuse them, and have `gmres` in `solve` nodes alone. Re
 `column_bjacobi` and `asm_lu`, the solvers `bicgstab` and `matrix_free`, `gmres` and factors in f32 in a
 `coupled` node, `refine` with factors in f64, factors in f32 with a solver other than `block_lu` or with a classical
 Rosenbrock method, such as Rodas4, and every other precision.
+
+The weighted norms of error control, the sums over cells of an integrated functional, and the dot products, norms and
+matrix products of `gmres`, in leaves and in `solve` nodes, are summed as balanced trees: adjacent terms are added in
+pairs, a last one without a partner is kept, and the sums are added in the same way. The order depends only on the
+number of terms (`spec/device.md` §6.1). It is not the order of the Julia and Rust runtimes, whose results agree at a
+tolerance.
 
 A `subcycle` with `tolerance.locate` ends its substeps where the regimes that it names switch, and `ForwardRun.locations`
 counts what that took. Refused by name are its replay, as in the Julia and Rust runtimes, its gradient, `group` and

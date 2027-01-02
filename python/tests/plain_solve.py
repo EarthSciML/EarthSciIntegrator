@@ -52,17 +52,27 @@ class Equations:
         r = np.where(z + g <= self.lower, below, np.where(z + g >= self.upper, above, -g))
         return np.where(np.isnan(g), np.inf, r)
 
-    def solve(self, matrix, held, b, on):
-        """Solve the blocks `on`. The rows of the held unknowns are the identity's."""
+    def solve(self, matrix, held, b, on, yields=None):
+        """Solve the blocks `on`. The rows of the held unknowns are the identity's.
+
+        A singular block of finite entries that `yields` takes the step zero, or the whole system
+        does if there is but one entry in `yields`.
+        """
         matrix = np.where(held[:, None], np.eye(self.size), matrix)
         s = np.zeros(self.size)
         self.counts["factorizations"] += 1
-        for block, active in zip(self.blocks, on, strict=True):
+        for k, (block, active) in enumerate(zip(self.blocks, on, strict=True)):
             if active:
+                own = matrix[np.ix_(block, block)]
                 try:
-                    s[block] = np.linalg.solve(matrix[np.ix_(block, block)], b[block])
+                    s[block] = np.linalg.solve(own, b[block])
                 except np.linalg.LinAlgError:
-                    raise Failed from None
+                    if yields is None or not np.all(np.isfinite(own)):
+                        raise Failed from None
+                    if not yields[k if len(yields) > 1 else 0]:
+                        raise Failed from None
+                    if len(yields) == 1:
+                        return np.zeros(self.size)
         if not np.all(np.isfinite(s)):
             raise Failed
         return s
@@ -143,8 +153,12 @@ class Change:
         return self.norm(new - old) <= self.tolerance * self.norm(new)
 
 
-def newton(*, backtracking=False, chord=False, omega=1.0, jacobian=None):
-    """Return the step of Newton's method, or of `picard` with the `jacobian` it freezes."""
+def newton(*, backtracking=False, chord=False, omega=1.0, jacobian=None, start=None, formed=None):
+    """Return the step of Newton's method, or of `picard` with the `jacobian` it freezes.
+
+    With `chord` the Jacobian is kept from one iteration to the next. `start` has the rows that
+    blocks start with, by the number of the block, and `formed` is given those that they form.
+    """
     kept = {}
 
     def step(e, state):
@@ -153,7 +167,13 @@ def newton(*, backtracking=False, chord=False, omega=1.0, jacobian=None):
         moving = np.zeros(size, bool)
         for block, active in zip(state["stops"], on, strict=True):
             moving[block] = active
+        if start and "J" not in kept:
+            kept["J"] = np.zeros((size, size))
+            for b, rows in start.items():
+                kept["J"][state["stops"][b]] = rows
+            kept["renew"] = [b not in start for b in range(len(on))]
         renew = kept.get("renew", [True] * len(on))
+        renew = [new and active for new, active in zip(renew, on, strict=True)]
         if jacobian is not None:
             kept["J"] = jacobian(z, state)
             e.counts["jacobians"] += 1
@@ -165,6 +185,9 @@ def newton(*, backtracking=False, chord=False, omega=1.0, jacobian=None):
             for block, new in zip(state["stops"], renew, strict=True):
                 rows[block] = new or not chord
             kept["J"] = np.where(rows[:, None], made, old)
+            for b, (block, new) in enumerate(zip(state["stops"], renew, strict=True)):
+                if new and formed is not None:
+                    formed[b] = made[block]
         scaled = e.scale * g
         held = (z + scaled <= e.lower) | (z + scaled >= e.upper)
         r = e.r(z, scaled)
@@ -267,7 +290,7 @@ def search(e, state, moved, s, held, moving):
     return at, e.g(at), lengths
 
 
-def pseudo_time(*, dt0, growth=2.0, dt_min=0.0, omega=1.0):
+def pseudo_time(*, dt0=1e-3, growth=2.0, dt_min=0.0, omega=1.0, step_limit=None):
     """Return the step of pseudo-transient continuation."""
     kept = {}
 
@@ -282,6 +305,17 @@ def pseudo_time(*, dt0, growth=2.0, dt_min=0.0, omega=1.0):
         shift = np.zeros(e.size)
         for b, group in enumerate(groups):
             shift[group] = 1.0 / delta[b]
+        if step_limit is not None:
+            share = kept.setdefault("share", np.full(len(groups), step_limit))
+            width = e.upper - e.lower
+            width = np.where(width > 0, width, np.inf)
+            sigma = np.zeros(len(groups))
+            for b, group in enumerate(groups):
+                for i in group:
+                    if moving[i] and not held[i]:
+                        sigma[b] = max(sigma[b], abs(scaled[i]) / (share[b] * width[i]))
+                if sigma[b] > 0:
+                    shift[group] = sigma[b]
         jacobian = np.asarray(e.jacobian(z), float)
         e.counts["jacobians"] += 1
         linear_on = [bool(np.any(moving[block])) for block in e.blocks]
@@ -290,10 +324,21 @@ def pseudo_time(*, dt0, growth=2.0, dt_min=0.0, omega=1.0):
             held,
             np.where(held, 0.0, scaled),
             linear_on,
+            **({} if step_limit is None else {"yields": sigma > 0}),
         )
         s = np.where(held, 0.0, s)
+        if step_limit is not None:
+            for b, group in enumerate(groups):
+                if sigma[b] > 0 and np.sum(s[group] * g[group]) <= 0:
+                    s[group] = np.where(held[group], 0.0, scaled[group] / sigma[b])
+                longest = np.max(np.abs(s[group]) / (share[b] * width[group]))
+                s[group] /= max(1.0, longest)
         new = np.where(moving, mid(e.lower, z + omega * s, e.upper), z)
         g_new = np.where(moving, e.g(new), g)
+        if step_limit is not None:
+            for b, group in enumerate(groups):
+                if np.sum((new - z)[group] * g_new[group]) < 0:
+                    share[b] /= 2
         old_r, new_r = np.abs(e.r(z, scaled)), np.abs(e.r(new, e.scale * g_new))
         for b, group in enumerate(groups):
             if not np.any(moving[group]):

@@ -471,7 +471,9 @@ fn a_plan_whose_handed_and_documents_disagree_is_refused() {
 /// while that span is open. With `relax.group`, cell 3 stops early and
 /// cell 2 snaps at the cells still taking passes (D190). So it does where
 /// its passes are made at the solve's cells alone, and where they are made in
-/// shared calls with a lane per cell.
+/// shared calls with a lane per cell. By default the solve's own `q` is in its
+/// operator's invariant document (spec/plan.md §6.13), which the residual reads; without that
+/// pass the residual defines it.
 #[test]
 fn a_relaxation_at_cells_never_reads_handed_values() {
     let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -515,7 +517,11 @@ fn a_relaxation_at_cells_never_reads_handed_values() {
     let mut solve = rc0["schedule"].clone();
     solve["method"]["relax"]["group"] = json!(["cell"]);
     let leaf = |op: &str| json!({"leaf": op, "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}});
-    let rc = |on: bool| {
+    let rc = |on: bool, invariants: bool| {
+        let mut passes = json!({"handed_observeds": on});
+        if !invariants {
+            passes["solve_invariants"] = json!(false);
+        }
         json!({
             "esm_integrator": "0.1.0",
             "model": "model.esm",
@@ -527,87 +533,102 @@ fn a_relaxation_at_cells_never_reads_handed_values() {
             },
             "step": {"dt": 1},
             "schedule": {"sequence": [leaf("dx"), leaf("dy"), solve.clone(), leaf("dc")]},
-            "passes": {"handed_observeds": on}
+            "passes": passes
         })
     };
-    let plans: Vec<PathBuf> = [true, false]
-        .iter()
-        .map(|&on| {
-            let dir = tmp(&format!("relax_cells_{on}"));
-            std::fs::write(dir.join("model.esm"), serde_json::to_vec(&m).unwrap()).unwrap();
-            std::fs::write(
-                dir.join("case.run.json"),
-                serde_json::to_vec(&rc(on)).unwrap(),
-            )
-            .unwrap();
-            plan(
-                &dir.join("case.run.json"),
-                &Options::default(),
-                &AstDiffBands,
-            )
-            .and_then(|p| p.write(&dir.join("plan")))
-            .unwrap_or_else(|e| panic!("plan: {e}"));
-            dir.join("plan")
-        })
-        .collect();
-    let p = plan_json(&plans[0]);
-    assert_eq!(p["operators"]["salt"]["frozen_gives_residual"], json!(true));
-    let [span] = p["handed"]
-        .as_array()
-        .expect("the leaves share q")
-        .as_slice()
-    else {
-        panic!("expected one handed span: {}", p["handed"]);
-    };
-    // The solve is child 2, between the first and last readers.
-    assert_eq!(span["node"], "root");
-    assert_eq!(span["from"], 0);
-    assert_eq!(span["to"], 3);
-    assert_eq!(
-        span["readers"],
-        json!({
-            "derived/dx.rhs.esm": {"Salt.q": "Salt.q"},
-            "derived/dy.rhs.esm": {"Salt.q": "Salt.q"},
-            "derived/dc.rhs.esm": {"Salt.q": "Salt.q"},
-        })
-    );
-    let residual: Value =
-        serde_json::from_slice(&std::fs::read(plans[0].join("derived/salt.residual.esm")).unwrap())
-            .unwrap();
-    assert!(
-        residual["models"]["Salt"]["equations"]
-            .as_array()
-            .unwrap()
+    let [by_default, without] = [true, false].map(|invariants| {
+        let plans: Vec<PathBuf> = [true, false]
             .iter()
-            .any(|e| e["lhs"] == "Salt.q"),
-        "{residual}"
-    );
-    let [(a, ua), (_, shared)] =
-        [(NodeRounds::Off, "cells"), (NodeRounds::Direct, "lanes")].map(|(rounds, at)| {
-            let was_enabled = profile::enabled();
-            profile::reset();
-            profile::set_enabled(true);
-            let (a, ua) = outputs_by(&plans[0], rounds);
-            profile::set_enabled(was_enabled);
-            let report = profile::report();
-            assert!(
-                report["documents"].as_array().unwrap().iter().any(|d| {
-                    d["document"] == "salt.frozen_residual"
-                        && d["at"] == at
-                        && d["evaluations"].as_u64().unwrap() > 0
-                }),
-                "{at}: {report:#}"
-            );
-            let (b, ub) = outputs_by(&plans[1], rounds);
-            assert_eq!(a, b, "{at}");
-            assert_eq!(ua, ub, "{at}");
-            (a, ua)
-        });
-    assert_eq!(ua, shared);
-    // Cell 2 snapped to its lower bound.
-    let lp = load_plan::<f64>(&plans[0]).unwrap();
-    let e = lp.problem.algebraic["salt"].dofs[1];
-    assert_eq!(a.last().unwrap().1[e], 0.0);
+            .map(|&on| {
+                let dir = tmp(&format!("relax_cells_{on}_{invariants}"));
+                std::fs::write(dir.join("model.esm"), serde_json::to_vec(&m).unwrap()).unwrap();
+                std::fs::write(
+                    dir.join("case.run.json"),
+                    serde_json::to_vec(&rc(on, invariants)).unwrap(),
+                )
+                .unwrap();
+                plan(
+                    &dir.join("case.run.json"),
+                    &Options::default(),
+                    &AstDiffBands,
+                )
+                .and_then(|p| p.write(&dir.join("plan")))
+                .unwrap_or_else(|e| panic!("plan: {e}"));
+                dir.join("plan")
+            })
+            .collect();
+        let p = plan_json(&plans[0]);
+        assert_eq!(p["operators"]["salt"]["frozen_gives_residual"], json!(true));
+        let [span] = p["handed"]
+            .as_array()
+            .expect("the leaves share q")
+            .as_slice()
+        else {
+            panic!("expected one handed span: {}", p["handed"]);
+        };
+        // The solve is child 2, between the first and last readers.
+        assert_eq!(span["node"], "root");
+        assert_eq!(span["from"], 0);
+        assert_eq!(span["to"], 3);
+        assert_eq!(
+            span["readers"],
+            json!({
+                "derived/dx.rhs.esm": {"Salt.q": "Salt.q"},
+                "derived/dy.rhs.esm": {"Salt.q": "Salt.q"},
+                "derived/dc.rhs.esm": {"Salt.q": "Salt.q"},
+            })
+        );
+        let equations = |document: &str| -> Vec<Value> {
+            let path = plans[0].join("derived").join(document);
+            let document: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            document["models"]["Salt"]["equations"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let residual = equations("salt.residual.esm");
+        let defines = |eqs: &[Value]| eqs.iter().any(|e| e["lhs"] == "Salt.q");
+        if invariants {
+            // The residual reads it as a state that its invariant document fills.
+            let read = p["operators"]["salt"]["invariant"].as_array().unwrap();
+            assert!(read.contains(&json!("Salt.q")), "{read:?}");
+            assert!(defines(&equations("salt.invariant.esm")));
+            assert!(!defines(&residual), "{residual:?}");
+            let held = json!({"op": "D", "args": ["Salt.q"], "wrt": "t"});
+            assert!(residual.iter().any(|e| e["lhs"] == held), "{residual:?}");
+        } else {
+            assert!(p["operators"]["salt"].get("invariant").is_none());
+            assert!(defines(&residual), "{residual:?}");
+        }
+        let [(a, ua), (_, shared)] = [(NodeRounds::Off, "cells"), (NodeRounds::Direct, "lanes")]
+            .map(|(rounds, at)| {
+                let was_enabled = profile::enabled();
+                profile::reset();
+                profile::set_enabled(true);
+                let (a, ua) = outputs_by(&plans[0], rounds);
+                profile::set_enabled(was_enabled);
+                let report = profile::report();
+                assert!(
+                    report["documents"].as_array().unwrap().iter().any(|d| {
+                        d["document"] == "salt.frozen_residual"
+                            && d["at"] == at
+                            && d["evaluations"].as_u64().unwrap() > 0
+                    }),
+                    "{at}: {report:#}"
+                );
+                let (b, ub) = outputs_by(&plans[1], rounds);
+                assert_eq!(a, b, "{at}");
+                assert_eq!(ua, ub, "{at}");
+                (a, ua)
+            });
+        assert_eq!(ua, shared);
+        // Cell 2 snapped to its lower bound.
+        let lp = load_plan::<f64>(&plans[0]).unwrap();
+        let e = lp.problem.algebraic["salt"].dofs[1];
+        assert_eq!(a.last().unwrap().1[e], 0.0);
+        (a, ua)
+    });
+    assert_eq!(by_default, without);
 }
 
 fn copy_dir(from: &Path, to: &Path) {
