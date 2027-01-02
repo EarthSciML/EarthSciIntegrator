@@ -911,7 +911,7 @@ impl Program {
             &|| default_providers(info),
             false,
         )
-        .is_ok_and(|(prog, _)| prog.cell_program(sets, 1).is_some())
+        .is_ok_and(|(prog, _)| prog.cell_program(sets, 1).is_ok())
     }
 
     /// `providers` makes the data providers, once per build EarthSciAST
@@ -1199,25 +1199,25 @@ impl Program {
     }
 
     /// Compiles an evaluation at cells when supported by EarthSciAST and by
-    /// this document. Otherwise the caller evaluates the whole document.
-    pub fn cell_program(&self, sets: &[String], capacity: usize) -> Option<CellProgram> {
+    /// this document. Otherwise the caller evaluates the whole document, and
+    /// the error says why: EarthSciAST's refusal, or a repeated axis.
+    pub fn cell_program(&self, sets: &[String], capacity: usize) -> Result<CellProgram, String> {
         // EarthSciAST's gather and scatter store only one stride per cell
         // set. A repeated axis would address the wrong element.
         let layout = self.prog.layout();
-        if layout.u.iter().chain(&layout.aux).any(|block| {
-            sets.iter().any(|set| {
-                block
-                    .sets
-                    .iter()
-                    .filter(|axis| *axis == set)
-                    .nth(1)
-                    .is_some()
-            })
+        let mut blocks = layout.u.iter().chain(&layout.aux);
+        if let Some(block) = blocks.find(|block| {
+            let times = |set| block.sets.iter().filter(|axis| *axis == set).count();
+            sets.iter().any(|set| times(set) > 1)
         }) {
-            return None;
+            return Err(format!(
+                "the state {} carries one of the sets more than once",
+                block.name
+            ));
         }
-        let compiled = Arc::new(self.prog.cell_program(sets, capacity).ok()?);
-        Some(CellProgram {
+        let compiled = self.prog.cell_program(sets, capacity);
+        let compiled = Arc::new(compiled.map_err(|e| e.to_string())?);
+        Ok(CellProgram {
             compiled,
             reads: Arc::new(CellReads {
                 sets: sets.to_vec(),

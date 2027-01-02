@@ -715,7 +715,8 @@ fn newton_shift_solves_a_degenerate_triple() {
 /// solution beyond the tolerance.
 #[test]
 fn newton_shift_keeps_the_solution() {
-    let (plain, lp) = run_case("adjoint_box", "newton");
+    let (plain, lp) =
+        run_variant("adjoint_box", "newton", "adjoint_box_no_shift", |_, _| {}).unwrap();
     let (shifted, lq) = run_variant("adjoint_box", "newton", "adjoint_box_shift", |_, cfg| {
         cfg["schedule"]["method"]["newton"] = json!({"shift": 1.0});
     })
@@ -2073,7 +2074,8 @@ fn relax_evaluates_one_document_per_pass() {
 
 #[test]
 fn relax_recovers_from_combined_residual_faults() {
-    let (reference, dofs) = run_case("box_relax_last", "last");
+    let (reference, dofs) =
+        run_variant("box_relax_last", "last", "relax_fault_reference", |_, _| {}).unwrap();
     for (name, grouped, index, recover) in [
         ("bounds", false, json!("class"), true),
         (
@@ -2293,6 +2295,30 @@ fn section_blocks_converge_on_their_own() {
             "{case}"
         );
     }
+}
+
+#[test]
+fn block_probe_is_not_a_group_evaluation() {
+    let config = variant_config("section_blocks", "newton_block", "block_probe", |_, _| {});
+    let dir = config.with_file_name("plan");
+    plan(&config, &Options::default(), &AstDiffBands)
+        .unwrap()
+        .write(&dir)
+        .unwrap();
+    // Keep the section blocks, but spell the section index equivalently
+    // in a form the cell compiler cannot prove is local.
+    let path = dir.join("derived/phase.residual.esm");
+    let doc = std::fs::read_to_string(&path).unwrap();
+    let doc = doc.replace(
+        r#"["Phase.w","_r1","_r2"]"#,
+        r#"["Phase.w","_r1",{"op":"max","args":[1,"_r2"]}]"#,
+    );
+    std::fs::write(path, doc).unwrap();
+    let lp = load_plan::<f64>(&dir).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    let info = &spec.schedule.solves[0].info;
+    assert!(!info.block_cells.as_ref().unwrap().evaluable);
+    assert!(lp.passes.whole_in_groups().is_empty());
 }
 
 #[test]

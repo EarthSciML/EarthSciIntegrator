@@ -231,7 +231,7 @@ A device stepper reports the run profile of [`profile.md`](profile.md):
 
 The device is a run-time option of the runtime's API and command line, like the thread count, never a run-config or plan key (D300). So are the capacities of §3.2, the reference-order configuration where a runtime offers it (§6.3), and the choice between loops and unrolling. All of these can change a result's last bits, and on a CPU device so can the thread count, as the compiler of a plan's documents does (D237).
 
-The runtime's output says which device a result was computed on, and in which configuration where it offers more than one, as it does for a measuring run (spec/operator-interface.md §8.1).
+The runtime's output says which device a result was computed on, and in which configuration where it offers more than one, as it does for a measuring run (spec/operator-interface.md §8.1). In a conformance result file the field `device_stepper` says so (spec/toy-problems.md §3).
 
 ## 15. Reproducibility and agreement
 
@@ -247,6 +247,7 @@ The runtime's output says which device a result was computed on, and in which co
 - For `replay` and `invariance` where the table permits tolerance, compare every accepted state and the end state for replay, and every output state for invariance. For each scalar component (including its cell index), let $M$ be its largest absolute value over the compared times in either run. Require finite values and $|x-y| \le r M$ at each time, including exact agreement when $M=0$. Unless the check specifies otherwise, use $r=10^{-9}$ for binary64 and $10^{-5}$ for lower precision.
 - Output times, unit identities, return codes and any failing node, unit and check must match exactly. Replay must follow the recorded sequence and decisions exactly (§9), with rejected counts taken from the tape. Invariance requires exact accepted and rejected counts per unit unless that unit's adaptive attempt sequence differs (number, time, size or acceptance). For such a difference compare output states with the check's `rtol_steps_differ`, defaulting to $r=10^{-4}$, and report both counts. A changed count alone without evidence of changed attempts does not qualify. Other checks retain their own criteria, including spec/partitioning.md §9.5's truth run.
 - The optional configuration of §6.3 adds no requirement.
+- A comparison of result files MAY read `device_stepper` (spec/toy-problems.md §3) to choose among the tolerances written for it. Nothing else depends on the field. Equal fields do not promise equal bits, since the field does not hold the thread count, the capacities or the choice between loops and unrolling (§14.2). A configuration name the comparison does not know changes no tolerance.
 
 ## 16. Validation
 
@@ -292,6 +293,7 @@ These are choices this chapter permits, not deviations:
 
 - **Host replay.** A call with a fault is replayed on the host stepper from the state it started from, reported and counted (§8.4). The retry without equilibration and the pivoted fallback are taken there rather than in the program.
 - **Bitwise agreement with the host.** The lowered step keeps the host's order, and agrees with it bit for bit when contraction is off, which the process sets with the compiler's own flag (`XLA_FLAGS=--xla_cpu_max_isa=AVX`) (§6.3).
+- **The result file's `device_stepper`.** Rust's conformance runs use the host stepper and write no such field. A result file written from an `xla_step` run MAY have it, with `configuration` `reference_order` when contraction is off (spec/toy-problems.md §3).
 - **A step capacity.** One call takes at most a fixed number of steps (`ESI_XLA_STEP_KMAX`, default 4096), so a long run between two observed times takes several calls (§3.3).
 - **Refused constructs.** Adaptive and implicit leaves outside a `split_explicit` node's linearized θ-steps, `solve` nodes, subcycles, `every`, `bind_dt` and frozen operators on a leaf, `cell` and `shard` scope, step limits, switching surfaces, integrands, time-varying forcing, the tape and its history, the adjoint, restart files, precisions other than f64, a document's fault scan, and the `split_explicit` options D203 lists. There is therefore no error norm, lane pool, record buffer or restart to compare with §6.1, §7, §9 and §12.
 
