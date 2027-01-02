@@ -4327,7 +4327,7 @@ impl std::ops::Deref for ScopedEntries<'_> {
     type Target = [JacobianEntry];
     fn deref(&self) -> &[JacobianEntry] {
         match self {
-            Self::Cell(index, pos) => &index.cells[pos],
+            Self::Cell(index, pos) => index.cells.get(pos).map_or(&[], Vec::as_slice),
             Self::Cells(entries) => entries,
         }
     }
@@ -4964,9 +4964,7 @@ impl PlannedOperator {
         }?;
         if cells.len() == index.extents.len() {
             let pos = cell_position(&index, cells)?;
-            if index.cells.contains_key(&pos) {
-                return Some(ScopedEntries::Cell(index, pos));
-            }
+            return Some(ScopedEntries::Cell(index, pos));
         }
         entries_at_cells(all, &index, cells).map(ScopedEntries::Cells)
     }
@@ -10808,19 +10806,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         t: f64,
         points: &[(usize, usize, usize)],
     ) -> Result<crate::algebraic::Entries, String> {
-        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
-        let held_dofs: HashMap<_, _> = held
-            .elements
-            .iter()
-            .zip(&self.fdofs)
-            .zip(frozen)
-            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
-            .collect();
-        let read = |j| match self.fromf[j] {
-            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
-            i => x(i),
-        };
-        jac.eval_by(read, self.nf, &self.scratch, p, t, |du| {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| {
             let mut a = crate::algebraic::Entries::new();
             for &(s, r, c) in points {
                 *a.entry((r, c)).or_insert(0.0) += du[s];
@@ -10841,6 +10827,85 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<crate::algebraic::Entries, String> {
+        self.eval_jacobian_at(x, frozen, p, t, |du| {
+            let mut a = crate::algebraic::Entries::new();
+            for &(s, r, c) in &self.points {
+                *a.entry((r, c)).or_insert(0.0) += du[s];
+            }
+            a
+        })
+    }
+
+    fn jacobian_into(
+        &self,
+        at: crate::algebraic::FrozenJacobian<'_>,
+        p: &[f64],
+        t: f64,
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        use crate::algebraic::FrozenJacobian;
+        let FrozenJacobian::Full(x, frozen) = at else {
+            return Err("the frozen Jacobian has no evaluation at the group's elements".into());
+        };
+        let values;
+        let o = match frozen {
+            Some(o) => o,
+            None => {
+                values = self.values(x, p, t)?;
+                &values
+            }
+        };
+        self.eval_jacobian_at(x, o, p, t, |du| out.points(&self.points, du))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn jacobian_selected_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        points: &[(usize, usize, usize)],
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| out.points(points, du))
+    }
+}
+
+impl PlannedFrozen {
+    fn eval_jacobian_selected<R>(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
+        let held_dofs: HashMap<_, _> = held
+            .elements
+            .iter()
+            .zip(&self.fdofs)
+            .zip(frozen)
+            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
+            .collect();
+        let read = |j| match self.fromf[j] {
+            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
+            i => x(i),
+        };
+        jac.eval_by(read, self.nf, &self.scratch, p, t, emit)
+    }
+
+    fn eval_jacobian_at<R>(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
         let mut uf = self.state(x);
         for (ds, v) in self.fdofs.iter().zip(frozen.iter().cloned()) {
@@ -10848,13 +10913,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
                 uf[d] = y;
             }
         }
-        jac.eval(&uf, p, t, |du| {
-            let mut a = crate::algebraic::Entries::new();
-            for &(s, r, c) in &self.points {
-                *a.entry((r, c)).or_insert(0.0) += du[s];
-            }
-            a
-        })
+        jac.eval(&uf, p, t, emit)
     }
 }
 
@@ -12084,6 +12143,15 @@ mod tests {
 
     thread_local! {
         pub(super) static SCANNED_SCOPED_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn single_cell_without_a_bucket_has_no_entries() {
+        let index = Arc::new(crate::operator::CellEntries {
+            extents: vec![2],
+            cells: HashMap::from([(0, vec![(0, 0, 0)])]),
+        });
+        assert!(ScopedEntries::Cell(index, 1).is_empty());
     }
 
     #[test]
