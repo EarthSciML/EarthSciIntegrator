@@ -350,6 +350,40 @@ fn a_definition_reading_another_cell_is_not_invariant_in_a_group() {
     assert_eq!(grouped[0].1.outputs, grouped[1].1.outputs);
 }
 
+/// A read of another cell counts also through a second observed's
+/// definition: `q` reads `x` at the first cell through `r`, and `s` reads it
+/// itself beside `p`, which reads its own cell. Without the group the solve
+/// holds `q` and `s`. In it neither may be held, and the residual that still
+/// reads another cell has no program at cells, so `p` is not held either.
+/// All give the plan's bits without the pass.
+#[test]
+fn a_definition_reading_another_cell_through_a_second_is_not_invariant_in_a_group() {
+    let mut m = model();
+    let first = json!({"op": "index", "args": ["x", 1]});
+    let b = &mut m["models"]["Box"];
+    for name in ["p", "r"] {
+        b["variables"][name] = json!({"type": "unknown", "shape": ["k"]});
+    }
+    b["equations"][1]["rhs"] = faq(json!({"op": "+", "args": ["c", ix("r")]}));
+    b["equations"][2]["rhs"] = faq(json!({"op": "*", "args": [first, ix("p")]}));
+    for (name, args) in [("p", json!(["c", ix("x")])), ("r", json!([first, ix("x")]))] {
+        let eq = json!({"lhs": name, "rhs": faq(json!({"op": "*", "args": args}))});
+        b["equations"].as_array_mut().unwrap().push(eq);
+    }
+    let method = json!({"newton": {}, "converged": {"residual": 1e-13}, "maxiter": 50});
+    let plain = both("below_plain", &m, &config(method.clone()));
+    assert_eq!(plain[0].0["invariant"], json!(["Box.q", "Box.s"]));
+    assert_eq!(plain[0].1.outputs, plain[1].1.outputs);
+    let mut cfg = config(method);
+    let solve = cfg["schedule"]["sequence"][1].take();
+    cfg["schedule"]["sequence"][1] = json!({
+        "subcycle": solve, "group": ["k"], "limits": [{"max": 0.25}]
+    });
+    let grouped = both("below_grouped", &m, &cfg);
+    assert!(grouped[0].0.get("invariant").is_none());
+    assert_eq!(grouped[0].1.outputs, grouped[1].1.outputs);
+}
+
 /// `toy_subcycle_groups` (spec/toy-problems.md), its residual reading an
 /// observed of its own cell (of a parameter and `t`: one that read a state
 /// would put the residual in that state's operator's selection), under
