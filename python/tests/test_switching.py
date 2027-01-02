@@ -600,10 +600,11 @@ def test_frozen_fault_at_initial_surface():
     context = build_context(spec)
     system = leaf_module.LeafSystem.of(spec.config.schedule, context)
     carry = initial_carry(context, spec.problem.u0, spec.problem.p, 0.0)
-    surfaces, equations = located(own, 1)
+    _, equations = located(own, 1)
+    surfaces = switching.Located(system.switching, jnp.ones(1), jnp.float64(4.0))
     u, t = jnp.ones(1), jnp.float64(0)
-    added = system.frozen(equations, u, t, surfaces.span, system.start.lasting(carry))
-    _, found = switching.Watcher(surfaces, equations).begin(u, t, added)
+    constants = system.constants(equations, u, t, surfaces.span, system.start.lasting(carry))
+    _, found = switching.Watcher(surfaces, equations).begin(u, t, constants)
     assert found.fault.check == 4
 
 
