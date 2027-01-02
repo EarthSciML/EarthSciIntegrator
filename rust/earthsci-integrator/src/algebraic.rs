@@ -3,6 +3,8 @@
 //! spec/run-config.md §4.3, §4.10; D95, D120–D122). The Julia
 //! implementation is `algebraic_runtime.jl`; this follows it.
 
+mod relax_batch;
+
 use crate::config::{increment_element, increment_range_at};
 use crate::operator::Operator;
 use crate::solve_lanes::{run_lanes, LaneRequests, LaneRun};
@@ -1914,6 +1916,7 @@ pub struct SolveEntries {
 
 /// Buffers a node's solves have let go of, which its next solves take: as
 /// many as were ever in use at once.
+#[derive(Debug)]
 struct Spare<B>(Mutex<Vec<B>>);
 
 impl<B> Default for Spare<B> {
@@ -5210,6 +5213,8 @@ struct RelaxSlots {
     /// Where the lanes' results hold the observeds read, by the places in
     /// the cells' columns they were found from ([`RelaxJob::new`]).
     read: OnceLock<(Arc<Vec<ColumnSlots>>, Arc<ReadSlots>)>,
+    /// Where the lanes of a batch hold them ([`relax_batch`]).
+    batch: OnceLock<Option<relax_batch::BatchCells>>,
 }
 
 impl RelaxSlots {
@@ -5266,6 +5271,7 @@ impl RelaxSlots {
                 cell_of: bl.cells.map(|c| c.cell_of().to_vec()).unwrap_or_default(),
                 n_cells: bl.cells.map_or(0, |c| c.n_cells()),
                 read: OnceLock::new(),
+                batch: OnceLock::new(),
             })
         };
         match entries {
@@ -5661,9 +5667,15 @@ pub(crate) struct RelaxJob {
     failed: bool,
     /// A shared call failed and none of its lanes alone.
     broken: Option<String>,
+    /// Its passes are made by [`run_lanes`], not in a batch.
+    alone: bool,
 }
 
 impl RelaxJob {
+    fn waits(&self) -> bool {
+        !self.failed && matches!(self.next, RelaxNext::Evaluate { .. })
+    }
+
     fn new(
         run: Lent<Box<RelaxRun>>,
         snapped: bool,
@@ -5687,6 +5699,7 @@ impl RelaxJob {
             frozen,
             failed: false,
             broken: None,
+            alone: false,
         }
     }
 
@@ -5730,7 +5743,7 @@ impl LaneRun for RelaxJob {
     }
 
     fn waits_for(&self) -> Option<usize> {
-        (!self.failed && matches!(self.next, RelaxNext::Evaluate { .. })).then_some(0)
+        self.waits().then_some(0)
     }
 
     /// The iterate at each of the cells still taking passes, or the snapped
@@ -5782,11 +5795,25 @@ impl LaneRun for RelaxJob {
 }
 
 /// Makes the passes of several lanes' `relax` attempts, each from the
-/// evaluation it stopped at to its end, in shared calls ([`run_lanes`]). The
-/// arithmetic of a pass is the same code as in one made alone ([`RelaxRun`]).
+/// evaluation it stopped at to its end, in shared calls: those whose cells
+/// hold one block each, all alike, over the calls' lanes ([`relax_batch`]),
+/// the others, and an attempt that meets a value that is not finite or a
+/// call that fails, one by one between the calls ([`run_lanes`]).
 pub(crate) fn relax_lanes(jobs: &mut [&mut RelaxJob], batch: Option<usize>) {
     crate::lanes::RELAX_KERNEL_SOLVES.fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
-    run_lanes(jobs, batch);
+    for first in 0..jobs.len() {
+        if jobs[first].waits() && !jobs[first].alone {
+            relax_batch::relax_batch(jobs, first, batch);
+        }
+    }
+    if !jobs.iter().any(|j| j.alone) {
+        return;
+    }
+    let mut jobs: Vec<&mut RelaxJob> = (jobs.iter_mut())
+        .filter(|j| j.alone)
+        .map(|j| &mut **j)
+        .collect();
+    run_lanes(&mut jobs, batch);
 }
 
 /// A solve's lower and upper bounds and scales, per unknown DOF.
@@ -7095,6 +7122,7 @@ mod relax_cell_tests {
                 of: of.clone(),
                 n_cells: BLOCKS.div_ceil(2),
                 read: OnceLock::new(),
+                batch: OnceLock::new(),
             };
             let mut run = RelaxRun {
                 k: 1,
