@@ -60,10 +60,17 @@ class Obstacle(IntEnum):
 
 
 def describe_obstacle(
-    obstacle: Obstacle, first: int, second: int, explain: Callable[[int], str]
+    obstacle: Obstacle,
+    first: int,
+    second: int,
+    explain: Callable[[int], str],
+    *,
+    for_adjoint: bool = False,
 ) -> str:
     """Return the construct that is refused, with its surfaces, for an `UnsupportedError`."""
     match obstacle:
+        case Obstacle.SLIDES if for_adjoint:
+            return f"the adjoint of a step sliding on the switching surface {explain(first)}"
         case Obstacle.SLIDES:
             return (
                 f"a sliding mode on the switching surface {explain(first)} with a Rosenbrock "
@@ -88,6 +95,14 @@ class Mode(NamedTuple):
     """int8[surfaces]: -1 where the switching function is negative, and 1 where it is positive."""
     sliding: jax.Array
     """bool[surfaces]: those that the trajectory slides along."""
+
+
+class KeptInMode(NamedTuple):
+    """What a step keeps for its adjoint, with the sides of the surfaces that it was taken on."""
+
+    made: Any
+    """`StepResult.kept`."""
+    side: jax.Array
 
 
 class Hindrance(NamedTuple):
@@ -139,7 +154,7 @@ class Switching:
     cells: int
     """Width of each independent site block, or one for serial decisions."""
     can_slide: bool
-    """Whether the leaf's method can integrate a sliding mode."""
+    """Whether the leaf's method can integrate a sliding mode, and an adjoint can be made of it."""
     buffers: frozenset[int]
     """The numbers of the forcing buffers that the switching functions read."""
     unset: StepConstants
@@ -183,7 +198,7 @@ class Switching:
             zero_side=zero_side,
             state_free=state_free,
             cells=cells,
-            can_slide=tableau(node.alg).family != "rosenbrock",
+            can_slide=tableau(node.alg).family != "rosenbrock" and not context.for_adjoint,
             buffers=frozenset(
                 number
                 for number in range(len(context.problem.forcing))

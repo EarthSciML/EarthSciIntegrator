@@ -676,7 +676,9 @@ def test_adjoint_output_requires_forcing_and_is_unsupported():
         build_run(problem(), config_of(ONE, adjoint=adjoint))
 
     adjoint["wrt"].append("forcing:*")
-    with pytest.raises(UnsupportedError, match="adjoint output"):
+    with pytest.raises(
+        UnsupportedError, match="adjoint output without the stores that a plan names"
+    ):
         build_run(problem(), config_of(ONE, adjoint=adjoint))
 
 

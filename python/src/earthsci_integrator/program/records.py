@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
-STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS, MASKS = range(6)
+STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS, STATES, MASKS = range(7)
 """The position of each buffer's count in `Records.fill`. The buffers of map decisions have
 the positions from `MASKS` on, and those of solutions follow them."""
 
@@ -102,15 +102,15 @@ class Kept(NamedTuple):
     """`StepResult.kept` of every row of each leaf's table, indexed by
     `BuildContext.table_numbers`. Every array has a leading axis of rows."""
     states: tuple[jax.Array, ...]
-    """[invocations, degrees of freedom]: the model state before each invocation of each map, or
-    after each initialization of a `coupled` node, indexed by `BuildContext.map_numbers`."""
+    """[invocations, degrees of freedom]: the model state before each invocation of each map or
+    `solve` node, or after each initialization of a `coupled` node, indexed by `BuildContext.map_numbers`."""
 
     def with_step(self, table: int, row: jax.Array, step: Any) -> "Kept":
         """Return this with what a step of a leaf keeps."""
         return self._replace(steps=_with_row(self.steps, table, row, step))
 
     def with_state(self, number: int, row: jax.Array, u: jax.Array) -> "Kept":
-        """Return this with the model state of an invocation of a map or an initialization."""
+        """Return this with the model state of an invocation of a node."""
         return self._replace(states=_with_row(self.states, number, row, u))
 
 
@@ -138,6 +138,9 @@ class Records(NamedTuple):
     never asks for more of them than there are slots."""
     samples: jax.Array
     """[slots, degrees of freedom]: the model state at output times inside a macro step."""
+    states: jax.Array
+    """[S, degrees of freedom]: the model state after each accepted step of each leaf, in
+    execution order. Without rows unless `BuildContext.keeps_states` holds."""
     fill: jax.Array
     """int32[MASKS + maps + solves]: the rows in use, indexed by `STEPS` and the constants
     beside it."""
@@ -162,6 +165,7 @@ def empty_records(
     masks: tuple[tuple[int, int], ...] = (),
     solutions: tuple[tuple[int, int, int], ...] = (),
     checkpoints: Any = (),
+    states: int = 0,
 ) -> Records:
     """Return empty buffers of the given lengths, any of which may be 0.
 
@@ -208,6 +212,7 @@ def empty_records(
         ),
         checkpoints=checkpoints,
         samples=jnp.zeros((samples, state_size), dtype),
+        states=jnp.zeros((states, state_size), dtype),
         fill=jnp.zeros(buffers, jnp.int32),
         needed=jnp.zeros(buffers, jnp.int32),
         full=jnp.bool_(False),
@@ -242,6 +247,12 @@ def append_clip(records: Records, leaf: int, step: jax.Array, clipped: jax.Array
     )
     clips = _write_row(records.clips, row, records.fill[CLIPS])
     return _appended(records._replace(clips=clips), CLIPS, states.shape[0])
+
+
+def append_state(records: Records, u: jax.Array) -> Records:
+    """Return `records` with the model state after an accepted step added."""
+    states = _set_row(records.states, records.fill[STATES], u)
+    return _appended(records._replace(states=states), STATES, states.shape[0])
 
 
 def append_interval(records: Records, row: IntervalRecords) -> Records:

@@ -7,7 +7,7 @@ import hashlib
 import json
 import tempfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 from pathlib import Path
@@ -63,8 +63,18 @@ def plan_data(files: "PlanFiles", options: DataOptions) -> dict[str, DataBuffer]
                 f"the plan says that the cadence of {name!r} is {entry['cadence']!r}, and its "
                 f"source {entry['source']!r} in the model has another"
             )
-        data[name] = _buffer(name, entry["source"], provider, origin, files.tspan, lock, cache)
+        made = _buffer(name, entry["source"], provider, origin, files.tspan, lock, cache)
+        data[name] = replace(made, units=_units(model, name))
     return data
+
+
+def _units(model: Mapping[str, Any], name: str) -> str:
+    """Return the units that a model gives a parameter, whose name begins with its component's."""
+    component, *inner, variable = name.split(".")
+    declared = model["models"].get(component, {})
+    for part in inner:
+        declared = declared.get("subsystems", {}).get(part, {})
+    return declared.get("variables", {}).get(variable, {}).get("units") or ""
 
 
 @dataclass(frozen=True, eq=False)
@@ -80,6 +90,26 @@ class _Records:
     def __call__(self, number: int) -> np.ndarray:
         with self.lock:
             return np.asarray(self.provider.refresh(self.instants[number]))
+
+    def times(self, zero: datetime, number: int) -> tuple[float, ...]:
+        """Return the times of the records that a value holds, in seconds from `zero`.
+
+        Of two, the second is the first again where the source has no record after it.
+        """
+        if self.provider.is_const:
+            return (-np.inf,)
+        # The provider of EarthSciAST does not tell the times of its records, and the one of
+        # EarthSciIO inside it does.
+        inner = self.provider._inner
+        temporal = inner.loader.temporal
+        record = temporal.record_anchor(self.instants[number])
+        records = [record]
+        if self.provider.records_per_sample == 2:
+            with self.lock:
+                sample = inner.refresh(self.instants[number])
+            first, second = sample.coords[temporal.time_dim].data.tolist()
+            records.append(record if first == second else temporal.next_record_anchor(record))
+        return tuple((each - zero).total_seconds() for each in records)
 
 
 def _buffer(
@@ -116,6 +146,7 @@ def _buffer(
         shape=first.shape,
         records_per_sample=provider.records_per_sample,
         source=f"source {source!r}",
+        read_record_times=lambda number: read.times(zero, number),
     )
 
 

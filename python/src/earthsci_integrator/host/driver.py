@@ -2,7 +2,7 @@
 
 import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
@@ -21,7 +21,7 @@ from ..clock import (
 )
 from ..errors import ConfigError, ForcingReadError, RunError, UnsupportedError
 from ..numerics import require_64_bit
-from ..operators.interface import Forcing
+from ..operators.interface import DocumentFault, Forcing
 from ..parts import cut_into_parts
 from ..plan import LoadedPlan
 from ..problem import Problem, RunSpec
@@ -36,6 +36,7 @@ from ..program.records import (
     MASKS,
     RECOVERIES,
     SAMPLES,
+    STATES,
     STEPS,
     ClipRecords,
     IntervalRecords,
@@ -44,7 +45,7 @@ from ..program.records import (
     SolutionRecords,
     StepRecords,
 )
-from ..program.segment import compile_segment
+from ..program.segment import compile_program, compile_segment
 from ..program.solve_node import describe_invalid
 from ..program.status import ReturnCode, Status
 from ..program.switching import Obstacle, describe_obstacle
@@ -70,11 +71,18 @@ _MOST_MACRO_STEPS = 1024
 """The macro steps one call takes at most, when `Capacities.macro_steps` does not say. It
 bounds the memory of the step tables. A call costs little beside so many macro steps."""
 
+_UNLIMITED = np.iinfo(np.int32).max
+"""The macro steps of a call that ends at its stop however many it takes."""
+
 _LEAST_STEP_RECORDS = 4096
 _STEP_RECORDS_PER_MACRO_STEP = 16
 """The step records one call keeps, when `Capacities.accepted_steps` does not say: the first
 number, or the second for each macro step if that is more. A buffer that fills up costs one
 more call, and only a macro step that needs more than the whole buffer a compilation."""
+
+_MOST_STATE_BYTES = 2**26
+"""The memory for the states after accepted steps that one call keeps, at first, in a run with
+`RunOptions.accepted_states`. There is always room for one."""
 
 _CLIP_RECORDS = 256
 """The steps that clip their state one call records, at first."""
@@ -158,6 +166,11 @@ class Stepper:
         self._segment = build_program(context)
         self._program: Program | None = None
 
+    def forget_data(self) -> None:
+        """Have the next run read its data anew."""
+        if self._program is not None:
+            self._program.forget_data()
+
     def work(self, first: int, last: int) -> Counts:
         """Return the work counted by the host for macro steps first through last - 1."""
         clock, context = self.clock, self.context
@@ -211,6 +224,9 @@ class Stepper:
             recoveries=_recoveries(clock, context, trajectory, start),
             integral=float(end.integrals[0]) if end.integrals.size else None,
             compilations=self._program.compilations - before,
+            device=(spec.options.device or jax.devices()[0]).platform,
+            rounding=spec.options.rounding,
+            accepted_states=(trajectory.accepted_states if spec.options.accepted_states else None),
         )
 
     def _last(self, start: Checkpoint, macro_steps: int | None) -> int | None:
@@ -324,6 +340,8 @@ class Trajectory:
     recorded: Recorded
     recoveries: RecoveryRecords
     """Every record of a recovered solve, in execution order."""
+    accepted_states: np.ndarray
+    """[accepted steps, degrees of freedom]: `ForwardRun.accepted_states`, or no rows."""
     carry: Carry
     """What the last call returned, or for a run that failed in the middle of a macro step, the
     carry at the start of it with the status of that call."""
@@ -347,7 +365,8 @@ class Program:
     the run's.
 
     It is compiled at the first call. When a macro step does not fit empty record buffers,
-    the program is compiled once more, with buffers of the size it asked for.
+    the program is compiled once more, with buffers of the size it asked for. Only a run that
+    keeps its history has any records, so no other is held up by a buffer (spec/device.md §9).
     """
 
     def __init__(
@@ -361,9 +380,11 @@ class Program:
         if context.has_limited_steps:
             bounds = np.append(bounds[0], clock.stops)
         self._forcing = DeviceForcing(spec, bounds)
+        self._evaluate_kept: Callable[[jax.Array], tuple[Forcing, DocumentFault]] | None = None
         self._kept_values: Forcing = ()
         self._kept_for: bytes | None = None
         self._compiled: SegmentProgram | None = None
+        self.forget_data = self._forcing.forget
         capacities = context.options.capacities
         total = clock.macro.count
         # The run has fewer macro steps than parts if the host acts inside some of them.
@@ -387,8 +408,17 @@ class Program:
         self._checkpoints = 0  # until the size of one is known
         # A stop ends every macro step that has samples, so one macro step's are enough.
         samples = np.bincount(clock.output_steps[clock.output_inside], minlength=1).max()
+        self._rows = np.zeros(MASKS + len(context.decisions) + len(context.solves), int)
+        self._rows[SAMPLES] = samples
+        if context.options.history:
+            self._size_records()
+
+    def _size_records(self) -> None:
+        """Give the buffer of each kind of record its first size."""
+        context, clock = self.context, self.clock
+        capacities = context.options.capacities
         many = max(_LEAST_STEP_RECORDS, _STEP_RECORDS_PER_MACRO_STEP * self._most_steps)
-        steps = many if context.options.history and context.recorded_leaves else 0
+        steps = many if context.recorded_leaves else 0
         clips = _CLIP_RECORDS if context.clip_bytes else 0
         intervals = self._most_steps if context.has_limited_steps else 0
         repeated = {node.id for each in context.chosen_subcycles for node in walk(each.child)}
@@ -403,23 +433,25 @@ class Program:
             return many if node_id in repeated else visits[node_id] * self._most_steps
 
         recoveries = sum(invocations(node.id) for node in context.solves if node.method.recover)
-        self._rows = np.zeros(MASKS + len(context.decisions) + len(context.solves), int)
-        self._rows[[STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS]] = (
+        states = 0
+        if context.keeps_states:
+            states = min(many, max(1, _MOST_STATE_BYTES // context.problem.u0.nbytes))
+        self._rows[[STEPS, RECOVERIES, CLIPS, INTERVALS, STATES]] = (
             capacities.accepted_steps or steps,
             capacities.recoveries or min(recoveries, _RECOVERY_RECORDS),
-            samples,
             clips,
             capacities.intervals or intervals,
+            states,
         )
         # What a node records at each invocation: the decisions of a map, then solutions.
         self._rows[MASKS:] = [
             *map(invocations, context.decisions),
-            *(invocations(node.id) if context.options.history else 0 for node in context.solves),
+            *(invocations(node.id) for node in context.solves),
         ]
 
     def _sizes(self) -> dict[str, Any]:
         """Return the rows of each record buffer, for `record_buffers`."""
-        steps, recoveries, samples, clips, intervals, *recorded = self._rows.tolist()
+        steps, recoveries, samples, clips, intervals, states, *recorded = self._rows.tolist()
         maps = len(self.context.decisions)
         return {
             "steps": steps,
@@ -427,6 +459,7 @@ class Program:
             "samples": samples,
             "clips": clips,
             "intervals": intervals,
+            "states": states,
             "masks": tuple(recorded[:maps]),
             "solutions": tuple(recorded[maps:]),
             "checkpoints": self._checkpoints,
@@ -450,7 +483,17 @@ class Program:
         problem = self.context.problem
         if problem.kept is None or self._kept_for == p.tobytes():
             return
-        values, fault = problem.kept.evaluate(jax.device_put(p, self.context.options.device))
+        options = self.context.options
+        parameters = jax.device_put(p, options.device)
+        if self._evaluate_kept is None:
+            self._evaluate_kept = compile_program(
+                problem.kept.evaluate,
+                parameters,
+                device=options.device,
+                rounding=options.rounding,
+                disable_jit=options.disable_jit,
+            )
+        values, fault = self._evaluate_kept(parameters)
         if (check := int(fault.check)) >= 0:
             document = int(fault.document)
             what = f"check {check} of document {_document_name(problem, document)!r} failed"
@@ -465,12 +508,17 @@ class Program:
         It may end before that time when limits choose the macro steps. The time is a stop then.
         """
         clock, most, until = self.clock, self._most_steps, math.nan
+        history = self.context.options.history
         if self.context.has_limited_steps:
             tf = float(clock.macro.bounds[-1])
             if t >= tf or done == last:
                 return None
             stop = float(self._stop_times[np.searchsorted(self._stop_times, t, side="right")])
             until = min(stop, self._forcing.next_change(t))
+            if not history:
+                # Nothing that a call takes or gives grows with the macro steps, so only the
+                # stop ends it.
+                most = _UNLIMITED
             count = most if last is None else min(most, last - done)
         else:
             assert last is not None  # the host knows how many macro steps there are
@@ -478,7 +526,7 @@ class Program:
                 return None
             stop = min(last, int(self._stops[np.searchsorted(self._stops, done, side="right")]))
             count = min(stop - done, most)
-        if self.context.options.history:
+        if history:
             kept = np.flatnonzero(self._keeps(done, count))
             if kept.size > self._checkpoints:
                 count = int(kept[self._checkpoints - 1]) + 1
@@ -526,7 +574,7 @@ class Program:
                 t,
                 until,
                 count,
-                capacity=self._most_steps,
+                capacity=self._most_steps if options.history else _UNLIMITED,
                 kept=self._keeps(first, count) if options.history else None,
                 forcing=forcing,
             )
@@ -550,6 +598,7 @@ class Program:
                 carry,
                 inputs,
                 device=options.device,
+                rounding=options.rounding,
                 disable_jit=options.disable_jit,
             )
             self.compilations += not options.disable_jit
@@ -627,21 +676,21 @@ class Program:
                 ),
             )
             completed, t = int(completed), float(reached)
-            made = _drain(carry.records, fill)
-            steps, clips = made.steps, made.clips
-            # Numbered from the first of the calls on, not from this one.
-            if history and invocations.size:
-                before = np.full(invocations.size, rows_before)
-                for leaf in clock.leaves:
-                    before[context.leaf_numbers[leaf.node]] = leaf.within(done, done)[1].start
-                made = made._replace(
-                    steps=steps._replace(invocation=steps.invocation + invocations[steps.leaf]),
-                    clips=clips._replace(step=clips.step + before[clips.leaf]),
-                )
-                invocations += np.asarray(carry.invocations)
-            rows_before += steps.t.size
-            drained.append(made)
             if history:
+                made = _drain(carry.records, fill)
+                steps, clips = made.steps, made.clips
+                # Numbered from the first of the calls on, not from this one.
+                if invocations.size:
+                    before = np.full(invocations.size, rows_before)
+                    for leaf in clock.leaves:
+                        before[context.leaf_numbers[leaf.node]] = leaf.within(done, done)[1].start
+                    made = made._replace(
+                        steps=steps._replace(invocation=steps.invocation + invocations[steps.leaf]),
+                        clips=clips._replace(step=clips.step + before[clips.leaf]),
+                    )
+                    invocations += np.asarray(carry.invocations)
+                rows_before += steps.t.size
+                drained.append(made)
                 stored = int(np.count_nonzero(self._keeps(done, completed)))
                 checkpoints.append(drain_checkpoints(carry.records, stored))
             done += completed
@@ -679,6 +728,7 @@ class Program:
                 whole.steps, whole.clips, whole.intervals, whole.masks, whole.solutions
             ),
             recoveries=whole.recoveries,
+            accepted_states=whole.states,
             carry=carry,
             failure=failure,
         )
@@ -735,6 +785,7 @@ class _Drained(NamedTuple):
     intervals: IntervalRecords
     masks: tuple[jax.Array, ...]
     solutions: tuple[SolutionRecords, ...]
+    states: jax.Array
 
 
 def _drain(records: Records, fill: np.ndarray) -> _Drained:
@@ -748,6 +799,7 @@ def _drain(records: Records, fill: np.ndarray) -> _Drained:
         intervals=drain_rows(records.intervals, fill[INTERVALS]),
         masks=tuple(map(drain_rows, records.masks, recorded[:maps])),
         solutions=tuple(map(drain_rows, records.solutions, recorded[maps:])),
+        states=drain_rows(records.states, fill[STATES]),
     )
 
 
@@ -762,22 +814,25 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
     if status.code == ReturnCode.Unsupported:
         obstacle, first, second, _ = status.details.tolist()
         explain = context.problem.explain_surface or "number {}".format
-        what = describe_obstacle(Obstacle(obstacle), first, second, explain)
+        what = describe_obstacle(
+            Obstacle(obstacle), first, second, explain, for_adjoint=context.for_adjoint
+        )
         raise UnsupportedError(f"{what}, met at t = {float(status.node_t)}", node)
     macro_step, time = int(status.macro_index), float(status.node_t)
     unit = int(status.unit) if status.unit >= 0 else None
-    document = None
+    document = check = None
     what = code
     if status.check >= 0:
+        check = int(status.check)
         problem, number = context.problem, int(status.document)
         document = _document_name(problem, number)
         details = np.asarray(status.details)
         what = (
-            f"check {int(status.check)} of document {document!r} failed at element "
+            f"check {check} of document {document!r} failed at element "
             f"{int(status.element)} (subscripts {details.tolist()})"
         )
         if problem.explain_check is not None:
-            what += ": " + problem.explain_check(number, int(status.check), details)
+            what += ": " + problem.explain_check(number, check, details)
     elif code == ReturnCode.LocationFailure.name:
         low, high = np.asarray(status.details)[:2].view(np.float64).tolist()
         what += f" (the regime switch is in ({low}, {high}], wider than the location tolerance)"
@@ -791,6 +846,7 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
         time=time,
         message=f"{what} in {where}, in macro step {macro_step}, after t = {time}",
         document=document,
+        check=check,
         unit=unit,
     )
 

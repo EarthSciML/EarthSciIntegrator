@@ -45,10 +45,18 @@ class ForcingEpochs(NamedTuple):
         """
         if all(buffer is None for buffer in self.following):
             return t, self.at_start
-        # The tolerance is the one by which the step was made to land there.
-        reached = jnp.abs(t - self.start) <= landing_tolerance(jnp, self.start, self.start)
+        reached = self._reached(t)
         chosen = tuple(
             now if following is None else jnp.where(reached, following, now)
             for now, following in zip(self.current, self.following, strict=True)
         )
         return jnp.where(reached, self.start, t), chosen + self.kept
+
+    def is_following(self, buffer: int, t: jax.Array) -> jax.Array | bool:
+        """Return whether a stage at `t` reads the next epoch's value of a buffer."""
+        has_next = bool(self.following) and self.following[buffer] is not None
+        return self._reached(t) if has_next else False
+
+    def _reached(self, t: jax.Array) -> jax.Array:
+        # The tolerance is the one by which the step was made to land there.
+        return jnp.abs(t - self.start) <= landing_tolerance(jnp, self.start, self.start)

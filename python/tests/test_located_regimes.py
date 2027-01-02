@@ -21,7 +21,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree, assert_same_choices
 from earthsci_integrator import ConfigError, Spans, UnsupportedError, replay, run
+from earthsci_integrator.host.tape import LeafRecord
 from earthsci_integrator.kernels import location
 from earthsci_integrator.kernels.location import Location, fine_tolerance, location_tolerance
 from earthsci_integrator.problem import Capacities
@@ -36,6 +38,7 @@ from earthsci_integrator.schedule import (
 from hand_built import with_operators
 from plain_locating import plain_location, tolerances
 from plain_schedule import assert_same_run
+from recorded_runs import assert_same_checkpoints
 from regime_problem import located, one_leaf, plain_of, spec_with
 from run_files import resumed_from_each_file
 
@@ -197,7 +200,7 @@ def test_last_trial_can_finish(monkeypatch):
     assert result.succeeded, result.failure
 
 
-def test_interior_event_reuses_the_margin_sample(monkeypatch):
+def test_interior_event_reuses_the_margin_sample(monkeypatch, host_callbacks):
     samples = []
     original = locating.Locating._regimes
 
@@ -214,7 +217,7 @@ def test_interior_event_reuses_the_margin_sample(monkeypatch):
     assert len(samples) == 7 + 2 * (result.locations.iterates + result.locations.margins)
 
 
-def test_margin_scan_waits_for_a_bracket(monkeypatch):
+def test_margin_scan_waits_for_a_bracket(monkeypatch, host_callbacks):
     scans = []
     original = locating._Pairs._crosses_another
 
@@ -301,6 +304,22 @@ def test_a_switch_that_is_not_found(monkeypatch):
     np.testing.assert_array_equal(result.final_state, result.checkpoints[-1].u)
 
 
+@pytest.mark.parametrize("name", ["turns back", "speeds up"])
+def test_a_failed_search_keeps_no_state_of_the_sizes_it_tried(monkeypatch, name):
+    spec = keeping_states(spec_with(located(one_leaf(name)), dt=0.25))
+    whole = run(spec)
+    monkeypatch.setattr(location, "MOST_ITERATES", 2)
+    result = run(spec)
+    assert result.retcode == "LocationFailure"
+    # It has the steps of the other run up to the macro step in which the search failed.
+    count = result.accepted
+    assert 0 < count == len(result.accepted_states) < whole.accepted
+    steps, others = leaf_steps(result), leaf_steps(whole)
+    assert sum(steps[-1]) == pytest.approx(result.checkpoints[-1].t, rel=1e-14)
+    assert_agree(steps, others[:count])
+    assert_agree(result.accepted_states, whole.accepted_states[:count])
+
+
 def broken_past(least, alg="Heun", **options):
     """Return a run whose first rate is not finite where its state is above `least`."""
     spec = spec_with(located(one_leaf("speeds up", alg), **options))
@@ -327,6 +346,62 @@ def test_a_first_trial_of_a_given_size():
 
 
 # What a run is made of
+
+
+def keeping_states(spec, **options):
+    return replace(spec, options=replace(spec.options, accepted_states=True, **options))
+
+
+def leaf_steps(result):
+    """Return the start and the size of each accepted step of a run."""
+    records = result.tape.records
+    return [step for each in records if isinstance(each, LeafRecord) for step in each.steps]
+
+
+@pytest.mark.parametrize("name", ["speeds up", "turns back"])
+def test_a_reproducible_run_again(name):
+    """The same program gives the same bits, and a checkpoint is enough to go on from. No tape
+    of these substeps can be replayed yet."""
+    spec = keeping_states(spec_with(located(one_leaf(name)), dt=0.25), rounding="reproducible")
+    first, second = run(spec), run(spec)
+    assert first.locations.switches > 0 and first.rounding == "reproducible"
+    assert first.tape == second.tape and first.locations == second.locations
+    np.testing.assert_array_equal(first.accepted_states, second.accepted_states)
+    assert_same_checkpoints(first.checkpoints, second.checkpoints)
+    middle = first.checkpoints[len(first.checkpoints) // 2]
+    np.testing.assert_array_equal(Spans(spec).run(middle).final_state, first.final_state)
+
+    # The program of the default is another one.
+    fast = run(keeping_states(spec, rounding="fast"))
+    assert_same_choices(fast, first)
+    assert fast.locations == first.locations
+    assert_agree(fast.accepted_states, first.accepted_states)
+
+
+@pytest.mark.parametrize("name", ["speeds up", "turns back"])
+def test_the_accepted_states_are_those_of_the_substeps(name):
+    """Neither the sizes tried for a switch nor the whole substeps of a trial leave a state."""
+    spec = spec_with(located(one_leaf(name)), dt=0.25)
+    result = run(keeping_states(spec))
+    plain = plain_of(spec)
+    plain.run(*spec.tspan)
+    assert result.locations.iterates > 0
+    assert len(result.accepted_states) == result.accepted == plain.accepted
+    ends = [t + h for t, h in leaf_steps(result)]
+    assert len(ends) == result.accepted and np.all(np.diff(ends) > 0)
+    for checkpoint in result.checkpoints[1:]:
+        (row,) = np.flatnonzero(np.isclose(ends, checkpoint.t, rtol=1e-13, atol=0.0))
+        np.testing.assert_array_equal(result.accepted_states[row], checkpoint.u)
+
+
+def test_a_run_without_history_locates_the_same_switches():
+    """It is another program, so the states agree to the tolerance of spec/device.md §15."""
+    spec = spec_with(located(one_leaf("speeds up")), dt=0.25)
+    whole = run(spec)
+    result = run(replace(spec, options=replace(spec.options, history=False)))
+    assert result.tape is None and result.compilations == 1
+    assert (result.locations, result.accepted) == (whole.locations, whole.accepted)
+    assert_agree(result.final_state, whole.final_state)
 
 
 def test_a_full_buffer_loses_nothing():
@@ -365,6 +440,7 @@ os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[: int(sys.argv[1])])
 import jax
 jax.config.update("jax_enable_x64", True)
 from earthsci_integrator import run
+from recorded_runs import assert_same_checkpoints
 from regime_problem import located, one_leaf, spec_with
 result = run(spec_with(located(one_leaf("speeds up"))))
 print(result.final_state.tobytes().hex(), result.locations, result.tape.records)

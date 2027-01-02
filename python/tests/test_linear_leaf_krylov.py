@@ -285,7 +285,7 @@ def test_leaf_product_uses_the_stored_order(monkeypatch):
     agrees(grid(3), np.ones(9), x)
 
 
-def test_final_residual_needs_no_preconditioning():
+def test_final_residual_needs_no_preconditioning(host_callbacks):
     from earthsci_integrator.kernels.linear.krylov import gmres
 
     calls = []

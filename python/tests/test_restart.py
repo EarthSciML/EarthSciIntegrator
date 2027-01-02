@@ -572,7 +572,8 @@ def test_the_fields_of_a_file(tmp_path):
         "plan_sha256": "ab",
         "start_sha256": hashlib.sha256(bits).hexdigest(),
         "compiler": "jax",
-        "device_kind": "cpu",
+        "rounding": "fast",
+        "device_kind": jax.default_backend(),
         "times": [0.5],
         "sinks": [{"path": own.path, "group": "g", "records": 2}],
     }
@@ -665,6 +666,7 @@ def test_a_file_of_another_run(written):
         ("esm_integrator", "0.0.9", "another version of the specification"),
         ("element_type", "f32", "another element type"),
         ("compiler", "native", "restart_run_mismatch: written with another compiler"),
+        ("rounding", "reproducible", "restart_run_mismatch: written with another rounding"),
         ("device_kind", "gpu", "restart_run_mismatch: written on another kind of device"),
         ("checkpoint", None, "it is damaged"),
         ("accepted", None, "it is damaged"),

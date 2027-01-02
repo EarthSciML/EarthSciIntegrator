@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 import plain_control
+from agree import assert_agree
 from earthsci_integrator import (
     Capacities,
     ConfigError,
@@ -419,19 +420,22 @@ def test_a_fault_after_a_change_inside_a_macro_step(dt):
 @pytest.mark.parametrize("alg", ["Tsit5", "RK4", "Rodas4", "TRBDF2", "BackwardEuler"])
 @pytest.mark.parametrize("dt", [0.1, None])
 def test_replay_and_spans(alg, dt):
-    """The same steps with the same data, so the states are the same bits."""
+    """The same steps with the same data. A part that chooses its steps is the run's program."""
     control = Control(abstol=1e-5, reltol=1e-3)
     node = leaf("root", "forced", alg=alg, dt=dt, control=control, linsolve=DENSE)
     spec = forced_run(node, TSPAN, 0.8, OUTPUTS, history=True)
     forward = run(spec)
     assert forward.succeeded
     again = replay(spec, forward.tape)
-    np.testing.assert_array_equal(again.states, forward.states)
+    assert_agree(again.states, forward.states)
     assert again.tape == forward.tape
-    for spans in (Spans(spec, forward.tape), Spans(spec)):
+    for spans, same in (
+        (Spans(spec, forward.tape), assert_agree),
+        (Spans(spec), np.testing.assert_array_equal),
+    ):
         for first in (3, 1, 2, 0):  # the epochs in no order
             made = spans.run(forward.checkpoints[first], 1)
-            np.testing.assert_array_equal(made.final_state, forward.checkpoints[first + 1].u)
+            same(made.final_state, forward.checkpoints[first + 1].u)
 
 
 def test_record_buffers_that_are_too_small():

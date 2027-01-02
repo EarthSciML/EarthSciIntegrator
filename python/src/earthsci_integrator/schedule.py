@@ -14,6 +14,7 @@ A mapping is keyed by the qualified name of a variable or parameter unless its
 description says otherwise, and must not be modified.
 """
 
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -608,6 +609,12 @@ def children(node: ScheduleNode) -> tuple[ScheduleNode, ...]:
             return ()
 
 
+def matches(pattern: str, name: str) -> bool:
+    """Return whether a name fits a pattern of `adjoint.wrt`, in which a `*` stands for any
+    characters."""
+    return re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), name, re.S) is not None
+
+
 def walk(node: ScheduleNode) -> Iterator[ScheduleNode]:
     """Yield a node and everything below it, a node before its children."""
     yield node
@@ -678,6 +685,16 @@ class Adjoint:
 
 
 @dataclass(frozen=True, kw_only=True)
+class GradientOutput:
+    """Where the derivatives by data go, as a plan resolves it (spec/plan.md §7.6)."""
+
+    path: str
+    time_units: str
+    stores: Mapping[str, tuple[str, ...]]
+    """The data-fed parameters of each Zarr store, by its path in `path`."""
+
+
+@dataclass(frozen=True, kw_only=True)
 class OutputAxis:
     """One dimension of an output stream."""
 
@@ -745,6 +762,7 @@ class RunConfig:
     precision: Mapping[str, PrecisionRoles] = field(default_factory=dict)
     """Keyed by operator name, node id or `"default"`."""
     adjoint: Adjoint | None = None
+    gradient_output: GradientOutput | None = None
     output: Output | None = None
     restart: Restart | None = None
     backend: Literal["host", "xla_step"] = "host"

@@ -141,8 +141,8 @@ class Carry(NamedTuple):
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
     """f64: the model's initial value of the unknowns of each `solve` node, indexed by
-    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with `warm_start: "initial"` starts from them, and so does a
-    recovery that reverts to them."""
+    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with
+    `warm_start: "initial"` starts from them, and so does a recovery that reverts to them."""
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
     cursors: jax.Array
@@ -155,6 +155,9 @@ class Carry(NamedTuple):
     counts: Counts
     records: Records
     status: Status
+    watch: Any = None
+    """A `Watch`: the mode in which the leaf that is the whole schedule goes on, in a replay for an adjoint of
+    one that locates switching surfaces. Each of its steps is then an invocation of its own."""
     paused: Paused | None = None
     """`None` unless `BuildContext.in_parts` holds. It is read only in the middle of a macro
     step, so a checkpoint does not need it."""
@@ -223,6 +226,11 @@ class SolutionTable(NamedTuple):
     """f64[I, unknowns]."""
     last_pass: jax.Array
     """f64[I, elements]: the values of the states that `last_pass` sets."""
+    actions: jax.Array
+    """int32[I]: the recovery actions that were taken."""
+    active: jax.Array
+    """uint8[I, 2, bytes]: the unknowns at their lower and at their upper bounds, one bit each,
+    as `jnp.packbits` stores them."""
 
 
 class MacroParts(NamedTuple):
@@ -432,6 +440,7 @@ def record_buffers(
     masks: tuple[int, ...] | None = None,
     solutions: tuple[int, ...] | None = None,
     checkpoints: int = 0,
+    states: int = 0,
 ) -> Records:
     """Return empty record buffers for a run, with the given number of rows in each.
 
@@ -447,6 +456,7 @@ def record_buffers(
         dtype=carry.u.dtype,
         clips=(clips, context.clip_bytes),
         intervals=intervals,
+        states=states,
         masks=tuple(zip(masks or [0] * len(widths), widths, strict=True)),
         solutions=tuple(
             (rows, *of_node)

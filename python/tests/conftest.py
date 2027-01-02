@@ -41,7 +41,22 @@ def rng() -> np.random.Generator:
 
 
 @pytest.fixture
-def modes(monkeypatch):
+def host_callbacks():
+    """Skip the test where a program cannot call the host.
+
+    JAX runs a callback of `jax.debug` on the CPU device, which it does not have when
+    `JAX_PLATFORMS` names an accelerator alone.
+    """
+    import jax
+
+    try:
+        jax.devices("cpu")
+    except RuntimeError:
+        pytest.skip("the fixture `host_callbacks` needs a CPU device: add cpu to JAX_PLATFORMS")
+
+
+@pytest.fixture
+def modes(monkeypatch, host_callbacks):
     """Collect the mode at the start of each invocation and after each accepted step."""
     import jax
     import numpy as np

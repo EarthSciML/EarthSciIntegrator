@@ -1,11 +1,13 @@
 """The segment program: a loop over macro steps."""
 
 from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 
+from ..problem import Rounding
 from .carry import (
     Boundary,
     Carry,
@@ -41,9 +43,8 @@ def begin_segment(carry: Carry) -> Carry:
     )
 
 
-def macro_interval(carry: Carry, inputs: SegmentInputs) -> Interval:
-    """Return the interval of the next macro step, or of the next part of one."""
-    row = carry.clock.done_in_segment
+def macro_interval(inputs: SegmentInputs, row: jax.Array) -> Interval:
+    """Return the interval of a macro step of a call, or of a part of one."""
     interval = make_interval(inputs.macro_t0[row], inputs.macro_t1[row])
     if inputs.parts is None:
         return interval
@@ -88,7 +89,7 @@ def with_host_bounds(root: NodeFunction) -> MacroStepFunction:
     """Return the function that runs the root node over the macro steps the host gives."""
 
     def advance(carry: Carry, inputs: SegmentInputs) -> tuple[Carry, Interval]:
-        interval = macro_interval(carry, inputs)
+        interval = macro_interval(inputs, carry.clock.done_in_segment)
         carry, _ = root(carry, Local(), interval, inputs)
         return carry, interval
 
@@ -133,11 +134,28 @@ def repeat_macro_step(take: MacroStepFunction) -> SegmentProgram:
     return segment
 
 
-_COMPILER_OPTIONS: dict[str, str | bool] = {"xla_disable_hlo_passes": "small-while-loop-hoisting"}
-"""On the CPU this pass compiles a loop over small arrays, with everything in it, as one
+_COMPILER_OPTIONS: dict[Rounding, dict[str, str | bool]] = {
+    "fast": {},
+    "reproducible": {"xla_disable_hlo_passes": "small-while-loop-hoisting"},
+}
+"""What the compiler is told for each `RunOptions.rounding`.
+
+On the CPU the pass compiles a loop over small arrays, with everything in it, as one
 function. Which multiplications and additions of a step are then fused, and so how they are
 rounded, depends on what else the loop does. Without the pass a step is the same machine code
 in a run and in its replay."""
+
+
+def compiler_options(platform: str, rounding: Rounding) -> dict[str, str | bool]:
+    """Return what the compiler is told for a program on a kind of device.
+
+    A program must give the same bits each time it runs (spec/device.md §15). On a GPU the
+    compiler may add the terms of a scatter in the order its threads reach them, and may choose
+    kernels by timing them, so that a resumed run's program is another one. There it is told to
+    do neither.
+    """
+    repeatable = {"xla_gpu_exclude_nondeterministic_ops": True} if platform == "gpu" else {}
+    return _COMPILER_OPTIONS[rounding] | repeatable
 
 
 def compile_segment[C, I](
@@ -146,24 +164,53 @@ def compile_segment[C, I](
     inputs: I,
     *,
     device: jax.Device | None = None,
+    rounding: Rounding = "fast",
     disable_jit: bool = False,
 ) -> Callable[[C, I], C]:
     """Compile a segment, of a run or of an adjoint, for arguments of these shapes.
 
     `device` is where the arguments of its calls must be. By default it is JAX's default
-    device. The compiled program reuses the memory of the carry it is given, which the
-    caller must not read again, and no two arrays of which may share memory. With
-    `disable_jit` the segment is returned to run uncompiled.
+    device. `rounding` is `RunOptions.rounding`. The compiled program reuses the memory of the
+    carry it is given, which the caller must not read again, and no two arrays of which may
+    share memory. With `disable_jit` the segment is returned to run uncompiled.
+    """
+    return compile_program(
+        segment,
+        carry,
+        inputs,
+        device=device,
+        rounding=rounding,
+        disable_jit=disable_jit,
+        reuse_first=True,
+    )
+
+
+def compile_program[**P, R](
+    program: Callable[P, R],
+    *arguments: Any,
+    device: jax.Device | None = None,
+    rounding: Rounding = "fast",
+    disable_jit: bool = False,
+    reuse_first: bool = False,
+) -> Callable[P, R]:
+    """Compile any function that computes, as `compile_segment` does a segment.
+
+    Only with `reuse_first` does the compiled program reuse the memory of its first argument.
     """
     if disable_jit:
 
-        def uncompiled(carry: C, inputs: I) -> C:
+        def uncompiled(*args: P.args, **kwargs: P.kwargs) -> R:
             with jax.disable_jit():
-                return segment(carry, inputs)
+                return program(*args, **kwargs)
 
         return uncompiled
+    platform = (device or jax.devices()[0]).platform
     sharding = None if device is None else jax.sharding.make_single_device_sharding(device)
     shapes = jax.tree.map(
-        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), (carry, inputs)
+        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding), arguments
     )
-    return jax.jit(segment, donate_argnums=0).lower(*shapes).compile(_COMPILER_OPTIONS)
+    return (
+        jax.jit(program, donate_argnums=(0,) if reuse_first else ())
+        .lower(*shapes)
+        .compile(compiler_options(platform, rounding))
+    )

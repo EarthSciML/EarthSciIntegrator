@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import (
     ConfigError,
     RunError,
@@ -212,12 +213,12 @@ def test_kept_observeds_follow_the_parameters_without_another_trace(plan):
     problem = plan.spec.problem
     kept = problem.kept
     assert kept.sizes == {"M.scale": CELLS}
-    kept.evaluate.clear_cache()
+    evaluate = jax.jit(kept.evaluate)
     for p in (problem.p, changed(problem, k=1.9, slope=-0.1)):
-        (value,), fault = kept.evaluate(jnp.asarray(p))
+        (value,), fault = evaluate(jnp.asarray(p))
         assert_close(value, Plain(problem, p).scale)
         assert fault.check < 0
-    assert kept.evaluate._cache_size() == 1
+    assert evaluate._cache_size() == 1
 
 
 def test_a_run_uses_the_kept_observeds_of_its_parameters(plan):
@@ -313,7 +314,7 @@ def test_a_failed_evaluation_undoes_the_macro_step(plan):
 def test_a_replay_hands_them_on_again(plan):
     forward = run(plan)
     again = replay(plan, forward.tape)
-    np.testing.assert_array_equal(again.states, forward.states)
+    assert_agree(again.states, forward.states)
 
 
 def test_a_reader_that_is_not_a_map_is_refused(directory, tmp_path):

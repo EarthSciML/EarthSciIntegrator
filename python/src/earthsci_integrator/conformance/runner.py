@@ -7,19 +7,21 @@ from collections.abc import Sequence
 from dataclasses import replace
 from os import PathLike
 from pathlib import Path
+from typing import get_args
 
 import numpy as np
 from jsonschema import Draft202012Validator
 
 from ..adjoint import Gradient, gradient
-from ..adjoint.objective import adjoint_of, differentiated
+from ..adjoint.objective import differentiated
 from ..errors import ConfigError, IntegratorError, RunError, UnsupportedError
 from ..host.driver import run
 from ..host.results import ForwardRun, write_result
 from ..host.streams import discard
 from ..host.tape import write_tape
-from ..problem import RunOptions, RunSpec
+from ..problem import Rounding, RunSpec
 from .cases import (
+    ROUNDING,
     Case,
     Plans,
     Suite,
@@ -27,9 +29,10 @@ from .cases import (
     load_cases,
     load_expected,
     load_suite,
+    recording,
     skipped_construct,
 )
-from .checks import check_case, gradient_refusal, reason_not_made
+from .checks import check_case, configuration_path, gradient_refusal, reason_not_made
 
 
 def result_paths(case: Case, out: str | PathLike[str]) -> tuple[Path, Path]:
@@ -37,8 +40,16 @@ def result_paths(case: Case, out: str | PathLike[str]) -> tuple[Path, Path]:
     return Path(out) / f"{case.id}.json", Path(out) / f"{case.id}.tape.jsonl"
 
 
-def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -> ForwardRun:
+def run_case(
+    case: Case,
+    out: str | PathLike[str],
+    plans: Plans | None = None,
+    rounding: Rounding = ROUNDING,
+) -> ForwardRun:
     """Run a case and write `<case id>.json` and its tape to the directory `out`.
+
+    The schema of a result file has no place for the device and the `rounding`
+    (spec/device.md §14.2), so they are in a file beside it, `configuration_path`.
 
     The result of a case that asks for a gradient has the functional and its gradient, if this
     runtime implements the adjoint.
@@ -47,9 +58,10 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
     after a case that is skipped or fails. A run that fails raises `RunError`.
     """
     result_path, tape_path = result_paths(case, out)
-    for path in (result_path, tape_path):
+    configuration = configuration_path(case, out)
+    for path in (result_path, tape_path, configuration):
         path.unlink(missing_ok=True)
-    spec, made = build_case(case, options=RunOptions(history=True), plans=plans), None
+    spec, made = build_case(case, options=recording(case, rounding), plans=plans), None
     for sink in spec.config.output.sinks if spec.config.output is not None else ():
         discard(sink)
     if spec.config.adjoint is not None and gradient_refusal(spec) is None:
@@ -71,6 +83,8 @@ def run_case(case: Case, out: str | PathLike[str], plans: Plans | None = None) -
         derivative = made.functional, {"u0": u0, "p": _matched(made, spec, case)}
     write_result(result, case.id, result_path, derivative=derivative)
     write_tape(tape, tape_path)
+    computed = {"case": case.id, "device": result.device, "rounding": result.rounding}
+    configuration.write_text(json.dumps(computed) + "\n", encoding="utf-8")
     return result
 
 
@@ -82,7 +96,7 @@ def _matched(made: Gradient, spec: RunSpec, case: Case) -> np.ndarray | None:
     """
     if made.p is None:
         return None
-    _, matched = differentiated(adjoint_of(spec), spec.problem)
+    matched = differentiated(spec).parameters
     order = list(range(made.p.size))
     if case.parameters is not None:
         names = [name.rpartition(".")[2] for name in spec.problem.param_names]
@@ -92,13 +106,21 @@ def _matched(made: Gradient, spec: RunSpec, case: Case) -> np.ndarray | None:
     return made.p[[i for i in order if matched[i]]]
 
 
-def run_cases(cases: Sequence[Case], out: Path, plans: Plans | None = None) -> int:
+def run_cases(
+    cases: Sequence[Case], out: Path, plans: Plans | None = None, rounding: Rounding = ROUNDING
+) -> int:
     """Run cases, print what became of each, and return the exit status."""
     counts = Counter[str]()
     for case in cases:
         try:
-            result = run_case(case, out, plans)
-            outcome, detail = "RAN", f"accepted {result.accepted}, rejected {result.rejected}"
+            result = run_case(case, out, plans, rounding)
+            outcome, detail = (
+                "RAN",
+                (
+                    f"accepted {result.accepted}, rejected {result.rejected}, "
+                    f"on {result.device} with {result.rounding} rounding"
+                ),
+            )
         except UnsupportedError as error:
             outcome, detail = "SKIPPED", str(error)
         except IntegratorError as error:
@@ -154,7 +176,8 @@ def check_cases(suite: Suite, cases: Sequence[Case], out: Path, plans: Plans | N
             stray = result_path.exists()
             report(not stray, case, f"skipped for {construct}" + ", but has a result file" * stray)
             continue
-        if missing := [path.name for path in (result_path, tape_path) if not path.exists()]:
+        files = result_path, tape_path, configuration_path(case, out)
+        if missing := [path.name for path in files if not path.exists()]:
             report(False, case, f"no {' and no '.join(missing)} in {out}")
             continue
         if errors := schema_errors(result_path, suite.result_schema):
@@ -178,9 +201,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
     `plan --suite NAME --plans DIR --planner PROGRAM [--only ID ...]` makes the plans of the
     suite whose cases run from plans.
-    `run --suite NAME --out DIR [--only ID ...]` runs cases and writes their files.
-    `check --suite NAME --out DIR [--only ID ...]` makes their checks on those files, and
-    compares what runs and what is skipped with the checked-in list. For suites m2 and output, both
+    `run --suite NAME --out DIR [--only ID ...] [--rounding HOW]` runs cases and writes their
+    files. `check --suite NAME --out DIR [--only ID ...]` makes their checks on those files, and
+    compares what runs and what is skipped with the checked-in list. What it runs again has
+    the rounding of the files. For suites m2 and output, both
     take the plans with `--plans DIR`, and `run` also runs the cases of suite m1 that the
     checks compare with. Each command returns 1 when a case fails.
     """
@@ -203,6 +227,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
         else:
             command.add_argument("--out", type=Path, required=True, metavar="DIR")
         if name == "run":
+            command.add_argument(
+                "--rounding",
+                choices=get_args(Rounding.__value__),
+                default=ROUNDING,
+                help="RunOptions.rounding (default: %(default)s)",
+            )
             command.add_argument(
                 "--with-gradient", action="store_true", help="deprecated, gradients are automatic"
             )
@@ -228,5 +258,5 @@ def main(arguments: Sequence[str] | None = None) -> int:
         toys = {case.toy_case for case in cases}
         compared = load_cases(Suite("m1", suite.repository).cases) if any(toys) else ()
         cases = (*(case for case in compared if case.id in toys), *cases)
-        return run_cases(cases, options.out, plans)
+        return run_cases(cases, options.out, plans, options.rounding)
     return check_cases(suite, cases, options.out, plans)

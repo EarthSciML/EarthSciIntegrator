@@ -68,7 +68,9 @@ class RunFiles:
             self._digest = hashlib.sha256()
             self._hashed = 0
             device = context.options.device or jax.devices()[0]
-            self._identity = run_identity(context, spec.tspan, start.u, start.p, device.platform)
+            self._identity = run_identity(
+                context, spec.tspan, start.u, start.p, device.platform, spec.options.rounding
+            )
         self.start = start
         """The checkpoint from which the run goes on."""
         self._host_work = Counts()

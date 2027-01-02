@@ -10,6 +10,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from agree import assert_same_choices
 from earthsci_integrator import ConfigError, UnsupportedError, replay, run
 from earthsci_integrator.host.tape import MacroRecord, SubcycleRecord
 from earthsci_integrator.problem import Capacities
@@ -197,8 +198,7 @@ def test_a_full_buffer_loses_nothing():
     small = Capacities(intervals=2, accepted_steps=2, macro_steps=3, checkpoints=2)
     with pytest.warns(RuntimeWarning, match="larger record buffers"):
         result = run(replace(spec, options=replace(spec.options, capacities=small)))
-    assert result.tape == whole.tape
-    np.testing.assert_array_equal(result.final_state, whole.final_state)
+    assert_same_choices(result, whole)
 
 
 def test_the_program_does_not_depend_on_the_number_of_trials():

@@ -129,6 +129,9 @@ class RecordedSolutions:
     """The macro step of each invocation, ascending."""
     z: np.ndarray
     last_pass: np.ndarray
+    actions: np.ndarray
+    active: np.ndarray
+    """These are as in `SolutionTable`."""
 
     def most_within(self, capacity: int) -> int:
         """Return the most invocations that any `capacity` macro steps in a row have, or 1."""
@@ -749,6 +752,8 @@ def segment_inputs(
         return SolutionTable(
             z=_padded(node.z[rows], length, 0.0),
             last_pass=_padded(node.last_pass[rows], length, 0.0),
+            actions=_padded(node.actions[rows], length, 0, np.int32),
+            active=_padded(node.active[rows], length, 0, np.uint8),
         )
 
     as_array: Any = np.asarray

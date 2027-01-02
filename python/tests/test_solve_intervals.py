@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import plain_solve as plain
+from agree import assert_same_choices
 from earthsci_integrator import ConfigError, RunOptions, UnsupportedError, load_plan, replay, run
 from earthsci_integrator.host.tape import (
     LeafRecord,
@@ -308,8 +309,7 @@ def test_limits_read_what_a_sequence_hands_on(tmp_path):
     assert {path.split(".")[-2] for path in entry["readers"]} == {"limit", "map"}
     result, value = finished(directory)
     apart, _ = finished(handing(tmp_path / "without", passes=False))
-    assert result.tape == apart.tape
-    np.testing.assert_array_equal(result.final_state, apart.final_state)
+    assert_same_choices(result, apart)
     np.testing.assert_allclose(value("Box.w"), ROOTS + 0.01, **CLOSE)
     np.testing.assert_allclose(sizes(result, SolveRecord), [0.09] * 11 + [0.01], **CLOSE)
 

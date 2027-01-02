@@ -12,7 +12,15 @@ from earthsci_integrator.errors import ConfigError
 from earthsci_integrator.kernels.linear import BandedLU, make_solver, shifted
 from earthsci_integrator.operators.interface import ColumnLayout
 from earthsci_integrator.schedule import LinsolveSpec
-from solver_checks import agree_with_numpy, operations, same_in_lanes_and_loops, seconds, solutions
+from solver_checks import (
+    agree_with_numpy,
+    elements,
+    grows_in_proportion,
+    operations,
+    same_in_lanes_and_loops,
+    seconds,
+    solutions,
+)
 
 SHAPES = {
     "tridiagonal": (12, 0, 1, 1),
@@ -234,6 +242,17 @@ def test_the_program_grows_with_neither_unknowns_nor_columns():
 
     assert count(40, 10) == count(40, 1000) == count(400, 10)
     assert count(40, 100, 1) == count(40, 1000, 1) == count(400, 100, 1)
+
+
+def test_the_work_grows_as_the_unknowns_do():
+    """And not with their square, as it would if each row's pass computed whole columns."""
+
+    def count(size, columns):
+        layout = layout_of((size, 0, 3, 3), columns)
+        return elements(solver_of(layout), layout.shape, layout.positions.size)
+
+    assert grows_in_proportion(lambda size: count(size, 32), 64)
+    assert grows_in_proportion(lambda columns: count(64, columns), 32)
 
 
 @pytest.mark.solver_timing

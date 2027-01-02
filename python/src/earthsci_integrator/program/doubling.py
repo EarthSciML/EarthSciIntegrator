@@ -298,7 +298,10 @@ class StepDoubling:
     def recorded(
         self, records: Records, times: tuple[jax.Array, jax.Array, jax.Array], last: jax.Array
     ) -> Records:
-        """Return the records with the two halves of an accepted trial."""
+        """Return the records with the two halves of an accepted trial, if the run keeps its
+        history."""
+        if not self.context.options.history:
+            return records
         t, middle, end = times
         for begin, stop, ends in ((t, middle, jnp.bool_(False)), (middle, end, last)):
             row = IntervalRecords(

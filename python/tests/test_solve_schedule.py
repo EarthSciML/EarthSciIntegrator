@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 
 import plain_solve as plain
-from earthsci_integrator import ReplayMismatchError, UnsupportedError, gradient, replay, run
+from agree import assert_agree
+from earthsci_integrator import ReplayMismatchError, replay, run
 from earthsci_integrator.host import driver
 from earthsci_integrator.host.tape import SolveRecord, Tape, read_tape, write_tape
 from earthsci_integrator.operators.interface import AlgebraicEquations, DenseLayout
@@ -16,8 +17,6 @@ from earthsci_integrator.operators.toy import toy_problem
 from earthsci_integrator.operators.toy_algebraic import ToyResidual
 from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.schedule import (
-    Adjoint,
-    Functional,
     Newton,
     SequenceNode,
     StrangNode,
@@ -148,7 +147,7 @@ def test_a_replay_takes_the_solutions_from_the_tape(recorded, tmp_path):
     tape = read_tape(tmp_path / "run.tape.jsonl")
     assert tape == forward.tape
     again = replay(spec, tape)
-    np.testing.assert_array_equal(again.states, forward.states)
+    assert_agree(again.states, forward.states)
     assert again.tape == tape
     assert set(again.solves) == {0}  # it evaluates nothing
 
@@ -207,14 +206,3 @@ def test_nothing_moves_to_or_from_the_host_during_a_segment(monkeypatch):
     node = schedule(problem, recover=(Underrelax(0.5),))
     assert run(spec_of(problem, node, dt=0.25)).succeeded
     assert calls
-
-
-def test_a_gradient_names_the_solve_node():
-    problem = coupled_problem()
-    node = SequenceNode(id="root", children=(solve_node(problem, "middle", **NEWTON),))
-    spec = spec_of(problem, node, dt=0.5)
-    functional = Functional(reduction="sum", variable="x", over="final")
-    config = replace(spec.config, adjoint=Adjoint(functional=functional, wrt=("u0",)))
-    with pytest.raises(UnsupportedError, match="solve") as error:
-        gradient(replace(spec, config=config))
-    assert error.value.node == "middle"

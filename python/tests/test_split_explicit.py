@@ -223,7 +223,7 @@ def test_the_work_of_a_step():
     assert (int(counts.jacobians[0]), int(counts.factorizations[0])) == (7, 7)
 
 
-def test_every_stage_ends_exactly_where_the_step_formula_says():
+def test_every_stage_ends_exactly_where_the_step_formula_says(host_callbacks):
     """The fast operator records the times it is called at, by a callback."""
     seen = []
 

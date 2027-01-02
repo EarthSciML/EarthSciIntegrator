@@ -84,6 +84,7 @@ def run_identity(
     u0: np.ndarray,
     p: np.ndarray,
     device: str,
+    rounding: str,
 ) -> dict[str, Any]:
     """Return the fields that a file and the run that resumes from it must share."""
     config = context.config
@@ -107,6 +108,7 @@ def run_identity(
         "start_sha256": start.hexdigest(),
         "compiler": "jax",
         "device_kind": device,
+        "rounding": rounding,
     }
 
 
@@ -119,6 +121,7 @@ _MISMATCHES = {
     "plan_sha256": "restart_run_mismatch: written under another plan",
     "compiler": "restart_run_mismatch: written with another compiler",
     "device_kind": "restart_run_mismatch: written on another kind of device",
+    "rounding": "restart_run_mismatch: written with another rounding",
     "start_sha256": "restart_run_mismatch: written by a run with another initial state or "
     "parameters",
 }

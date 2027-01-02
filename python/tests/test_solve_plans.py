@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import load_plan, replay, run
 from earthsci_integrator.host.tape import SolveRecord
 from earthsci_integrator.operators.toy import toy_problem
@@ -128,7 +129,7 @@ def test_solves_after_a_leaf_that_reads_the_unknown():
 def test_a_plan_is_replayed_from_its_tape(case):
     spec, forward = solved(case)
     again = replay(spec, forward.tape)
-    np.testing.assert_array_equal(again.states, forward.states)
+    assert_agree(again.states, forward.states)
     assert again.tape == forward.tape
 
 

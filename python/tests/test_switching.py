@@ -13,7 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from earthsci_integrator import Capacities, UnsupportedError, gradient, replay, run
+from agree import assert_same_choices
+from earthsci_integrator import Capacities, UnsupportedError, replay, run
 from earthsci_integrator.host.replay import Spans
 from earthsci_integrator.host.tape import LeafRecord
 from earthsci_integrator.operators.sites import discover, independent_cells
@@ -24,11 +25,9 @@ from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.method import Equations
 from earthsci_integrator.schedule import (
-    Adjoint,
     Control,
     Domain,
     FrozenOperator,
-    Functional,
     SequenceNode,
 )
 from hand_built import failing, leaf
@@ -475,8 +474,7 @@ def test_a_macro_step_that_is_taken_again_decides_again():
     most = max(r.accepted for r in whole.tape.records if isinstance(r, LeafRecord))
     options = replace(spec.options, capacities=Capacities(accepted_steps=most + 1))
     again = run(replace(spec, options=options))
-    assert again.tape == whole.tape
-    np.testing.assert_array_equal(again.final_state, whole.final_state)
+    assert_same_choices(again, whole)
 
 
 def test_a_run_that_fails_returns_the_state_before_the_macro_step():
@@ -504,15 +502,6 @@ def test_surfaces_inside_a_composite_node():
     np.testing.assert_allclose(pair.final_state, alone.final_state, rtol=1e-13)
 
 
-def test_the_adjoint_is_refused():
-    spec = crossing()
-    functional = Functional(reduction="sum", variable="x0", over="final")
-    adjoint = Adjoint(functional=functional, wrt=("u0",))
-    with pytest.raises(UnsupportedError, match="adjoint of a leaf that locates") as error:
-        gradient(replace(spec, config=replace(spec.config, adjoint=adjoint)))
-    assert error.value.node == "root"
-
-
 def test_only_aligned_array_reads_prove_independence():
     variables = {"x": unknown(0.0, "cell")}
     rate = op("ifelse", op("<", at("M.x"), 0.0), 1.0, at("M.x"))
@@ -527,7 +516,7 @@ def test_only_aligned_array_reads_prove_independence():
 
 
 @pytest.mark.parametrize("sliding", [False, True])
-def test_independent_cells_take_constant_grid_calls(sliding):
+def test_independent_cells_take_constant_grid_calls(sliding, host_callbacks):
     def calls(n):
         seen = []
 
@@ -554,7 +543,7 @@ def test_independent_cells_take_constant_grid_calls(sliding):
     assert calls(4) == calls(64) == (2, 2 if sliding else 0)
 
 
-def test_rejected_crossing_below_dtmin(monkeypatch):
+def test_rejected_crossing_below_dtmin(monkeypatch, host_callbacks):
     attempts = []
     original = switching.Watcher.ending
 
@@ -608,7 +597,7 @@ def test_frozen_fault_at_initial_surface():
     assert found.fault.check == 4
 
 
-def test_rk4_location_only_evaluates_stages(monkeypatch):
+def test_rk4_location_only_evaluates_stages(monkeypatch, host_callbacks):
     searches = []
     original = switching.Watcher.ending
 
