@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 /// A Jacobian over a solve's unknowns: `(row, column)` positions to values.
 pub type Entries = BTreeMap<(usize, usize), f64>;
 /// A residual's Jacobian at the values of its frozen observeds.
-type JacobianAt<'a> = dyn Fn(&[Vec<f64>]) -> Result<Entries, String> + 'a;
+type JacobianAt<'a> = dyn Fn(&[Vec<f64>]) -> Result<FormedEntries, String> + 'a;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Where a bound's value comes from (spec/plan.md §5.9.7).
@@ -36,6 +36,12 @@ pub type Observed = BTreeMap<String, Vec<f64>>;
 /// The frozen observeds (each column-major, in order) and, when the frozen
 /// residual document gives it (D245), the residual `G` at the unknowns.
 pub type ValuesWithResidual = (Vec<Vec<f64>>, Option<Vec<f64>>);
+
+#[doc(hidden)]
+pub enum FrozenJacobian<'a> {
+    Full(&'a [f64], Option<&'a [Vec<f64>]>),
+    Held(&'a dyn Fn(usize) -> f64, &'a HeldElements, &'a [Vec<f64>]),
+}
 
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), evaluated
 /// at a model state `x`.
@@ -141,6 +147,41 @@ pub trait FrozenEval: Send + Sync {
         p: &[f64],
         t: f64,
     ) -> Result<Entries, String>;
+    /// Fill a solve's buffers directly when the evaluator emits individual terms.
+    #[doc(hidden)]
+    fn jacobian_into(
+        &self,
+        at: FrozenJacobian<'_>,
+        p: &[f64],
+        t: f64,
+        out: &mut JacobianEntries,
+    ) -> Result<(), String> {
+        let tree = match at {
+            FrozenJacobian::Full(x, None) => self.jacobian(x, p, t)?,
+            FrozenJacobian::Full(x, Some(o)) => self.jacobian_at(x, o, p, t)?,
+            FrozenJacobian::Held(x, held, o) => self.jacobian_held(x, held, o, p, t)?,
+        };
+        out.sorted.extend(tree);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    fn jacobian_selected_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        points: &[(usize, usize, usize)],
+        out: &mut JacobianEntries,
+    ) -> Result<(), String> {
+        out.sorted
+            .extend(self.jacobian_selected(x, held, frozen, p, t, points)?);
+        Ok(())
+    }
+
     #[doc(hidden)]
     fn select_jacobian(
         &self,
@@ -1918,7 +1959,8 @@ type EntryList = Vec<((usize, usize), f64)>;
 /// operators meet; where each belongs in the sorted list is kept, and found
 /// anew only when the keys handed over are others.
 #[derive(Default)]
-struct JacobianEntries {
+#[doc(hidden)]
+pub struct JacobianEntries {
     /// The entries as handed over.
     terms: EntryList,
     /// The keys `slots` was found for.
@@ -1931,6 +1973,13 @@ struct JacobianEntries {
 }
 
 impl JacobianEntries {
+    pub(crate) fn points(&mut self, points: &[(usize, usize, usize)], du: &[f64]) {
+        self.terms.clear();
+        self.terms
+            .extend(points.iter().map(|&(s, r, c)| ((r, c), du[s])));
+        self.sum();
+    }
+
     /// Sums `terms` by key into `sorted`, each sum from zero in the order
     /// handed over.
     fn sum(&mut self) {
@@ -1947,9 +1996,38 @@ impl JacobianEntries {
             keys.extend(terms.iter().map(|e| e.0));
             order.clear();
             order.extend(0..keys.len());
-            order.sort_unstable_by_key(|&i| keys[i]);
             slots.clear();
             slots.resize(keys.len(), 0);
+            // Stable byte passes, column before row. Reuse slots as
+            // scratch until the order is known, even when active cells change.
+            if !keys.is_sorted() {
+                for column in [true, false] {
+                    let part = |i: usize| if column { keys[i].1 } else { keys[i].0 };
+                    let mut high = order.iter().map(|&i| part(i)).max().unwrap_or(0);
+                    let mut shift = 0;
+                    while high != 0 {
+                        let byte = |i| (part(i) >> shift) & 255usize;
+                        let mut next = [0; 256];
+                        for &i in order.iter() {
+                            next[byte(i)] += 1;
+                        }
+                        let mut start = 0;
+                        for count in &mut next {
+                            let n = *count;
+                            *count = start;
+                            start += n;
+                        }
+                        for &i in order.iter() {
+                            let at = &mut next[byte(i)];
+                            slots[*at] = i;
+                            *at += 1;
+                        }
+                        std::mem::swap(order, slots);
+                        high >>= 8;
+                        shift += 8;
+                    }
+                }
+            }
             let mut slot = 0;
             for (n, &i) in order.iter().enumerate() {
                 if n > 0 && keys[order[n - 1]] != keys[i] {
@@ -3898,53 +3976,58 @@ fn attempt<T: Scalar>(
         let mut shift: Option<Vec<f64>> = None;
         let mut a = match (m.kind, fz) {
             (MethodKind::Picard, Some(f)) => {
-                let mut form = |values: &[Vec<f64>], jac: &JacobianAt| -> Result<Entries, String> {
-                    if frelax.is_empty() {
-                        crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                        return jac(values);
-                    }
-                    let mut ob = values.to_vec();
-                    if let Some(prev) = &obar {
-                        for &(i, w) in frelax {
-                            for (e, (a, b)) in values[i].iter().zip(&prev[i]).enumerate() {
-                                ob[i][e] = w * a + (1.0 - w) * b;
+                let evaluate = |at: FrozenJacobian<'_>| {
+                    let mut a = FormedEntries::empty(entries);
+                    f.jacobian_into(at, p, r.t, &mut a.of)?;
+                    Ok::<_, String>(a)
+                };
+                let mut form =
+                    |values: &[Vec<f64>], jac: &JacobianAt| -> Result<FormedEntries, String> {
+                        if frelax.is_empty() {
+                            crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
+                            return jac(values);
+                        }
+                        let mut ob = values.to_vec();
+                        if let Some(prev) = &obar {
+                            for &(i, w) in frelax {
+                                for (e, (a, b)) in values[i].iter().zip(&prev[i]).enumerate() {
+                                    ob[i][e] = w * a + (1.0 - w) * b;
+                                }
                             }
                         }
-                    }
-                    let jo = jac(values)?;
-                    let jb = jac(&ob)?;
-                    crate::profile::solve_count(crate::profile::Counter::Jacobians, 2);
-                    let mut sh = vec![0.0; nz];
-                    for (&(row, col), v) in &jb {
-                        sh[row] += v * z[col];
-                    }
-                    for (&(row, col), v) in &jo {
-                        sh[row] -= v * z[col];
-                    }
-                    shift = Some(sh);
-                    obar = Some(ob);
-                    Ok(jb)
-                };
+                        let jo = jac(values)?;
+                        let jb = jac(&ob)?;
+                        crate::profile::solve_count(crate::profile::Counter::Jacobians, 2);
+                        let mut sh = vec![0.0; nz];
+                        for &((row, col), v) in jb.iter() {
+                            sh[row] += v * z[col];
+                        }
+                        for &((row, col), v) in jo.iter() {
+                            sh[row] -= v * z[col];
+                        }
+                        shift = Some(sh);
+                        obar = Some(ob);
+                        Ok(jb)
+                    };
                 if let Some(held) = picard_cells {
                     r.read_state(&z, |x| {
                         let values = Values::filled(entries.map(|e| &e.values), |v| {
                             let (vals, g) = (&mut v.observeds, &mut v.g);
                             (f.values_held_into(held, x, None, p, r.t, vals, g)).map(drop)
                         })?;
-                        form(&values, &|o| f.jacobian_held(x, held, o, p, r.t))
+                        form(&values, &|o| evaluate(FrozenJacobian::Held(x, held, o)))
                     })
                 } else {
                     let x = r.state_f64(&z);
                     if frelax.is_empty() {
                         crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                        f.jacobian(&x, p, r.t)
+                        evaluate(FrozenJacobian::Full(&x, None))
                     } else {
                         form(&f.values(&x, p, r.t).map_err(fail)?, &|o| {
-                            f.jacobian_at(&x, o, p, r.t)
+                            evaluate(FrozenJacobian::Full(&x, Some(o)))
                         })
                     }
                 }
-                .map(|a| FormedEntries::listed(entries, a))
                 .map_err(fail)?
             }
             _ if blockwise => {
@@ -7089,6 +7172,38 @@ impl FrozenEval for RestrictedFrozen {
         Ok(self.renumber(self.inner.jacobian_at(x, frozen, p, t)?))
     }
 
+    fn jacobian_into(
+        &self,
+        at: FrozenJacobian<'_>,
+        p: &[f64],
+        t: f64,
+        out: &mut JacobianEntries,
+    ) -> Result<(), String> {
+        match at {
+            FrozenJacobian::Held(x, held, o) => self.inner.jacobian_selected_into(
+                x,
+                held,
+                o,
+                p,
+                t,
+                self.points.as_deref().expect("selected points"),
+                out,
+            ),
+            FrozenJacobian::Full(..) => {
+                self.inner.jacobian_into(at, p, t, out)?;
+                out.sorted.retain_mut(|((row, col), _)| {
+                    let (Ok(r), Ok(c)) = (self.pos.binary_search(row), self.pos.binary_search(col))
+                    else {
+                        return false;
+                    };
+                    (*row, *col) = (r, c);
+                    true
+                });
+                Ok(())
+            }
+        }
+    }
+
     fn jacobian_at_cells(&self) -> bool {
         self.points.is_some() && self.inner.jacobian_at_cells()
     }
@@ -7291,13 +7406,20 @@ mod kept_buffers {
             ((0, 0), 0.1),
             ((1, 0), -1e16),
         ];
+        let changed = [
+            ((256, 1), 0.5),
+            ((1, 256), 1e16),
+            ((1, 1), -0.0),
+            ((1, 256), -1e16),
+            ((1, 256), 1.0),
+        ];
         let other = [((2, 2), 3.0), ((0, 2), 0.5), ((2, 2), 0.25)];
         let bits = |e: &[((usize, usize), f64)]| -> Vec<_> {
             e.iter().map(|&(k, v)| (k, v.to_bits())).collect()
         };
         let mut buffer = std::ptr::null();
         // The same keys with other values, other keys, and the first again.
-        for (case, terms) in [&first[..], &first[..], &other[..], &first[..]]
+        for (case, terms) in [&first[..], &first[..], &changed[..], &other[..], &first[..]]
             .into_iter()
             .enumerate()
         {
@@ -7320,6 +7442,30 @@ mod kept_buffers {
             a.retain(|&((row, _), _)| row == 0);
         }
         assert_eq!(node.jacobians.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn relaxed_picard_reuses_two_independent_point_buffers() {
+        let node = SolveEntries::new(0);
+        let points = [(0, 1, 1), (1, 0, 0), (2, 1, 1)];
+        let form = |du: &[f64]| {
+            let mut a = FormedEntries::empty(Some(&node));
+            a.of.points(&points, du);
+            a
+        };
+        let mut previous = None;
+        for x in [1.0, 2.0] {
+            let current = form(&[x, 3.0, 4.0]);
+            let relaxed = form(&[5.0, x, 6.0]);
+            assert_eq!(current[..], [((0, 0), 3.0), ((1, 1), x + 4.0)]);
+            assert_eq!(relaxed[..], [((0, 0), x), ((1, 1), 11.0)]);
+            let mut buffers = [current.of.terms.as_ptr(), relaxed.of.terms.as_ptr()];
+            buffers.sort();
+            if let Some(old) = previous {
+                assert_eq!(buffers, old);
+            }
+            previous = Some(buffers);
+        }
     }
 
     #[test]
