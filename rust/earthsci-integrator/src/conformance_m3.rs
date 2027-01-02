@@ -322,7 +322,7 @@ pub fn resume_and_concurrent_runs(
     let index = fwd.tape.index();
     for k in 0..fwd.checkpoints.len() - 1 {
         let cp = &fwd.checkpoints[k];
-        let (t0, delta) = match index.get(k.to_string().as_str()) {
+        let (t0, delta) = match index.get(&crate::tape::Invocation::macro_step(k)) {
             Some(TapeRecord::Macro { t, dt, .. }) => (*t, *dt),
             _ => return Err(format!("no macro record {k}")),
         };
@@ -375,9 +375,7 @@ pub fn resume_and_concurrent_runs(
             ..
         } = r
         {
-            let leaf = path.split_once('/').map_or(path.as_str(), |x| x.1);
-            let leaf = leaf.split('#').next().unwrap_or(leaf);
-            if !first.insert(leaf.to_string()) {
+            if !first.insert(path.node()) {
                 relisted += sh.iter().filter(|s| s.cells.is_some()).count();
             } else if sh.iter().any(|s| s.cells.is_none()) {
                 return Err("a shard's first record does not list its cells".into());

@@ -56,7 +56,7 @@ type ColumnSlots = Vec<HashMap<usize, usize>>;
 /// Sparse storage for independent blocks, with dense storage for small
 /// layouts, sparse columns for large layouts, or slots from a certified
 /// pattern shared by all lanes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct SparseBlockMatrix<T> {
     blocks: Blocks,
     /// Uniform and mixed blocks: where each block's dense, column-major
@@ -70,6 +70,37 @@ pub struct SparseBlockMatrix<T> {
     pub(crate) data: Vec<T>,
     /// Off-pattern entries within a reduced block become negative zero after -J.
     implicit_zero: T,
+}
+
+impl<T: Clone> Clone for SparseBlockMatrix<T> {
+    fn clone(&self) -> Self {
+        Self {
+            blocks: self.blocks.clone(),
+            layout: self.layout.clone(),
+            stored: self.stored.clone(),
+            columns: self.columns.clone(),
+            data: self.data.clone(),
+            implicit_zero: self.implicit_zero.clone(),
+        }
+    }
+
+    /// `of`, in the memory this matrix has where that is enough.
+    fn clone_from(&mut self, of: &Self) {
+        let Self {
+            blocks,
+            layout,
+            stored,
+            columns,
+            data,
+            implicit_zero,
+        } = self;
+        blocks.clone_from(&of.blocks);
+        layout.clone_from(&of.layout);
+        stored.clone_from(&of.stored);
+        columns.clone_from(&of.columns);
+        data.clone_from(&of.data);
+        implicit_zero.clone_from(&of.implicit_zero);
+    }
 }
 
 impl<T: Scalar> SparseBlockMatrix<T> {
@@ -588,12 +619,7 @@ impl<T: Scalar> SparseBlockLu<T> {
         }
         if has_row_scaling(&self.rs) {
             if let Some(original) = &mut self.original {
-                original.data.clone_from(&matrix.data);
-                original.stored.clone_from(&matrix.stored);
-                original.columns.clone_from(&matrix.columns);
-                original.layout.clone_from(&matrix.layout);
-                original.blocks.clone_from(&matrix.blocks);
-                original.implicit_zero = matrix.implicit_zero;
+                original.clone_from(matrix);
             } else {
                 self.original = Some(matrix.clone());
             }

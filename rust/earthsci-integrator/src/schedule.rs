@@ -17,7 +17,10 @@ use crate::leaf::{
 };
 use crate::operator::{Call, ColumnVariables, MapOperator, Operator, Structure};
 use crate::restart::{RestartFile, RestartFrom, RestartSpec, SinkPosition};
-use crate::tape::{Checkpoint, FileCheckpoints, LeafPersist, Retcode, Tape, TapeRecord};
+use crate::tape::{
+    Checkpoint, FileCheckpoints, Invocation, LeafPersist, NodeId, Occurrences, Retcode, Tape,
+    TapeRecord,
+};
 use crate::toy::ToyProblem;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::{Controller, ControllerKind};
@@ -84,6 +87,15 @@ impl NodeRounds {
             Self::DirectMasked => Some(lockstep::Lockstep::Direct { compact: false }),
         }
     }
+
+    /// The driver of the groups of a subcycle under `tolerance`.
+    fn trials(self) -> Option<lockstep::Lockstep> {
+        match self {
+            Self::Off | Self::Rerun => None,
+            Self::Direct => Some(lockstep::Lockstep::Trials { compact: true }),
+            Self::DirectMasked => Some(lockstep::Lockstep::Trials { compact: false }),
+        }
+    }
 }
 
 pub use lockstep::direct_served;
@@ -102,31 +114,31 @@ pub fn lockstep_batch(lanes: usize, groups: usize, threads: usize, min: usize) -
 #[derive(Debug, Clone)]
 pub enum SNode {
     Leaf {
-        id: String,
+        id: NodeId,
         idx: usize,
     },
     Map {
-        id: String,
+        id: NodeId,
         idx: usize,
     },
     Sequence {
-        id: String,
+        id: NodeId,
         children: Vec<SNode>,
         increments: Option<SequenceIncrements>,
     },
     Strang {
-        id: String,
+        id: NodeId,
         children: Vec<SNode>,
     },
     Subcycle {
-        id: String,
+        id: NodeId,
         child: Box<SNode>,
         n: usize,
     },
     /// A `subcycle` under `limits` (spec/run-config.md §4.8, D132): the
     /// limits are `Schedule::limits[limits]`.
     AdaptiveSubcycle {
-        id: String,
+        id: NodeId,
         child: Box<SNode>,
         limits: usize,
         /// The number of leading children of its sequence run at each
@@ -141,7 +153,7 @@ pub enum SNode {
     /// against `tolerance`. Without `group` there is one group, the whole
     /// model state, and `sets` is empty.
     GroupedSubcycle {
-        id: String,
+        id: NodeId,
         sets: Arc<[String]>,
         groups: Vec<GroupRun>,
         limits: Option<usize>,
@@ -154,20 +166,20 @@ pub enum SNode {
     /// invocation that contains some `phase + k·period`, over the time since
     /// the end of its previous firing.
     Every {
-        id: String,
+        id: NodeId,
         child: Box<SNode>,
         period: f64,
         phase: f64,
     },
     /// A `solve` node (spec/run-config.md §4.10).
     Solve {
-        id: String,
+        id: NodeId,
         idx: usize,
     },
     /// A `split_explicit` node (spec/run-config.md §4.11, D175): the spec
     /// is `Schedule::splits[idx]`.
     SplitExplicit {
-        id: String,
+        id: NodeId,
         idx: usize,
     },
 }
@@ -930,11 +942,11 @@ impl LimitSpec {
         p: &[f64],
         t: f64,
         g: usize,
-    ) -> Result<(f64, String), Error> {
+    ) -> Result<(f64, &str), Error> {
         // With a cell program, the limit reads only the values it needs at
         // the active group's cells.
         let read = |j: usize| u[j].to_f64();
-        let (mut best, mut src) = (f64::INFINITY, String::new());
+        let (mut best, mut src) = (f64::INFINITY, "");
         for e in &self.entries {
             let (v, s) = match e {
                 LimitEntry::Observed(name, f) => {
@@ -947,9 +959,9 @@ impl LimitSpec {
                             g + 1
                         ))
                     })?;
-                    (v, name.clone())
+                    (v, &name[..])
                 }
-                LimitEntry::Max(d) => (*d, "max".to_string()),
+                LimitEntry::Max(d) => (*d, "max"),
             };
             if v.is_nan() {
                 return Err(Error::Run(format!(
@@ -1007,7 +1019,7 @@ impl LimitSpec {
         let (h, reason) = if best <= tau - t {
             (best, src)
         } else {
-            (tau - t, tail.to_string())
+            (tau - t, tail)
         };
         let (h, isstop) = crate::leaf::stop_rule(t, h, tau);
         // A step too small to move the clock at `t` would never advance it.
@@ -1016,7 +1028,7 @@ impl LimitSpec {
                 "DtLessThanMin: step limit {reason} gives h = {h}, which does not advance t = {t}"
             )));
         }
-        Ok((h, reason, isstop))
+        Ok((h, reason.to_string(), isstop))
     }
 }
 
@@ -1225,7 +1237,7 @@ impl<T: Scalar> Schedule<T> {
     ) -> Result<Self, Error> {
         let mut s = Schedule {
             root: SNode::Map {
-                id: String::new(),
+                id: "".into(),
                 idx: 0,
             },
             leaves: Vec::new(),
@@ -1261,8 +1273,7 @@ impl<T: Scalar> Schedule<T> {
         s.static_patterns.clear();
         s.restrictions.clear();
         s.scale_inputs = ScaleInputs::default();
-        let mut ids = std::collections::HashSet::new();
-        check_ids(&s.root, &mut ids)?;
+        number_nodes(&mut s.root, &mut HashMap::new(), false)?;
         // §6.14 (D262): the spans, by the ids of their sequences' children.
         if !pb.handed.is_empty() {
             let root = &s.root;
@@ -1312,7 +1323,7 @@ impl<T: Scalar> Schedule<T> {
                 )));
             }
         }
-        let id_or = |id: &Option<String>| id.clone().unwrap_or_else(|| path.to_string());
+        let id_or = |id: &Option<String>| NodeId::from(id.as_deref().unwrap_or(path));
         Ok(match node {
             Node::Leaf(l) => {
                 let id = id_or(&l.id);
@@ -1449,7 +1460,7 @@ impl<T: Scalar> Schedule<T> {
                     .then(|| crate::algebraic::SolveTeam::of(&ops, &info.dofs))
                     .flatten();
                 self.solves.push(SolveSpec {
-                    id: id.clone(),
+                    id: id.to_string(),
                     ops,
                     initial,
                     pnames: Arc::clone(&self.pnames),
@@ -1499,7 +1510,7 @@ impl<T: Scalar> Schedule<T> {
                     _ => m.writes(),
                 };
                 self.maps.push(MapSpec {
-                    id: id.clone(),
+                    id: id.to_string(),
                     writes,
                     op: m,
                     bind: BindKind::Node,
@@ -1910,7 +1921,7 @@ impl<T: Scalar> Schedule<T> {
             },
         );
         Ok(SNode::GroupedSubcycle {
-            id: id.to_string(),
+            id: id.into(),
             sets: Arc::from(sets),
             groups,
             limits,
@@ -2147,6 +2158,10 @@ impl SNode {
 
     /// The node's id.
     pub fn id(&self) -> &str {
+        self.node_id()
+    }
+
+    fn node_id(&self) -> &NodeId {
         match self {
             SNode::Leaf { id, .. }
             | SNode::Map { id, .. }
@@ -2162,28 +2177,38 @@ impl SNode {
     }
 }
 
-fn check_ids(n: &SNode, seen: &mut std::collections::HashSet<String>) -> Result<(), Error> {
-    let (id, kids): (&String, Vec<&SNode>) = match n {
+/// Gives each node its number, and refuses an id that two nodes have. The
+/// copies of one child that a grouped subcycle runs (`copy`: a second one or
+/// later) have its ids and its numbers.
+fn number_nodes(n: &mut SNode, ids: &mut HashMap<String, NodeId>, copy: bool) -> Result<(), Error> {
+    let (id, kids): (&mut NodeId, Vec<(&mut SNode, bool)>) = match n {
         SNode::Leaf { id, .. }
         | SNode::Map { id, .. }
         | SNode::Solve { id, .. }
         | SNode::SplitExplicit { id, .. } => (id, vec![]),
         SNode::Sequence { id, children, .. } | SNode::Strang { id, children } => {
-            (id, children.iter().collect())
+            (id, children.iter_mut().map(|c| (c, copy)).collect())
         }
         SNode::Subcycle { id, child, .. }
         | SNode::AdaptiveSubcycle { id, child, .. }
-        | SNode::Every { id, child, .. } => (id, vec![child.as_ref()]),
-        // The groups' children are copies of one child, with its ids.
+        | SNode::Every { id, child, .. } => (id, vec![(child.as_mut(), copy)]),
         SNode::GroupedSubcycle { id, groups, .. } => {
-            (id, groups.iter().take(1).map(|g| &g.child).collect())
+            let children = groups.iter_mut().map(|g| &mut g.child);
+            let kids = children.enumerate().map(|(k, c)| (c, copy || k > 0));
+            (id, kids.collect())
         }
     };
-    if !seen.insert(id.clone()) {
-        return Err(Error::Config(format!("duplicate node id {id:?}")));
-    }
-    for k in kids {
-        check_ids(k, seen)?;
+    *id = match ids.get(&**id) {
+        Some(of) if copy => of.clone(),
+        Some(_) => return Err(Error::Config(format!("duplicate node id {:?}", &**id))),
+        None => {
+            let id = id.numbered(ids.len());
+            ids.insert(id.to_string(), id.clone());
+            id
+        }
+    };
+    for (kid, copy) in kids {
+        number_nodes(kid, ids, copy)?;
     }
     Ok(())
 }
@@ -4140,6 +4165,10 @@ impl<T> CompactAdjRecord<T> {
 /// Executes the schedule over one macro step.
 #[path = "schedule_lockstep.rs"]
 mod lockstep;
+#[path = "schedule_trial_lanes.rs"]
+mod trial_lanes;
+#[path = "schedule_trials.rs"]
+mod trials;
 
 /// What an independent group run left (D208): merged in
 /// group order by [`Exec::groups_parallel`].
@@ -4150,7 +4179,7 @@ struct GroupDone<T> {
     /// The persistent state of the group's leaves in [`GroupRun::leaves`] order.
     persist: Vec<LeafPersist>,
     tape: Vec<TapeRecord>,
-    occ: HashMap<String, usize>,
+    occ: Occurrences,
     rhs_calls: u64,
     integral: f64,
     invocation_failure: Option<InvocationFailure>,
@@ -4184,9 +4213,24 @@ fn put_own<T: Scalar>(u: &mut [T], writes: &[usize], own: &[T]) {
 /// The macro-step parameters, shared with trial snapshots and group
 /// scopes once a map has replaced the initial slice.
 #[derive(Clone)]
-enum ExecParams<'a> {
+pub(crate) enum ExecParams<'a> {
     Borrowed(&'a [f64]),
     Owned(Arc<Vec<f64>>),
+}
+
+impl ExecParams<'_> {
+    /// The parameters of a group's run for its leaf's: the vector `run` of
+    /// the subcycle itself while no map has replaced it, so that documents
+    /// find their forcing sets by its parameter scope (D260).
+    fn of_run<'b>(&self, run: &'b [f64]) -> ExecParams<'b> {
+        match self {
+            Self::Borrowed(p) => {
+                debug_assert!(std::ptr::eq(*p, run));
+                ExecParams::Borrowed(run)
+            }
+            Self::Owned(p) => ExecParams::Owned(Arc::clone(p)),
+        }
+    }
 }
 
 impl std::ops::Deref for ExecParams<'_> {
@@ -4247,7 +4291,7 @@ impl<'a, T: Scalar> ExecSeed<'a, T> {
             sample: None,
             rhs_calls: 0,
             integral: 0.0,
-            occ: HashMap::new(),
+            occ: Occurrences::new(),
             tight_newton: self.tight_newton,
             every_last: self.every_last.clone(),
             t_start: self.t_start,
@@ -4310,7 +4354,7 @@ struct Exec<'a, 's, T: Scalar> {
     persist: &'a mut [LeafPersist],
     /// The schedule index of the first entry when a node lane holds a group slice.
     persist_start: usize,
-    replay: Option<&'a HashMap<&'a str, &'a TapeRecord>>,
+    replay: Option<&'a HashMap<&'a Invocation, &'a TapeRecord>>,
     tape_out: Vec<TapeRecord>,
     adj: Option<Vec<CompactAdjRecord<T>>>,
     /// Output times strictly inside this macro step, for a root leaf.
@@ -4324,7 +4368,7 @@ struct Exec<'a, 's, T: Scalar> {
     rhs_calls: u64,
     /// The integral term's increment over this macro step (D26).
     integral: f64,
-    occ: HashMap<String, usize>,
+    occ: Occurrences,
     invocation_failure: Option<InvocationFailure>,
     /// Converge implicit stages to roundoff (spec/adjoint.md §7.2).
     tight_newton: bool,
@@ -4340,43 +4384,32 @@ struct Exec<'a, 's, T: Scalar> {
     stop: Option<(&'a std::sync::atomic::AtomicUsize, usize)>,
 }
 
-/// A run error's invocation path and local group occurrence. Its byte range
+/// A run error's invocation, as its group counts it. Its byte range
 /// identifies the path without touching other paths in the diagnostics.
 struct InvocationFailure {
-    id: String,
-    occurrence: usize,
+    of: Invocation,
     path: std::ops::Range<usize>,
 }
 
 impl InvocationFailure {
-    fn new(
-        id: &str,
-        occurrence: usize,
-        path: &str,
-        mut before: String,
-        after: &str,
-    ) -> (Error, Self) {
+    fn new(of: &Invocation, mut before: String, after: &str) -> (Error, Self) {
         let start = before.len();
-        before.push_str(path);
+        before.push_str(&of.to_string());
         let end = before.len();
         before.push_str(after);
         (
             Error::Run(before),
             Self {
-                id: id.to_owned(),
-                occurrence,
+                of: of.clone(),
                 path: start..end,
             },
         )
     }
 
-    fn renumber(self, error: &mut Error, macro_index: usize, base: &HashMap<String, usize>) {
+    fn renumber(mut self, error: &mut Error, before: &Occurrences) {
         if let Error::Run(message) = error {
-            let occurrence = self.occurrence + base.get(&self.id).copied().unwrap_or_default();
-            message.replace_range(
-                self.path,
-                &invocation_path(macro_index, &self.id, occurrence),
-            );
+            self.of.after(before);
+            message.replace_range(self.path, &self.of.to_string());
         }
     }
 }
@@ -4503,56 +4536,6 @@ pub fn first_pair_size(a: f64, h: f64, hmax: f64) -> f64 {
     }
 }
 
-/// A record a group made with occurrence numbers from 0 (`local`, its
-/// counts) gets the occurrence it has when the groups run one after
-/// another: the count `base` the groups before it reached, plus its own.
-fn renumber_path(
-    r: &mut TapeRecord,
-    macro_index: usize,
-    local: &HashMap<String, usize>,
-    base: &HashMap<String, usize>,
-) {
-    let path = match r {
-        TapeRecord::Leaf { path, .. }
-        | TapeRecord::Subcycle { path, .. }
-        | TapeRecord::Map { path, .. }
-        | TapeRecord::Macro { path, .. }
-        | TapeRecord::Solve { path, .. } => path,
-    };
-    let prefix = format!("{macro_index}/");
-    let Some(rest) = path.strip_prefix(&prefix) else {
-        return;
-    };
-    let (id, k) = if local.contains_key(rest) {
-        (rest.to_string(), 0)
-    } else {
-        match rest.rsplit_once('#') {
-            Some((id, k)) if local.contains_key(id) => match k.parse::<usize>() {
-                Ok(k) => (id.to_string(), k),
-                Err(_) => return,
-            },
-            _ => return,
-        }
-    };
-    let b = base.get(&id).copied().unwrap_or(0);
-    *path = invocation_path(macro_index, &id, b + k);
-}
-
-/// Whether `path` is an [`invocation_path`] of the node `id`.
-fn names_leaf(path: &str, id: &str) -> bool {
-    path.split_once('/')
-        .and_then(|(_, rest)| rest.strip_prefix(id))
-        .is_some_and(|k| k.is_empty() || k.starts_with('#'))
-}
-
-fn invocation_path(macro_index: usize, id: &str, occurrence: usize) -> String {
-    if occurrence == 0 {
-        format!("{macro_index}/{id}")
-    } else {
-        format!("{macro_index}/{id}#{occurrence}")
-    }
-}
-
 impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn group_done(
         self,
@@ -4585,16 +4568,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     ) -> R {
         let s = &self.sched.solves[idx];
         let initial = self.solve_initial(&s.info.dofs, &s.initial);
+        let warm_start;
         let warm = if s.warm_initial {
             Cow::Borrowed(initial.as_ref())
         } else {
-            Cow::Owned(
-                s.info
-                    .dofs
-                    .iter()
-                    .map(|&j| u[j].to_f64())
-                    .collect::<Vec<_>>(),
-            )
+            warm_start = s
+                .entries
+                .start_values(s.info.dofs.iter().map(|&j| u[j].to_f64()));
+            Cow::Borrowed(&warm_start[..])
         };
         // D217: on the run's threads, outside any cell
         // scope of a subcycle's group.
@@ -4639,7 +4620,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// ([`crate::algebraic::start_solve`]).
     fn start_solve(&self, idx: usize, u: &mut [T], t0: f64, p: &[f64]) -> SolveStart {
         let s = &self.sched.solves[idx];
-        // The kernel takes solves on the state itself.
         self.solve_at(idx, u, t0, true, |a| {
             crate::algebraic::start_solve(
                 a.r,
@@ -4693,7 +4673,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let mut started = self.start_solve(idx, u, t0, p);
         if let Some(job) = started.job() {
             let batch = (!compact).then(|| self.solve_cells(idx));
-            crate::algebraic::relax_lanes(&mut [&mut *job], batch);
+            crate::algebraic::relax_lanes(&mut [job], batch);
             if let Some(e) = job.broken() {
                 return Err(Error::Run(e.to_string()));
             }
@@ -4707,25 +4687,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         cells.expect("checked by solve_shares_calls").0.n_cells()
     }
 
-    fn path(&mut self, id: &str) -> String {
-        let occurrence = self.occ.entry(id.to_string()).or_insert(0);
-        let path = invocation_path(self.macro_index, id, *occurrence);
-        *occurrence += 1;
-        path
+    /// A new invocation of the node.
+    fn path(&mut self, id: &NodeId) -> Invocation {
+        Invocation::of_node(self.macro_index, id, self.occ.count(id))
     }
 
-    fn invocation_error(&mut self, id: &str, path: &str, before: String, after: &str) -> Error {
-        let occurrence = self.occ[id] - 1;
-        let (error, invocation_failure) =
-            InvocationFailure::new(id, occurrence, path, before, after);
+    fn invocation_error(&mut self, path: &Invocation, before: String, after: &str) -> Error {
+        let (error, invocation_failure) = InvocationFailure::new(path, before, after);
         if self.stop.is_some() {
             self.invocation_failure = Some(invocation_failure);
         }
         error
     }
 
-    fn recorded(&self, path: &str) -> Result<Option<&'a TapeRecord>, Error> {
-        let replay: Option<&'a HashMap<&'a str, &'a TapeRecord>> = self.replay;
+    fn recorded(&self, path: &Invocation) -> Result<Option<&'a TapeRecord>, Error> {
+        let replay: Option<&'a HashMap<&'a Invocation, &'a TapeRecord>> = self.replay;
         match replay {
             None => Ok(None),
             Some(ix) => ix
@@ -4740,7 +4716,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     /// invocation's, with the same number of substeps `n` (spec/tape.md §3).
     fn check_subcycle(
         &self,
-        path: &str,
+        path: &Invocation,
         t0: f64,
         delta: f64,
         n: usize,
@@ -5012,719 +4988,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         Ok(progress.substeps)
     }
 
-    /// Group `g`'s substeps under `tolerance` (spec/methods.md §18.3): step
-    /// doubling, each pair of half substeps compared with one whole one on
-    /// the group's error elements, sized by an I controller of the child's
-    /// order (D210; γ 0.9, qmin 0.2, qmax 10) from a first pair estimated
-    /// from the child's leaves (D211), and capped by the limits at the
-    /// group. Each trial holds the observeds `tolerance.hold` names at
-    /// their first values in it (D209). A discarded run leaves no record on
-    /// the tape and the persistent state of the group's leaves as it found
-    /// it. Returns the number of substeps, two per accepted pair.
-    #[allow(clippy::too_many_arguments)]
-    fn group_doubling(
-        &mut self,
-        gr: &GroupRun,
-        after: usize,
-        spec: Option<&LimitSpec>,
-        g: usize,
-        tol: &GroupTolerance,
-        u: &mut [T],
-        t0: f64,
-        t1: f64,
-    ) -> Result<usize, Error> {
-        const GAMMA: f64 = 0.9;
-        const QMIN: f64 = 0.2;
-        const QMAX: f64 = 10.0;
-        #[derive(Clone, Copy)]
-        struct LocatedEvent {
-            end: f64,
-            crossed_size: f64,
-            probe_end: Option<f64>,
-        }
-        let reltol = tol.reltol;
-        let expo = 1.0 / (f64::from(tol.order) + 1.0);
-        let loc = tol.locate.as_ref().map(|l| {
-            let leaves = gr.leaves.iter().map(|&k| &self.sched.leaves[k]);
-            let active = ActiveGroupLocate::new(l, leaves);
-            let masks = active.masks();
-            (active, masks)
-        });
-        let (loc, masks) = loc.unzip();
-        let loc = loc.as_ref();
-        let mut masks = masks.unwrap_or_default();
-        // The trials run in `u` itself and keep only the group's values,
-        // at the DOFs its child writes (every DOF when it may write
-        // anywhere): each starts from the trial's start values there, and
-        // the rest of `u` is the same in every trial (spec/methods.md
-        // §18.5). `at` is a DOF's position among them.
-        let all: Vec<usize>;
-        let writes: &[usize] = match &gr.writes {
-            Some(w) => w,
-            None => {
-                all = (0..u.len()).collect();
-                &all
-            }
-        };
-        let at = |j: usize| writes.binary_search(&j).expect("a written DOF");
-        let err_at: Vec<usize> = gr.err.iter().map(|&j| at(j)).collect();
-        let skipped_at: Vec<usize> = gr.skipped.iter().map(|&j| at(j)).collect();
-        let own = |u: &[T]| -> Vec<T> { writes.iter().map(|&j| u[j]).collect() };
-        // D289: what a kept Jacobian's key holds of the state and the
-        // parameters. A child that may write anywhere may change them all.
-        let reuse_mode = tol.jacobian_reuse_mode();
-        let varies = group_varies(reuse_mode, || crate::leaf::GroupVaries {
-            state: writes.to_vec(),
-            params: match gr.writes {
-                Some(_) => increment_params(&gr.child),
-                None => (0..self.p.len()).collect(),
-            },
-        });
-        let keep_jacobians = |a: f64| {
-            varies
-                .clone()
-                .map(|v| crate::leaf::JacReuseScope::enter::<T>(a, reuse_mode, v))
-        };
-        // D310: a trial's solves start with the matrices its start holds.
-        let chords = crate::kept_chord::KeptChordScope::enter();
-        let gr_tol = Tolerances::new(gr.abstol.clone(), reltol);
-        let mut a = t0;
-        let mut progress = crate::profile::GroupProgress::new(g);
-        let mut proposal = f64::NAN;
-        // D212: the leading nodes' run at the end of an accepted trial that
-        // was tested for crossing, which the next trial starts from: their
-        // history, their records' range and the regime they leave.
-        let mut carried: Option<(Vec<Vec<f64>>, usize, usize, Regime)> = None;
-        // D212: after an accepted event trial, the regimes at the start and
-        // the end of the trial that crossed.
-        let mut pre_event: Option<(Regime, Regime)> = None;
-        while a != t1 {
-            self.check_stop()?;
-            // Keep this start's Jacobians through retries and the locator,
-            // then discard them when an accepted pair moves the start.
-            let mut reuse = keep_jacobians(a);
-            let (history, r0, r1, mut regime) = match carried.take() {
-                Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
-                None => {
-                    let r0 = self.tape_out.len();
-                    let history = self.lead(&gr.child, after, u, a)?;
-                    let r1 = self.tape_out.len();
-                    chords.accept();
-                    // After an event, the regime of the switched
-                    // iterate the event trial repeats: its end is in it by
-                    // construction, which a fresh evaluation need not
-                    // confirm where the regime comes of a solve converged
-                    // only to its tolerance.
-                    let regime = match (loc, &pre_event) {
-                        (Some(_), Some((_, post))) => Some(post.clone()),
-                        (Some(l), None) => Some(l.eval(u, &self.p, a)?),
-                        (None, _) => None,
-                    };
-                    (history, r0, r1, regime)
-                }
-            };
-            let lim = match spec {
-                Some(s) => s.limit_at(u, &self.p, a, g)?.0,
-                None => f64::INFINITY,
-            };
-            // The tolerances of the trials from here (spec/run-config.md
-            // §4.2): a repeated trial starts from the same state.
-            let scales = crate::abstol::NamedAbstol::at(
-                gr.named_abstol.as_deref(),
-                &gr_tol,
-                &|j| u[j].to_f64(),
-                u.len(),
-                &self.p,
-                a,
-                &|j| self.sched.leaves[gr.leaves[0]].dof_names.describe(j),
-            )?;
-            let y: Vec<T> = own(u);
-            // A trial's error leaves `u` at the trial's start, as it was.
-            macro_rules! tr {
-                ($e:expr) => {
-                    match $e {
-                        Ok(v) => v,
-                        Err(e) => {
-                            put_own(u, writes, &y);
-                            return Err(e);
-                        }
-                    }
-                };
-            }
-            let persist: Vec<LeafPersist> =
-                gr.leaves.iter().map(|&k| self.persist[k].clone()).collect();
-            let occ = self.occ.clone();
-            // The parameters too: a map with parameter targets (D146) in
-            // the child changes them.
-            let params = self.p.clone();
-            let restore = |this: &mut Self, mark: usize| {
-                this.tape_out.truncate(mark);
-                for (&k, p) in gr.leaves.iter().zip(&persist) {
-                    this.persist[k] = p.clone();
-                }
-                this.occ = occ.clone();
-                this.p = params.clone();
-                chords.discard();
-            };
-            // Estimate the first pair after the leading nodes unless configured.
-            let first = proposal.is_nan();
-            if first {
-                let most = lim.min(t1 - a);
-                proposal = match tol.first_step {
-                    Some(h) => first_pair_size(a, h.min(most), most),
-                    None => self.first_pair(gr, u, a, most, &scales, tol.order),
-                };
-            }
-            let mut h = proposal.min(lim).min(t1 - a);
-            // D212: every leaf holds the located regimes at their values
-            // at the trial's start.
-            let hold_at = |regime: &Option<Regime>| {
-                let preset: Arc<crate::forcing::Preset> = match (loc, regime) {
-                    (Some(l), Some(r)) => {
-                        let n = l.located.len();
-                        r.copied("switching values pinned for a trial", n);
-                        Arc::new(crate::forcing::Preset {
-                            values: r.values[..n].to_vec(),
-                            held: r.held.clone(),
-                        })
-                    }
-                    _ => Arc::default(),
-                };
-                move || {
-                    (!tol.hold.is_empty())
-                        .then(|| TrialHoldScope::enter_with(tol.masks.clone(), preset.clone()))
-                }
-            };
-            // D315: an invocation that starts on a threshold takes the
-            // regimes the solution enters, those after a short run.
-            let mut entered = None;
-            if let (true, Some(l), Some(ra)) = (first, loc, &regime) {
-                let b = a + start_run_size(a, h);
-                if b < a + h && l.on_threshold(&masks, ra) {
-                    let mark = self.tape_out.len();
-                    let scope = hold_at(&regime)();
-                    tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
-                    drop(scope);
-                    tr!(self.lead(&gr.child, after, u, b));
-                    let rb = tr!(l.eval(u, &self.p, b));
-                    restore(self, mark);
-                    put_own(u, writes, &y);
-                    if l.changed(&masks, ra, &rb).contains(&true) {
-                        entered = Some(rb);
-                    }
-                }
-            }
-            if entered.is_some() {
-                regime = entered;
-                // The Jacobians of the run are those of the regimes left, and
-                // so are the solves' kept ones (spec/methods.md §18.3).
-                chords.clear();
-                drop(reuse.take());
-                reuse = keep_jacobians(a);
-            }
-            let hold_scope = hold_at(&regime);
-            // Over the group's values (`err_at`, `skipped_at`).
-            let trial_error = |coarse: Option<&[T]>, fine: &[T]| {
-                // D213: non-finite pure outputs reject the trial even
-                // though they do not contribute to the norm.
-                if skipped_at.iter().any(|&j| {
-                    coarse.is_some_and(|v| !v[j].to_f64().is_finite())
-                        || !fine[j].to_f64().is_finite()
-                }) {
-                    return f64::NAN;
-                }
-                match coarse {
-                    None if err_at.iter().all(|&j| fine[j].to_f64().is_finite()) => 0.0,
-                    None => f64::NAN,
-                    Some(v) if !err_at.is_empty() => {
-                        let mut sum = 0.0;
-                        for (&j, &at) in err_at.iter().zip(&scales.abstol) {
-                            let (u0, v1, v2) = (y[j].to_f64(), v[j].to_f64(), fine[j].to_f64());
-                            let sc = at + reltol * u0.abs().max(v2.abs());
-                            let r = (v2 - v1) / sc;
-                            sum += r * r;
-                        }
-                        (sum / err_at.len() as f64).sqrt()
-                    }
-                    Some(_) => 0.0,
-                }
-            };
-            let mut rejected_end = None;
-            // Why the last trial's leaf gave no finite state, when it did.
-            let mut unstable: Option<Error> = None;
-            // Verify the error just before the switch before taking the
-            // event pair across it.
-            let mut event: Option<LocatedEvent> = None;
-            // D212: the regimes at the start and the end of the trial that
-            // crossed.
-            let mut event_from: Option<(Regime, Regime)> = None;
-            loop {
-                tr!(self.check_stop());
-                // Once a trial is rejected, the landing tolerance must not
-                // snap its shorter retry back to the same endpoint; an event
-                // trial ends where the location put it.
-                let probe = event.and_then(|e| e.probe_end).is_some();
-                let b = match event {
-                    Some(e) => e.probe_end.unwrap_or(e.end),
-                    None if rejected_end.is_none() && crate::leaf::stop_rule(a, h, t1).1 => t1,
-                    None => a + h,
-                };
-                let m = a + (b - a) / 2.0;
-                if !(a < m && m < b) || rejected_end.is_some_and(|end| b >= end) {
-                    tr!(unstable.take().map_or(Ok(()), Err));
-                    tr!(Err(Error::Run(format!(
-                        "DtLessThanMin: cannot bisect a shorter subcycle trial at t = {a} with h = {h}"
-                    ))));
-                }
-                let mark = self.tape_out.len();
-                progress.trials += 1;
-                // A leaf's step that gives a non-finite state rejects the
-                // trial, as a non-finite error does (spec/methods.md §18.3).
-                macro_rules! run {
-                    ($e:expr) => {
-                        if let Err(e) = $e {
-                            // An adaptive leaf has shortened its step already.
-                            let retry = matches!(
-                                self.tape_out[mark..].last(),
-                                Some(TapeRecord::Leaf {
-                                    path,
-                                    retcode: Retcode::Unstable,
-                                    ..
-                                }) if gr.leaves.iter().any(|&k| {
-                                    let leaf = &self.sched.leaves[k];
-                                    leaf.dt_mode != crate::leaf::DtMode::Adaptive
-                                        && names_leaf(path, &leaf.id)
-                                })
-                            );
-                            if !retry {
-                                put_own(u, writes, &y);
-                                return Err(e);
-                            }
-                            unstable = Some(e);
-                            restore(self, mark);
-                            progress.rejected += 1;
-                            rejected_end = Some(b);
-                            event = None;
-                            event_from = None;
-                            h = (b - a) * QMIN;
-                            continue;
-                        }
-                    };
-                }
-                // D209: the trial's held observeds, from its first step on.
-                let trial = hold_scope();
-                // One substep over [a, b], compared with and then
-                // discarded. For events, compare on the pre-switch side,
-                // then take only the two halves over the event interval.
-                let (y1, p1) = if event.is_none() || probe {
-                    put_own(u, writes, &y);
-                    run!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
-                    let y1 = own(u);
-                    let p1 = probe.then(|| self.p.clone());
-                    restore(self, mark);
-                    (Some(y1), p1)
-                } else {
-                    (None, None)
-                };
-                // Two over [a, m] and [m, b]. D273: the second's steps take
-                // the first's factors.
-                put_own(u, writes, &y);
-                let role = reuse.as_ref().and_then(|r| r.first_run::<T>());
-                run!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
-                drop(role);
-                let rm = self.tape_out.len();
-                let mut hm = tr!(self.lead(&gr.child, after, u, m));
-                // D215: a trial tested for crossing is tested at its
-                // midpoint too, after the leading nodes there.
-                let rmid = match (loc, &regime, event) {
-                    (Some(l), Some(_), None) => Some(tr!(l.eval(u, &self.p, m))),
-                    _ => None,
-                };
-                // The midpoint's leading records belong to the second half.
-                let rm1 = self.tape_out.len();
-                self.stamp_solves(rm..rm1, b - m);
-                let role = reuse.as_ref().and_then(|r| r.second_run::<T>());
-                run!(self.rest(&gr.child, after, &mut hm, u, m, b));
-                drop(role);
-                let y2 = own(u);
-                drop(trial);
-                let mut e = trial_error(y1.as_deref(), &y2);
-                // D223: a failed comparison across regimes can include a
-                // jump. Estimate the error of the two halves against four
-                // quarters in the starting regime. Passing probes do not
-                // need the extra leading solve on the coarse endpoint.
-                if e.is_finite() && e > 1.0 {
-                    if let (Some(p1), Some(yb), Some(l), Some(ra)) = (p1, y1, loc, &regime) {
-                        restore(self, mark);
-                        self.p = p1;
-                        put_own(u, writes, &yb);
-                        let coarse_regime = self
-                            .lead(&gr.child, after, u, b)
-                            .and_then(|_| l.eval(u, &self.p, b));
-                        restore(self, mark);
-                        if coarse_regime
-                            .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
-                        {
-                            let counts = (self.rhs_calls, self.integral, self.stop_states.len());
-                            // D219 uses a separate point cache for the probe.
-                            // D273 keeps the trial's matrix, with no pair role.
-                            let _reuse = (reuse_mode == crate::leaf::JacobianReuse::Start)
-                                .then(|| keep_jacobians(a))
-                                .flatten();
-                            let quarters = self.probe_quarters(
-                                &gr.child,
-                                after,
-                                l,
-                                &masks,
-                                ra,
-                                (&mut *u, writes, &y),
-                                history.clone(),
-                                a,
-                                b,
-                                &hold_scope,
-                            );
-                            restore(self, mark);
-                            self.rhs_calls = counts.0;
-                            self.integral = counts.1;
-                            self.stop_states.truncate(counts.2);
-                            if let Ok(Some(y4)) = quarters {
-                                e = 2.0 * trial_error(Some(&y4), &y2);
-                            }
-                        }
-                    }
-                }
-                let q = if e == 0.0 {
-                    1.0 / QMAX
-                } else {
-                    (e.powf(expo) / GAMMA).clamp(1.0 / QMAX, 1.0 / QMIN)
-                };
-                if e <= 1.0 {
-                    if let Some(e) = &mut event {
-                        if e.probe_end.take().is_some() {
-                            restore(self, mark);
-                            continue;
-                        }
-                    }
-                    // D212: a trial not located is tested for crossing at
-                    // its end, after the leading nodes the next trial
-                    // starts from, and (D215) at its midpoint: a trial
-                    // whose midpoint is past a switch can end in the
-                    // regime it started in, its maps and solves having
-                    // taken the new one at the midpoint and its leaves
-                    // the held one after it.
-                    if let (Some(l), Some(ra), None, Some(rmid)) = (loc, &regime, event, &rmid) {
-                        // What the leading nodes at b change besides the
-                        // state, to drop their run when no trial follows.
-                        let (occ_b, p_b) = (self.occ.clone(), self.p.clone());
-                        let rb0 = self.tape_out.len();
-                        put_own(u, writes, &y2);
-                        let hb = tr!(self.lead(&gr.child, after, u, b));
-                        let rb1 = self.tape_out.len();
-                        let rb = tr!(l.eval(u, &self.p, b));
-                        // Right after an event, the elements it changed
-                        // that change again are taken held, for the rest
-                        // of the invocation.
-                        let all = either(l.changed(&masks, ra, &rb), &l.changed(&masks, ra, rmid));
-                        if let Some((pre, post)) = &pre_event {
-                            masks = l.without_repeats(&masks, (pre, post), ra, &rb);
-                            masks = l.without_repeats(&masks, (pre, post), ra, rmid);
-                        }
-                        let live = masks.clone();
-                        let changed =
-                            either(l.changed(&live, ra, &rb), &l.changed(&live, ra, rmid));
-                        let slides = !changed.iter().any(|&c| c) && all.iter().any(|&c| c);
-                        if changed.iter().any(|&c| c) {
-                            // It crossed: located, neither accepted nor
-                            // rejected.
-                            restore(self, mark);
-                            let mut mon = l.monitors(&live, &changed, ra, &rb);
-                            for x in l.monitors(&live, &changed, ra, rmid) {
-                                if !mon.iter().any(|y| (y.0, y.1) == (x.0, x.1)) {
-                                    mon.push(x);
-                                }
-                            }
-                            let (lo, hi, rhi) = tr!(self.locate_regime(
-                                gr,
-                                after,
-                                l,
-                                &live,
-                                &mon,
-                                ra,
-                                rmid,
-                                rb,
-                                (&mut *u, writes, &y),
-                                &history,
-                                a,
-                                b,
-                                reltol,
-                                reuse.as_ref(),
-                                &|| hold_scope(),
-                                &restore,
-                                mark,
-                            ));
-                            let end = if hi == b - a { b } else { a + hi };
-                            let left = a + lo;
-                            let mid = a + (left - a) / 2.0;
-                            crate::lanes::count(&LOCATE_STATS[0], 1);
-                            event = Some(LocatedEvent {
-                                end,
-                                crossed_size: b - a,
-                                probe_end: (a < mid && mid < left).then_some(left),
-                            });
-                            event_from = Some((ra.clone(), rhi));
-                            h = end - a;
-                            continue;
-                        }
-                        // Not crossed, or, right after an event, crossed
-                        // only the switches it took again: back (a sliding
-                        // surface, where both regimes drive the state to
-                        // the switch) or once more (a switch the event did
-                        // not take, as where the regime comes of a solve
-                        // converged only to its tolerance). That trial is
-                        // taken held, as without `locate` (D209).
-                        if slides {
-                            crate::lanes::count(&LOCATE_STATS[1], 1);
-                        }
-                        self.stamp_solves(r0..r1, b - a);
-                        proposal = (b - a) / q;
-                        if b == t1 {
-                            // No trial follows in this invocation: the state
-                            // at t1 is y2, as without `locate`, and the run
-                            // of the leading nodes at t1 is dropped (the next
-                            // invocation runs them at its own start).
-                            self.tape_out.truncate(rb0);
-                            self.occ = occ_b;
-                            self.p = p_b;
-                            put_own(u, writes, &y2);
-                        } else {
-                            // `u` holds the state the leading nodes left.
-                            carried = Some((hb, rb0, rb1, rb));
-                        }
-                        chords.accept();
-                        a = b;
-                        progress.substeps += 2;
-                        pre_event = None;
-                        break;
-                    }
-                    put_own(u, writes, &y2);
-                    self.stamp_solves(r0..r1, b - a);
-                    proposal = match event {
-                        Some(e) => e.crossed_size,
-                        None => (b - a) / q,
-                    };
-                    pre_event = event_from.take();
-                    if pre_event.is_some() {
-                        chords.clear();
-                    } else {
-                        chords.accept();
-                    }
-                    a = b;
-                    progress.substeps += 2;
-                    break;
-                }
-                restore(self, mark);
-                progress.rejected += 1;
-                unstable = None;
-                rejected_end = Some(b);
-                event = None;
-                event_from = None;
-                h = if e.is_finite() {
-                    (b - a) / q
-                } else {
-                    (b - a) * QMIN
-                };
-                h = h.min(lim).min(t1 - a);
-            }
-        }
-        Ok(progress.substeps)
-    }
-
-    /// Four steps on the pre-switch interval, with the same starting
-    /// regime as the two halves. Only use the estimate when every boundary
-    /// remains in that regime on the live masks (D223). They run in `u`
-    /// from the group's values `y` at its written DOFs `writes`, and the
-    /// estimate is the group's values there.
-    #[allow(clippy::too_many_arguments)]
-    fn probe_quarters(
-        &mut self,
-        child: &SNode,
-        after: usize,
-        locate: &ActiveGroupLocate<'_>,
-        masks: &[Option<Vec<bool>>],
-        regime: &Regime,
-        (u, writes, y): (&mut [T], &[usize], &[T]),
-        mut history: Vec<Vec<f64>>,
-        a: f64,
-        b: f64,
-        scope: &impl Fn() -> Option<TrialHoldScope>,
-    ) -> Result<Option<Vec<T>>, Error> {
-        let m = a + (b - a) / 2.0;
-        let times = [a, a + (m - a) / 2.0, m, m + (b - m) / 2.0, b];
-        if times.windows(2).any(|t| t[0] >= t[1]) {
-            return Ok(None);
-        }
-        let crossed = |state: &[T], params: &[f64], t| {
-            locate
-                .eval(state, params, t)
-                .map(|r| locate.changed(masks, regime, &r).iter().any(|&c| c))
-        };
-        let trial = scope();
-        put_own(u, writes, y);
-        for (i, t) in times.windows(2).enumerate() {
-            if i != 0 {
-                history = self.lead(child, after, u, t[0])?;
-                if crossed(u, &self.p, t[0])? {
-                    return Ok(None);
-                }
-            }
-            self.rest(child, after, &mut history, u, t[0], t[1])?;
-        }
-        drop(trial);
-        let y4: Vec<T> = writes.iter().map(|&j| u[j]).collect();
-        self.lead(child, after, u, b)?;
-        Ok((!crossed(u, &self.p, b)?).then_some(y4))
-    }
-
-    /// Locates the switch of a trial from `a` to `b` that crossed
-    /// (spec/methods.md §18.6, D212, D214, D215): the bracket `(lo, hi]` of
-    /// trial sizes, at most [`relative_location_tol`] wide, such that the
-    /// second run of a trial of size `lo` is in the regime `ra` of its
-    /// start at its midpoint and its end and that of size `hi` is not. Each
-    /// iterate runs the two halves in `u` from the group's values `y` (at
-    /// its written DOFs `writes`) the leading nodes left at `a` (their
-    /// `history`) under the trial holds `scope` gives,
-    /// evaluates the switching document after the leading nodes at its
-    /// midpoint and at its end, and is discarded (`restore` to `mark`).
-    /// [`SwitchLocator`](crate::locate::SwitchLocator) picks the iterates
-    /// from `φ` over the monitors `mon` (the trial's at its midpoint `rm`
-    /// and end `rb`). One more run, [`LOCATION_SHARE`] of the trial (the
-    /// location tolerance, where that is more) past
-    /// `hi`, then resolves the switches that rounding splits at `hi`
-    /// (D303). Returns `lo`, the size the event trial takes and the regime
-    /// at its end: those of the run past `hi` when its end has switched,
-    /// else `hi` and its iterate's (the crossed trial's when no iterate
-    /// switched). A bracket still wider than the tolerance after 200
-    /// iterates ends the run with `LocationFailure` (spec/methods.md §12).
-    #[allow(clippy::too_many_arguments)]
-    fn locate_regime(
-        &mut self,
-        gr: &GroupRun,
-        after: usize,
-        l: &ActiveGroupLocate<'_>,
-        masks: &[Option<Vec<bool>>],
-        mon: &[(usize, usize, f64)],
-        ra: &Regime,
-        rm: &Regime,
-        rb: Regime,
-        (u, writes, y): (&mut [T], &[usize], &[T]),
-        history: &[Vec<f64>],
-        a: f64,
-        b: f64,
-        reltol: f64,
-        reuse: Option<&crate::leaf::JacReuseScope>,
-        scope: &dyn Fn() -> Option<TrialHoldScope>,
-        restore: &dyn Fn(&mut Self, usize),
-        mark: usize,
-    ) -> Result<(f64, f64, Regime), Error> {
-        let mut tol = relative_location_tol(a, b, reltol);
-        let (coarse, fine) = (tol, fine_location_tol(a, b).min(tol));
-        let mut loc = crate::locate::SwitchLocator::new(
-            b - a,
-            tol,
-            located_phi(mon, ra),
-            run_phi(mon, rm, &rb),
-            !mon.is_empty(),
-        );
-        // Only the bracket search needs the midpoint regime.
-        macro_rules! iterate {
-            ($x:expr $(, $midpoint:ident)?) => {{
-                let (bx, mx) = (a + $x, a + $x / 2.0);
-                let trial = scope();
-                put_own(u, writes, y);
-                let role = reuse.and_then(|r| r.first_run::<T>());
-                self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
-                drop(role);
-                let mut hm = self.lead(&gr.child, after, u, mx)?;
-                $($midpoint = l.eval(u, &self.p, mx)?;)?
-                let role = reuse.and_then(|r| r.second_run::<T>());
-                self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
-                drop(role);
-                drop(trial);
-                self.lead(&gr.child, after, u, bx)?;
-                let r = l.eval(u, &self.p, bx)?;
-                restore(self, mark);
-                r
-            }};
-        }
-        let h = b - a;
-        let mut rhi = None;
-        let mut several = l.several(masks, ra, &[rm, &rb]);
-        // The run past the bracket found another switch.
-        let mut close = false;
-        loop {
-            while let Some(x) = (several || close || loc.hi() - loc.lo() > coarse)
-                .then(|| loc.next())
-                .flatten()
-            {
-                crate::lanes::count(&LOCATE_STATS[2], 1);
-                let rmx;
-                let r = iterate!(x, rmx);
-                // D215: switched at its midpoint or its end.
-                let switched = l.changed(masks, ra, &rmx).iter().any(|&c| c)
-                    || l.changed(masks, ra, &r).iter().any(|&c| c);
-                loc.update(x, switched, run_phi(mon, &rmx, &r));
-                if switched {
-                    several = l.several(masks, ra, &[&rmx, &r]);
-                    rhi = Some((rmx, r));
-                }
-            }
-            let width = loc.hi() - loc.lo();
-            if width > if several || close { tol } else { coarse } {
-                return Err(Error::Run(format!(
-                    "LocationFailure: the switch of a trial from t = {a} to {b} is bracketed in ({}, {}] after {} iterates, wider than {tol} (spec/methods.md §18.6)",
-                    a + loc.lo(),
-                    a + loc.hi(),
-                    loc.iterates()
-                )));
-            }
-            // Under the old rates a trial can cross a second threshold that
-            // the first switch would have kept it from: where several
-            // elements have switched, location goes on at the fine
-            // tolerance until the bracket's end holds one.
-            if !several || width <= fine {
-                // D303: at `hi` rounding decides which of the switches of
-                // one quantity have switched. Past it by the margin all
-                // have, and the event trial ends there.
-                let x = loc.hi() + (LOCATION_SHARE * h).max(fine);
-                let inside = x < h;
-                let (x, past) = if inside {
-                    (x, iterate!(x))
-                } else {
-                    (h, rb.clone())
-                };
-                // The margin can replace the first switch with another.
-                let (mid, end) = rhi.as_ref().map_or((rm, &rb), |(m, r)| (m, r));
-                let done = width <= fine || !l.several(masks, ra, &[mid, end, &past]);
-                if inside {
-                    crate::lanes::count(&LOCATE_STATS[if done { 3 } else { 2 }], 1);
-                }
-                if done {
-                    if l.changed(masks, ra, &past).iter().any(|&c| c) {
-                        return Ok((loc.lo(), x, past));
-                    }
-                    // Back in the start's regime there: the switched
-                    // iterate stands.
-                    return Ok((loc.lo(), loc.hi(), rhi.map_or(rb, |(_, r)| r)));
-                }
-                // Another switch right after the first: only the fine
-                // tolerance tells whether rounding separates them.
-                close = true;
-            }
-            tol = fine;
-            loc.tighten(tol);
-        }
-    }
-
     /// The size of a group's first step-doubling pair (spec/methods.md
     /// §18.3, D211): the first step of spec/methods.md §9 over the group's
     /// error elements, with the subcycle's tolerances and the child's
@@ -5852,7 +5115,11 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         if let Some(leaves) = self.lockstep_leaves(groups, after, limits, tolerance) {
             return Some(lockstep::Lockstep::Leaves(leaves));
         }
-        NodeRounds::from(self.sched.group_nodes.load(Ordering::Relaxed))
+        let rounds = NodeRounds::from(self.sched.group_nodes.load(Ordering::Relaxed));
+        if self.lockstep_trials(groups, after, tolerance) {
+            return rounds.trials();
+        }
+        rounds
             .lockstep()
             .filter(|_| self.lockstep_nodes(groups, limits, tolerance))
     }
@@ -5966,9 +5233,19 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // together.
             let cap = lanes.min(groups.len().div_ceil(threads.max(1))).max(1);
             debug_assert!(lockstep_batch(lanes, groups.len(), threads, 2) == Some(cap));
-            let batches: Vec<&[usize]> = order.chunks(cap).collect();
+            // A batch of trials holds more groups than places: a group that
+            // is done gives its place to the next.
+            let size = match ls {
+                lockstep::Lockstep::Trials { compact: true } => {
+                    groups.len().div_ceil(threads.max(1))
+                }
+                _ => cap,
+            };
+            let batches: Vec<&[usize]> = order.chunks(size).collect();
             let workers = threads.min(batches.len()).max(1);
-            let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
+            let factors = || StaticLanes::for_batches(workers, cap);
+            let limit = limits.map(|k| &self.sched.limits[k]);
+            let spec = || limit.expect("checked by lockstep_leaves");
             let run_batch = || {
                 let _profile = crate::profile::enter(profile.clone());
                 let _params = params.clone().enter();
@@ -5985,21 +5262,21 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             leaves,
                             batch,
                             sets,
-                            spec,
+                            spec(),
                             u0,
                             &model,
                             persist,
                             t0,
                             t1,
                             &first_failed,
-                            StaticLanes::for_batches(workers, cap),
+                            factors(),
                         ),
                         lockstep::Lockstep::Nodes => lockstep::node_batch(
                             &seed,
                             groups,
                             batch,
                             sets,
-                            spec,
+                            spec(),
                             after,
                             u0,
                             &model,
@@ -6007,6 +5284,24 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t0,
                             t1,
                             &first_failed,
+                        ),
+                        lockstep::Lockstep::Trials { compact } => trial_lanes::trial_batch(
+                            &seed,
+                            groups,
+                            batch,
+                            cap,
+                            sets,
+                            limit,
+                            after,
+                            tolerance.expect("checked by lockstep_trials"),
+                            *compact,
+                            u0,
+                            &model,
+                            persist,
+                            t0,
+                            t1,
+                            &first_failed,
+                            factors(),
                         ),
                         lockstep::Lockstep::Direct { compact } => {
                             let batch: Vec<_> = batch.iter().map(|&g| (0, g)).collect();
@@ -6022,7 +5317,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 groups,
                                 &batch,
                                 sets,
-                                spec,
+                                spec(),
                                 after,
                                 *compact,
                                 t0,
@@ -6153,16 +5448,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             // The group's invocation paths continue each id's occurrences
             // from the groups before it (spec/tape.md §1).
             for mut r in d.tape {
-                renumber_path(&mut r, self.macro_index, &d.occ, &self.occ);
+                r.path_mut().after(&self.occ);
                 self.tape_out.push(r);
             }
             let mut n = d.n;
             if let (Some(failure), Err(error)) = (d.invocation_failure, &mut n) {
-                failure.renumber(error, self.macro_index, &self.occ);
+                failure.renumber(error, &self.occ);
             }
-            for (id, k) in d.occ {
-                *self.occ.entry(id).or_insert(0) += k;
-            }
+            self.occ.add(&d.occ);
             self.rhs_calls += d.rhs_calls;
             debug_assert!(d.integral == 0.0, "no group has an integrand");
             counts.push(n?);
@@ -6184,7 +5477,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     fn leaf_record(
         &mut self,
         idx: usize,
-        path: String,
+        path: Invocation,
         t0: f64,
         delta: f64,
         out: &crate::leaf::LeafOutcome<T>,
@@ -6229,7 +5522,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 .filter_map(|o| o.fault().map(|f| format!("; operator {}: {f}", o.name())))
                 .collect();
             return Err(self.invocation_error(
-                &leaf.id,
                 &path,
                 format!(
                     "leaf {} ({}) returned {:?} at ",
@@ -6517,6 +5809,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let path = self.path(id);
                 let s = &self.sched.solves[*idx];
                 let params = increment_params.unwrap_or(&self.p);
+                let solved;
                 let (z, last_pass) = match self.recorded(&path)? {
                     // Replay: the recorded converged unknowns, bit for bit, on
                     // the replay for the reverse pass; at perturbed inputs the
@@ -6564,7 +5857,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         } else {
                             z.clone()
                         };
-                        (z, last_pass.clone())
+                        (Cow::Owned(z), last_pass.clone())
                     }
                     Some(_) => {
                         return Err(Error::Run(format!("replay: {path} is not a solve record")))
@@ -6592,16 +5885,16 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 started,
                             )
                         });
-                        let o = o?;
+                        solved = o?;
+                        let o = &*solved;
                         if !o.ok {
                             return Err(self.invocation_error(
-                                id,
                                 &path,
                                 format!("solve node {id} ("),
                                 &format!(") did not converge at t = {t0} (SolveFailure)"),
                             ));
                         }
-                        let active = crate::algebraic::active_sets(&s.info, &o);
+                        let active = crate::algebraic::active_sets(&s.info, o);
                         // Each target's values at the elements the node
                         // writes (spec/tape.md §2): its group's.
                         let mut last_pass = Vec::new();
@@ -6609,7 +5902,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             for &(e, _) in pairs {
                                 last_pass.push(o.last_pass_at(k, e).ok_or_else(|| {
                                     self.invocation_error(
-                                        id,
                                         &path,
                                         format!("solve node {id} ("),
                                         "): the relax last_pass values are shorter than its targets",
@@ -6627,7 +5919,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             active,
                             last_pass: last_pass.clone(),
                         });
-                        (o.z, last_pass)
+                        (Cow::Borrowed(&o.z[..]), last_pass)
                     }
                 };
                 if self.replay.is_some() {
@@ -6642,7 +5934,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             path: path.clone(),
                             t: t0,
                             dt: delta,
-                            z: z.clone(),
+                            z: z.to_vec(),
                             iterations: *iterations,
                             recover: recover.clone(),
                             active: active.clone(),
@@ -6650,7 +5942,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         });
                     }
                 }
-                for (&j, &v) in s.info.dofs.iter().zip(&z) {
+                for (&j, &v) in s.info.dofs.iter().zip(&*z) {
                     u[j] = T::from_f64(v);
                 }
                 // D221: each `last_pass` target from its observed at the
@@ -6658,7 +5950,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let targets = || s.last_pass.iter().flat_map(|(_, pairs)| pairs);
                 if last_pass.len() != targets().count() {
                     return Err(self.invocation_error(
-                        id,
                         &path,
                         format!("solve node {id} ("),
                         "): the relax last_pass values are not one per element of its targets",
@@ -6689,13 +5980,17 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 phase,
             } => {
                 if next_firing(*period, *phase, t0) < t1 {
-                    let a = self.every_last.get(id).copied().unwrap_or(self.t_start);
+                    let a = self
+                        .every_last
+                        .get(id.as_str())
+                        .copied()
+                        .unwrap_or(self.t_start);
                     let min_map_time = self.min_map_time;
                     self.min_map_time = min_map_time.max(t0);
                     let result = self.exec(child, u, a, t1, false);
                     self.min_map_time = min_map_time;
                     result?;
-                    self.every_last.insert(id.clone(), t1);
+                    self.every_last.insert(id.to_string(), t1);
                 }
             }
             SNode::AdaptiveSubcycle {
@@ -6744,12 +6039,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 // The next leading node, a solve or a map,
                                 // carries the exact boundary, including when
                                 // t + dt would round to another value.
-                                let id = children[0].id();
-                                let next = invocation_path(
-                                    self.macro_index,
-                                    id,
-                                    self.occ.get(id).copied().unwrap_or(0) + 1,
-                                );
+                                let id = children[0].node_id();
+                                let next =
+                                    Invocation::of_node(self.macro_index, id, self.occ.of(id) + 1);
                                 match self.recorded(&next)? {
                                     Some(TapeRecord::Solve { t, .. } | TapeRecord::Map { t, .. })
                                         if a < *t && *t < t1 =>
@@ -7585,7 +6877,7 @@ impl<T: Scalar> RunSpec<T> {
                         ));
                     }
                     if let Some(name) = &f.integrate_in {
-                        if name != id {
+                        if **name != **id {
                             return Err(Error::Config(format!(
                                 "integrate_in {name:?} is not a leaf of the schedule"
                             )));
@@ -8368,7 +7660,7 @@ impl<T: Scalar> RunSpec<T> {
             if let Some(ix) = &index {
                 // Replay is bitwise, so the recorded macro step must be this
                 // config's, bit for bit.
-                match ix.get(k.to_string().as_str()) {
+                match ix.get(&Invocation::macro_step(k)) {
                     Some(TapeRecord::Macro { t, dt, .. }) => {
                         if t.to_bits() != ta.to_bits() || dt.to_bits() != delta.to_bits() {
                             return Err(Error::Run(format!(
@@ -8441,7 +7733,7 @@ impl<T: Scalar> RunSpec<T> {
                     {
                         if !recover.is_empty() {
                             out.recoveries.push(SolveRecovery {
-                                path: path.clone(),
+                                path: path.to_string(),
                                 t: *t,
                                 iterations: *iterations,
                                 recover: recover.clone(),
@@ -8453,7 +7745,7 @@ impl<T: Scalar> RunSpec<T> {
             if history {
                 out.tape.records.extend(mo.records);
                 out.tape.records.push(TapeRecord::Macro {
-                    path: k.to_string(),
+                    path: Invocation::macro_step(k),
                     t: ta,
                     dt: delta,
                     reason: reason.expect("the macro step has a reason").into_owned(),
@@ -8560,7 +7852,7 @@ impl<T: Scalar> RunSpec<T> {
         t0: f64,
         t1: f64,
         delta: f64,
-        replay: Option<&HashMap<&str, &TapeRecord>>,
+        replay: Option<&HashMap<&Invocation, &TapeRecord>>,
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
@@ -8596,7 +7888,7 @@ impl<T: Scalar> RunSpec<T> {
         t0: f64,
         t1: f64,
         delta: f64,
-        replay: Option<&HashMap<&str, &TapeRecord>>,
+        replay: Option<&HashMap<&Invocation, &TapeRecord>>,
         adj: Option<&mut Vec<CompactAdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
@@ -8626,7 +7918,7 @@ impl<T: Scalar> RunSpec<T> {
         persist: &mut [LeafPersist],
         p: &[f64],
         (t0, t1, delta): (f64, f64, f64),
-        replay: Option<&HashMap<&str, &TapeRecord>>,
+        replay: Option<&HashMap<&Invocation, &TapeRecord>>,
         adj: Option<&mut Vec<CompactAdjRecord<T>>>,
         tight_newton: bool,
         every: Option<&mut HashMap<String, f64>>,
@@ -8746,7 +8038,7 @@ impl<T: Scalar> RunSpec<T> {
             sample: None,
             rhs_calls: 0,
             integral: 0.0,
-            occ: HashMap::new(),
+            occ: Occurrences::new(),
             invocation_failure: None,
             started: None,
             tight_newton: false,
@@ -8803,7 +8095,7 @@ impl<T: Scalar> RunSpec<T> {
         initial: (&[u32], &[Vec<T>]),
         (t0, t1, delta): (f64, f64, f64),
         children: std::ops::Range<usize>,
-        seen: &mut [HashMap<String, usize>],
+        seen: &mut [Occurrences],
     ) -> Result<Vec<MacroOut<T>>, (usize, Error)> {
         assert_eq!(seen.len(), columns.len(), "occurrence counts per column");
         if children.start == 0 && crate::profile::active() {
@@ -9011,7 +8303,7 @@ fn groups_of_columns<T: Scalar>(
         unreachable!("columns_together takes grouped subcycles only");
     };
     let _node = crate::profile::node(id);
-    let paths: Vec<String> = lanes.iter_mut().map(|lane| lane.ex.path(id)).collect();
+    let paths: Vec<Invocation> = lanes.iter_mut().map(|lane| lane.ex.path(id)).collect();
     let _profile = crate::profile::group(id, groups.len());
     let _params = enter_all(lanes);
     // As for one column: the parameters a map has changed get a scope.
@@ -9344,7 +8636,7 @@ mod tests {
                     (&[], &vec![vec![]; size]),
                     (0., 2., 2.),
                     0..spec.schedule.root_children(),
-                    &mut vec![HashMap::new(); size],
+                    &mut vec![Occurrences::new(); size],
                 )
                 .unwrap();
             }
@@ -9510,13 +8802,15 @@ mod tests {
     #[test]
     fn invocation_failure_renumbers_only_its_path() {
         let (mut error, invocation) = InvocationFailure::new(
-            "é",
-            1,
-            "0/é#1",
+            &"0/é#1".parse().unwrap(),
             "0/é#1: failure at ".to_owned(),
             " while evaluating 0/é#10",
         );
-        invocation.renumber(&mut error, 0, &HashMap::from([("é".to_owned(), 4)]));
+        let mut before = Occurrences::new();
+        (0..4).for_each(|_| {
+            before.count(&"é".into());
+        });
+        invocation.renumber(&mut error, &before);
         assert_eq!(
             error,
             Error::Run("0/é#1: failure at 0/é#5 while evaluating 0/é#10".to_owned())
