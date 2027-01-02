@@ -3676,7 +3676,13 @@ fn serve_kernels(lanes: &mut [&mut NodeLane]) {
     if jobs.is_empty() {
         return;
     }
-    crate::algebraic::relax_lanes(&mut jobs, None);
+    crate::algebraic::relax_lanes(
+        &mut jobs
+            .iter_mut()
+            .map(|j: &mut Box<_>| &mut **j)
+            .collect::<Vec<_>>(),
+        None,
+    );
     for ((l, id, effects), job) in at.into_iter().zip(jobs) {
         let broken = job.broken().map(str::to_string);
         match job.saved() {

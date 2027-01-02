@@ -26,7 +26,7 @@ use std::path::Path;
 /// The most calls of a step after the first: with substeps of a given size and
 /// with substeps found by trials, each with one column at a time and with all
 /// of them together.
-const STILL_MADE: [[usize; 2]; 2] = [[18930, 18926], [84812, 84808]];
+const STILL_MADE: [[usize; 2]; 2] = [[17242, 17238], [76532, 76528]];
 
 struct Counting;
 
