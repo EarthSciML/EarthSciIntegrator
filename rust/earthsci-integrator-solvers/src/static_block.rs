@@ -26,6 +26,7 @@
 //! unchanged, so it would only add work.
 
 use crate::linalg::lu_multiple;
+use crate::static_lanes::Spares;
 use crate::Scalar;
 use std::collections::{BTreeSet, HashMap};
 
@@ -73,6 +74,8 @@ pub struct StaticBlockPattern {
     lrow_start: Vec<usize>,
     lrow_col: Vec<usize>,
     lrow_slot: Vec<usize>,
+    /// Storage for the factors of batches over this pattern.
+    pub(crate) spares: Spares,
 }
 
 impl StaticBlockPattern {
@@ -141,6 +144,7 @@ impl StaticBlockPattern {
             }
         }
         let mut s = Self {
+            spares: Spares::default(),
             n,
             order: order.to_vec(),
             entries: Vec::new(),
