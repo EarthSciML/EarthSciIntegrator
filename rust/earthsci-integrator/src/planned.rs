@@ -786,10 +786,48 @@ pub mod field_work {
 #[derive(Default)]
 struct SharedBuffers(Mutex<Vec<ArrayBuffers>>);
 
+/// The buffers in use of one array. Steps bring new values all the time, so
+/// the memory is kept: the first of them makes room for what the columns open
+/// have before and after a change of their values, and it grows only when more
+/// are in use at once, however many a run has seen.
 #[derive(Default)]
 struct ArrayBuffers {
-    by_hash: HashMap<u64, Vec<std::sync::Weak<[f64]>>>,
+    by_hash: HashMap<u64, std::sync::Weak<[f64]>>,
+    /// The buffers in use whose hash `by_hash` has another one for.
+    others: Vec<std::sync::Weak<[f64]>>,
+    /// The most that `by_hash` holds, twice the buffers in use at most.
+    room: usize,
+    /// The size of `by_hash` at which those no longer in use are let go.
     sweep_at: usize,
+}
+
+impl ArrayBuffers {
+    fn add(&mut self, hash: u64, values: &Arc<[f64]>) {
+        let new = Arc::downgrade(values);
+        match self.by_hash.get_mut(&hash) {
+            Some(b) if b.strong_count() > 0 => {
+                self.others.retain(|b| b.strong_count() > 0);
+                self.others.push(new);
+            }
+            Some(b) => *b = new,
+            None => {
+                self.by_hash.insert(hash, new);
+            }
+        }
+        // Look at all of them only after enough new ones to pay for it.
+        if self.by_hash.len() < self.sweep_at {
+            return;
+        }
+        self.by_hash.retain(|_, b| b.strong_count() > 0);
+        let in_use = self.by_hash.len();
+        if in_use > self.room / 2 {
+            self.room = 4 * in_use.max(columns_open());
+            // A map at most half full clears the places of removed entries
+            // without new memory.
+            self.by_hash.reserve(2 * self.room - in_use);
+        }
+        self.sweep_at = 2 * in_use;
+    }
 }
 
 impl SharedBuffers {
@@ -801,30 +839,25 @@ impl SharedBuffers {
         for x in &*values {
             hash.write_u64(x.to_bits());
         }
+        let hash = hash.finish();
         let mut arrays = self.0.lock().expect("shared buffers");
         if arrays.len() <= k {
             arrays.resize_with(k + 1, ArrayBuffers::default);
         }
-        let ArrayBuffers { by_hash, sweep_at } = &mut arrays[k];
-        // Sweep dead keys only after enough insertions to pay for a scan.
-        if by_hash.len() >= *sweep_at {
-            by_hash.retain(|_, bucket| bucket.iter().any(|b| b.strong_count() > 0));
-            *sweep_at = 2 * by_hash.len().max(1);
-            by_hash.shrink_to(*sweep_at);
-        }
-        let used = by_hash.entry(hash.finish()).or_default();
-        used.retain(|b| b.strong_count() > 0);
-        let equal = |b: &Arc<[f64]>| {
-            b.len() == values.len()
-                && (b.iter().zip(&*values)).all(|(x, y)| x.to_bits() == y.to_bits())
-        };
+        let array = &mut arrays[k];
         // One column open shares with none.
-        let several = columns_open() > 1;
-        let mut live = used.iter().filter_map(std::sync::Weak::upgrade);
-        if let Some(b) = several.then(|| live.find(equal)).flatten() {
-            return b;
+        if columns_open() > 1 {
+            let equal = |b: &Arc<[f64]>| {
+                b.len() == values.len()
+                    && (b.iter().zip(&*values)).all(|(x, y)| x.to_bits() == y.to_bits())
+            };
+            let known = array.by_hash.get(&hash).into_iter().chain(&array.others);
+            let mut in_use = known.filter_map(std::sync::Weak::upgrade);
+            if let Some(b) = in_use.find(equal) {
+                return b;
+            }
         }
-        used.push(Arc::downgrade(&values));
+        array.add(hash, &values);
         values
     }
 }
@@ -3556,7 +3589,26 @@ impl Document {
             }
         }
         let round = crate::lanes::in_round();
-        let lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
+        let mut lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
+        // The document's places of the parameters each lane has its own
+        // value of. Programs that cannot hold them are shared by lanes whose
+        // parameters are equal.
+        let mut own: Vec<usize> = Vec::new();
+        if let Some(of) = &lanes {
+            crate::lanes::with_round_own(|bound| {
+                if !bound.is_empty() {
+                    own.extend((self.p_index.iter().enumerate()).filter_map(|(k, s)| {
+                        matches!(s, ParamSource::P(i) if bound.contains(i)).then_some(k)
+                    }));
+                }
+            });
+            if !own.is_empty() {
+                match of.holding(&own) {
+                    Some(holding) => lanes = Some(holding),
+                    None => own.clear(),
+                }
+            }
+        }
         if round && lanes.is_none() && crate::lanes::round_collecting() {
             return Ok(crate::lanes::with_collect_output(
                 self.prog.program().n_states(),
@@ -3596,7 +3648,7 @@ impl Document {
                     cells,
                     |uu, pp, du| {
                         lanes
-                            .round_eval(uu, pp, t, fs, cells, du)
+                            .round_eval(uu, pp, t, fs, cells, &own, du)
                             .expect("inside a round")
                     },
                     g,
@@ -12762,6 +12814,43 @@ mod tests {
             buffers.shared(0, Arc::from([-0.0]))[0].to_bits(),
             (-0.0f64).to_bits()
         );
+    }
+
+    #[test]
+    fn shared_buffers_keep_the_room_of_the_first_step() {
+        for n in [1, 2, 3, 5, 16, 37, 64, 128] {
+            let _scope = ParamCache::new(&[], true, n).enter();
+            let buffers = SharedBuffers::default();
+            let step = |step: usize| -> Vec<_> {
+                let value = |i: usize| Arc::from([(1000 * step + i) as f64]);
+                (0..n).map(|i| buffers.shared(0, value(i))).collect()
+            };
+            // What a removed entry leaves behind lowers the capacity, and
+            // only new memory raises it.
+            let room = || buffers.0.lock().unwrap()[0].by_hash.capacity();
+            let mut in_use = step(0);
+            let first = room();
+            assert!(first <= 32 * n, "{n} in use: room for {first}");
+            for k in 1..200 {
+                // All new values are there before the old ones go.
+                in_use = step(k);
+                assert!(room() <= first, "{n} in use, step {k}");
+            }
+            drop(in_use);
+        }
+    }
+
+    #[test]
+    fn buffers_made_by_columns_alone_are_shared_while_one_is_in_use() {
+        let buffers = SharedBuffers::default();
+        let made = |x: f64| buffers.shared(0, Arc::from([x]));
+        let alone = [made(1.0), made(1.0), made(1.0)];
+        assert!(!Arc::ptr_eq(&alone[0], &alone[1]));
+        let _scope = ParamCache::new(&[], true, 2).enter();
+        let [first, second, third] = alone;
+        assert!(Arc::ptr_eq(&first, &made(1.0)));
+        drop((first, second));
+        assert!(Arc::ptr_eq(&third, &made(1.0)));
     }
 
     #[test]

@@ -3,17 +3,34 @@
 //! values of `φ` at the sizes tried. The trials themselves are run by the
 //! schedule; this is the iteration alone.
 
-/// A size tried, with its `φ` where usable: positive at a size that has
-/// not switched, negative at one that has.
+/// `a` where `c`, else `b`; both are computed.
+#[inline]
+pub(crate) fn sel<V>(c: bool, a: V, b: V) -> V {
+    if c {
+        a
+    } else {
+        b
+    }
+}
+
+/// A size tried, with its `φ`: positive at a size that has not switched,
+/// negative at one that has, and NaN where it is not usable.
 #[derive(Clone, Copy, Debug)]
 struct Point {
     x: f64,
-    f: Option<f64>,
+    f: f64,
 }
 
+const NONE: Point = Point {
+    x: f64::NAN,
+    f: f64::NAN,
+};
+
 /// The bracket `(lo, hi]` of a location and the rule that picks its
-/// iterates (spec/methods.md §18.6).
-#[derive(Clone, Debug)]
+/// iterates (spec/methods.md §18.6). Its state has one size and its rule
+/// computes every candidate and selects, so that locations of many groups
+/// can be taken together.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct SwitchLocator {
     tol: f64,
     monitors: bool,
@@ -21,9 +38,11 @@ pub(crate) struct SwitchLocator {
     hi: Point,
     /// On each side, unswitched and switched, the latest point with a
     /// usable `φ` before the bracket's end there.
-    before: [Option<Point>; 2],
-    /// The bracket's width before each iterate, and after the latest.
-    widths: Vec<f64>,
+    before: [Point; 2],
+    /// The iterates taken so far, and the bracket's width after the latest
+    /// and the two before it.
+    n: usize,
+    widths: [f64; 3],
     /// A `φ` of the other side's sign was seen: the monitors do not
     /// predict this switch, and the rest of the iterates are splits.
     misled: bool,
@@ -32,15 +51,11 @@ pub(crate) struct SwitchLocator {
 }
 
 /// A size's `φ` where it is usable: finite, nonzero and of its side's
-/// sign. `Err(())` where it has the other side's sign.
-fn usable(f: f64, switched: bool) -> Result<Option<f64>, ()> {
-    if !f.is_finite() || f == 0.0 {
-        Ok(None)
-    } else if (f < 0.0) == switched {
-        Ok(Some(f))
-    } else {
-        Err(())
-    }
+/// sign; and whether it has the other side's sign.
+fn usable(f: f64, switched: bool) -> (f64, bool) {
+    let signed = f.is_finite() && f != 0.0;
+    let own = (f < 0.0) == switched;
+    (sel(signed && own, f, f64::NAN), signed && !own)
 }
 
 impl SwitchLocator {
@@ -48,29 +63,18 @@ impl SwitchLocator {
     /// tolerance `tol` and `φ` at the trial's start and end; `monitors`
     /// when the crossing has some.
     pub(crate) fn new(h: f64, tol: f64, phi_a: f64, phi_b: f64, monitors: bool) -> Self {
-        let lo = Point {
-            x: 0.0,
-            f: if monitors {
-                usable(phi_a, false).ok().flatten()
-            } else {
-                None
-            },
-        };
-        let hi = Point {
-            x: h,
-            f: if monitors {
-                usable(phi_b, true).ok().flatten()
-            } else {
-                None
-            },
+        let at = |x, phi, switched| Point {
+            x,
+            f: sel(monitors, usable(phi, switched).0, f64::NAN),
         };
         SwitchLocator {
             tol,
             monitors,
-            lo,
-            hi,
-            before: [None, None],
-            widths: vec![h],
+            lo: at(0.0, phi_a, false),
+            hi: at(h, phi_b, true),
+            before: [NONE; 2],
+            n: 0,
+            widths: [h, f64::NAN, f64::NAN],
             misled: false,
             at_start: !monitors,
         }
@@ -86,7 +90,7 @@ impl SwitchLocator {
 
     /// The iterates taken so far.
     pub(crate) fn iterates(&self) -> usize {
-        self.widths.len() - 1
+        self.n
     }
 
     /// The bracket's upper end: the smallest size known to switch.
@@ -102,82 +106,62 @@ impl SwitchLocator {
     /// The next size to try, `None` once the bracket is at most `tol`
     /// wide or after 200 iterates.
     pub(crate) fn next(&self) -> Option<f64> {
-        let (lo, hi, tol) = (self.lo.x, self.hi.x, self.tol);
-        let n = self.iterates();
-        if hi - lo <= tol || n >= 200 {
-            return None;
-        }
-        let x = if self.at_start {
-            // A switch at the trial's start.
-            tol
-        } else if !self.monitors && n == 1 && lo > 0.0 {
-            // A switch at the trial's end.
-            hi - tol
-        } else {
-            let stalled = n >= 2 && self.widths[n] > 0.5 * self.widths[n - 2];
-            match (self.monitors && !self.misled && !stalled)
-                .then(|| self.secant())
-                .flatten()
-            {
-                Some(x) => x,
-                None if lo > 0.0 && hi > 4.0 * lo => (lo * hi).sqrt(),
-                None => 0.5 * (lo + hi),
-            }
-        };
-        Some(x.max(lo + 0.25 * tol).min(hi - 0.25 * tol))
+        let (lo, hi, tol, n) = (self.lo.x, self.hi.x, self.tol, self.n);
+        let stalled = n >= 2 && self.widths[0] > 0.5 * self.widths[2];
+        let secant = sel(
+            self.monitors && !self.misled && !stalled,
+            self.secant(),
+            f64::NAN,
+        );
+        let split = sel(lo > 0.0 && hi > 4.0 * lo, (lo * hi).sqrt(), 0.5 * (lo + hi));
+        let x = sel(secant.is_nan(), split, secant);
+        // Without monitors, a switch at the trial's end; or, at its start.
+        let x = sel(!self.monitors && n == 1 && lo > 0.0, hi - tol, x);
+        let x = sel(self.at_start, tol, x);
+        let x = x.max(lo + 0.25 * tol).min(hi - 0.25 * tol);
+        (hi - lo > tol && n < 200).then_some(x)
     }
 
     /// The secant estimate (spec/methods.md §18.6): through the bracket's
     /// end `b` with the smaller `|φ|` and the latest point before it on its
-    /// side with a usable `φ`, or the other end `c` without one, when it lies from `b` toward the other end `c` (`c` itself
-    /// included), at least `tol/2` from each end of the bracket.
-    fn secant(&self) -> Option<f64> {
-        let (b, c) = match (self.lo.f, self.hi.f) {
-            (Some(fl), Some(fh)) if fh.abs() < fl.abs() => (self.hi, self.lo),
-            (Some(_), _) => (self.lo, self.hi),
-            (None, Some(_)) => (self.hi, self.lo),
-            (None, None) => return None,
-        };
-        let side = usize::from(b.x == self.hi.x);
-        let a = self.before[side].unwrap_or(c);
-        let (fa, fb) = (a.f?, b.f?);
-        if a.x == b.x || fa == fb {
-            return None;
-        }
-        let mut s = b.x - fb * (b.x - a.x) / (fb - fa);
+    /// side with a usable `φ`, or the other end `c` without one, when it
+    /// lies from `b` toward the other end `c` (`c` itself included), at
+    /// least `tol/2` from each end of the bracket; NaN when there is none.
+    fn secant(&self) -> f64 {
+        let (lo, hi) = (self.lo, self.hi);
+        let at_hi = lo.f.is_nan() || hi.f.abs() < lo.f.abs();
+        let (b, c) = sel(at_hi, (hi, lo), (lo, hi));
+        let before = self.before[usize::from(at_hi)];
+        let a = sel(before.f.is_nan(), c, before);
+        let some = !a.f.is_nan() && !b.f.is_nan() && a.x != b.x && a.f != b.f;
+        let s = b.x - b.f * (b.x - a.x) / (b.f - a.f);
         // Toward `c`, as far as `c` itself (a switch at `c`).
-        let dir = if c.x > b.x { 1.0 } else { -1.0 };
-        if !(dir * (s - b.x) > 0.0 && dir * (c.x - s) >= 0.0) {
-            return None;
-        }
+        let dir = sel(c.x > b.x, 1.0, -1.0);
+        let toward = dir * (s - b.x) > 0.0 && dir * (c.x - s) >= 0.0;
         let t1 = 0.5 * self.tol;
-        if dir * (s - b.x) < t1 {
-            s = b.x + dir * t1;
-        }
-        if dir * (c.x - s) < t1 {
-            s = c.x - dir * t1;
-        }
-        Some(s)
+        let s = sel(dir * (s - b.x) < t1, b.x + dir * t1, s);
+        let s = sel(dir * (c.x - s) < t1, c.x - dir * t1, s);
+        sel(some && toward, s, f64::NAN)
     }
 
     /// Takes the iterate at `x`: whether it has switched, and its `φ`.
     pub(crate) fn update(&mut self, x: f64, switched: bool, phi: f64) {
-        let f = if self.monitors {
-            usable(phi, switched).unwrap_or_else(|()| {
-                self.misled = true;
-                None
-            })
-        } else {
-            None
+        let (f, other) = usable(phi, switched);
+        let p = Point {
+            x,
+            f: sel(self.monitors, f, f64::NAN),
         };
-        let p = Point { x, f };
-        let side = usize::from(switched);
-        let end = if switched { &mut self.hi } else { &mut self.lo };
-        if end.f.is_some() {
-            self.before[side] = Some(*end);
-        }
-        *end = p;
-        self.widths.push(self.hi.x - self.lo.x);
+        self.misled |= self.monitors && other;
+        let [unsw, sw] = self.before;
+        let (lo, hi) = (self.lo, self.hi);
+        self.before = [
+            sel(!switched && !lo.f.is_nan(), lo, unsw),
+            sel(switched && !hi.f.is_nan(), hi, sw),
+        ];
+        self.lo = sel(switched, lo, p);
+        self.hi = sel(switched, p, hi);
+        self.n += 1;
+        self.widths = [self.hi.x - self.lo.x, self.widths[0], self.widths[1]];
         self.at_start = false;
     }
 }

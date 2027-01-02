@@ -40,7 +40,7 @@ pub trait RosLanes {
     /// `J(u_n, t_n)` of each lane.
     fn jac(&mut self, lanes: &[usize]);
     /// `σI − J`, `σ = 1/(h·γ)`, factored per lane; whether each succeeded.
-    fn factor(&mut self, lanes: &[usize]) -> Vec<bool>;
+    fn factor(&mut self, lanes: &[usize]) -> &[bool];
     /// These lanes' `W` was singular: their attempt ends here.
     fn singular(&mut self, lanes: &[usize]);
     /// `f_t(u_n, t_n)` of each lane that forms it (spec/methods.md §4.2).
@@ -157,6 +157,11 @@ impl<T: Scalar> StaticLanes<T> {
         Some(lu.ok())
     }
 
+    /// The lanes' next factorizations are their own.
+    pub fn leave(&mut self) {
+        self.serves = false;
+    }
+
     /// Stage `i`'s solve ([`Rosenbrock::stage_solve`]) of lanes the last
     /// [`StaticLanes::factor`] served and found regular: `works` gives each
     /// lane's index, workspace, `h` and whether it formed `f_t`, the indices
@@ -204,36 +209,33 @@ pub fn attempt<E: RosLanes>(m: &Rosenbrock, e: &mut E, lanes: &[usize]) {
     e.begin(lanes);
     e.jac(lanes);
     let ok = e.factor(lanes);
-    let (live, singular): (Vec<usize>, Vec<usize>) = {
-        let mut live = Vec::with_capacity(lanes.len());
-        let mut singular = Vec::new();
-        for (&l, &o) in lanes.iter().zip(&ok) {
-            if o {
-                live.push(l);
-            } else {
-                singular.push(l);
-            }
-        }
-        (live, singular)
-    };
-    if !singular.is_empty() {
+    let of =
+        |want: bool| (lanes.iter().zip(ok)).filter_map(move |(&l, &ok)| (ok == want).then_some(l));
+    let singular: Vec<usize> = of(false).collect();
+    // The lanes that go on: all of them, but for a singular matrix.
+    let some: Vec<usize>;
+    let live = if singular.is_empty() {
+        lanes
+    } else {
+        some = of(true).collect();
         e.singular(&singular);
-    }
+        &some
+    };
     if live.is_empty() {
         return;
     }
-    e.ft(&live);
-    e.stage_start(&live);
+    e.ft(live);
+    e.stage_start(live);
     for i in 0..m.stages {
         if i > 0 {
-            e.stage_state(&live, i);
+            e.stage_state(live, i);
         }
         if m.stage_evaluates(i) {
-            e.rhs(&live, i);
+            e.rhs(live, i);
         }
-        e.stage_solve(&live, i);
+        e.stage_solve(live, i);
     }
-    e.finish(&live);
+    e.finish(live);
 }
 
 #[cfg(test)]
@@ -254,6 +256,7 @@ mod tests {
         k: Vec<f64>,
         out: Vec<Option<RosOutcome>>,
         has_ft: Vec<bool>,
+        factored: Vec<bool>,
     }
 
     fn f(k: f64, o: &mut [f64], u: &[f64], t: f64) {
@@ -281,11 +284,12 @@ mod tests {
                 jac(self.k[l], &mut self.w[l].jac, &self.u[l], self.t[l]);
             }
         }
-        fn factor(&mut self, lanes: &[usize]) -> Vec<bool> {
-            lanes
+        fn factor(&mut self, lanes: &[usize]) -> &[bool] {
+            self.factored = lanes
                 .iter()
                 .map(|&l| self.m.factor_formed(&mut self.w[l], self.h[l]).is_some())
-                .collect()
+                .collect();
+            &self.factored
         }
         fn singular(&mut self, lanes: &[usize]) {
             for &l in lanes {
@@ -353,6 +357,7 @@ mod tests {
                 k: (0..lanes).map(|l| 2.0 + l as f64).collect(),
                 out: vec![None; lanes],
                 has_ft: vec![false; lanes],
+                factored: Vec::new(),
             };
             // Lane 2's W is singular: σ = J_00 makes σ − J_00 = 0.
             let gamma = m.w_gamma();
