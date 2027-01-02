@@ -782,7 +782,8 @@ fn plan_read(
     }
     host.check_following(&follows, &rc)?;
     let reads = host.documents_reading(&lift.host.following);
-    let mut following = lift.following(&planned.model, &follows, &reads)?;
+    let mut following =
+        lift.following(&planned.model, &follows, &reads, |path| host.spans(path))?;
     for (side, documents) in [
         (
             &mut host,

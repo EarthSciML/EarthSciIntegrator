@@ -2472,6 +2472,8 @@ impl ArrayInputs {
     }
 }
 
+#[path = "planned_columns.rs"]
+mod columns;
 #[path = "planned_wide.rs"]
 pub(crate) mod wide;
 
@@ -8992,6 +8994,11 @@ pub(crate) struct PlannedFrozen {
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
+    /// The programs that evaluate the document at several columns in one call.
+    columns: columns::ColumnLanes,
+    /// Those of a document that has none of the former: what depends on a
+    /// column's inputs alone is computed for one column after another.
+    whole: wide::WholeLanes,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -9330,6 +9337,8 @@ impl PlannedFrozen {
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            columns: Default::default(),
+            whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
     }
@@ -10357,6 +10366,67 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         });
         *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
         out
+    }
+
+    fn values_at(
+        &self,
+        columns: &crate::algebraic::Columns<'_>,
+        t: f64,
+        to: &mut [crate::algebraic::Taken<'_>],
+    ) -> Result<(), crate::algebraic::PointFault> {
+        use crate::algebraic::PointFault;
+        let fault = match self.values_held(columns, t, to) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(fault)) => Some(fault),
+            None => None,
+        };
+        let mut points = vec![Default::default(); columns.p.len()];
+        let points: Vec<(&[f64], &[f64])> = (points.iter_mut().enumerate())
+            .map(|(k, buf)| columns.at(k, buf))
+            .collect();
+        let params: Vec<_> = points
+            .iter()
+            .map(|x| ParamCache::new(x.1, columns.arrays, 1))
+            .collect();
+        let _scope = ParamScope::enter_columns(params.iter());
+        let one = |k: usize| {
+            let (x, p) = points[k];
+            (self.values(x, p, t)).map_err(|e| PointFault::alone(k, e))
+        };
+        let label = &self.observeds.as_ref().unwrap_or(&self.resid).label;
+        // A column is evaluated alone for its own message only: values alone
+        // are never a result, but the fault that the two ways of evaluating
+        // it disagree.
+        let disagrees = |place: usize, text: &str| PointFault {
+            place,
+            text: crate::lanes::shared_columns_fault(label, text),
+            disagrees: true,
+        };
+        if let Some(fault) = fault {
+            for k in fault.place.map_or(0..points.len(), |k| k..k + 1) {
+                one(k)?;
+            }
+            return Err(disagrees(fault.place.unwrap_or(0), &fault.text));
+        }
+        match self.values_together(&points, t) {
+            Some(together) => {
+                for (k, found) in together.into_iter().enumerate() {
+                    match found {
+                        Ok(values) => columns.put(k, &values, to),
+                        Err(text) => {
+                            one(k)?;
+                            return Err(disagrees(k, &text));
+                        }
+                    }
+                }
+            }
+            None => {
+                for k in 0..points.len() {
+                    columns.put(k, &one(k)?, to);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn gives_residual(&self) -> bool {
@@ -12171,6 +12241,40 @@ mod tests {
                 wide::SOURCE_VISITS.get(),
                 frozen.resid.prog.read_slots().count()
             );
+        }
+
+        // A whole-column fallback spans a full batch and a singleton tail.
+        use crate::algebraic::{Columns, FrozenEval, Taken};
+        let params = [[1.0]; 65];
+        let columns = Columns {
+            of: params.len(),
+            first: 0,
+            u: (0..params.len())
+                .map(|i| vec![i as f64; 4].into())
+                .collect(),
+            p: params.iter().map(|p| &p[..]).collect(),
+            given_u: &[],
+            given_p: &[],
+            own_p: &[],
+            arrays: false,
+            capacity: 1, // Decline the held program.
+        };
+        let mut values = vec![f64::NAN; 4 * columns.of];
+        let mut to = [Taken {
+            observed: 0,
+            to: &mut values,
+        }];
+        crate::lanes::take_max_cells_together();
+        frozen
+            .values_at(&columns, 0.0, &mut to)
+            .map_err(|e| e.text)
+            .unwrap();
+        assert_eq!(crate::lanes::take_max_cells_together(), 64);
+        for (i, p) in params.iter().enumerate() {
+            assert!(!ParamScope::has_binding_buffers(p));
+            for row in values.chunks_exact(columns.of) {
+                assert_eq!(row[i], i as f64);
+            }
         }
 
         for dofs in [[0, 1], [2, 3]] {

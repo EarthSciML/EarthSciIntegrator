@@ -6260,6 +6260,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         increment_params: Option<&[f64]>,
     ) -> Result<(), Error> {
         let _profiled = crate::profile::node(node.id());
+        let _span = crate::lifted::enter_span(Some(node.id()));
         // Every invocation's Δ is its interval's length, `t1 − t0`.
         let delta = t1 - t0;
         match node {
