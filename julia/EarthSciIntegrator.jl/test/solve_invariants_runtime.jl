@@ -282,8 +282,10 @@ using Test
             logs, _ = Test.collect_test_logs(; min_level = Test.Logging.Debug) do
                 MP.plan(joinpath(dir, "case.run.json"))
             end
-            asked = only(log.kwargs[:names] for log in logs if
-                log.message == "Checking solve-invariant observeds for group locality" && log.kwargs[:op] == "eq")
+            asked = only(
+                log.kwargs[:names] for log in logs if
+                    log.message == "Checking solve-invariant observeds for group locality" && log.kwargs[:op] == "eq"
+            )
             @test asked == ["Box.p", "Box.q", "Box.r", "Box.s"]
             m = MP.plan_context(MP.read_inputs(joinpath(dir, "case.run.json")), MP.DiffBackend()).model
             @test MP.invariant_local_to_groups(m, "eq", Set(asked), Set(["k"])) == Set(["Box.p"])
