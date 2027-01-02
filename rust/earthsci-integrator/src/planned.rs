@@ -3548,7 +3548,25 @@ impl Document {
             }
         }
         let round = crate::lanes::in_round();
-        let lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
+        let mut lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
+        // The document's places of the parameters each lane has its own
+        // value of. Programs that cannot hold them are shared by lanes whose
+        // parameters are equal.
+        let mut own: Vec<usize> = Vec::new();
+        if let Some(of) = &lanes {
+            let bound = crate::lanes::round_own();
+            if !bound.is_empty() {
+                own.extend((self.p_index.iter().enumerate()).filter_map(|(k, s)| {
+                    matches!(s, ParamSource::P(i) if bound.contains(i)).then_some(k)
+                }));
+            }
+            if !own.is_empty() {
+                match of.holding(&own) {
+                    Some(holding) => lanes = Some(holding),
+                    None => own.clear(),
+                }
+            }
+        }
         if round && lanes.is_none() && crate::lanes::round_collecting() {
             return Ok(crate::lanes::with_collect_output(
                 self.prog.program().n_states(),
@@ -3588,7 +3606,7 @@ impl Document {
                     cells,
                     |uu, pp, du| {
                         lanes
-                            .round_eval(uu, pp, t, fs, cells, du)
+                            .round_eval(uu, pp, t, fs, cells, &own, du)
                             .expect("inside a round")
                     },
                     g,
@@ -4369,8 +4387,9 @@ pub struct PlannedOperator {
     /// Pointwise with `structure.block`: `None` for a `block_diagonal`
     /// block, the block's `cell_axes` for a `cell_block` one (D179).
     cell_axes: Option<Option<Vec<String>>>,
-    /// A `block_diagonal` `structure.block`'s elimination order (its
-    /// `ordering`), as each variable's canonical DOFs; empty without one.
+    /// `structure.block`'s elimination order, as the canonical DOFs of each
+    /// variable (`block_diagonal`) or of each element of a block over the
+    /// cells (`cell_block`, [`element_order`]); empty without one.
     /// `static_block_lu` eliminates a leaf's blocks in it (D246).
     block_order: Vec<std::ops::Range<usize>>,
     depends_on_t: bool,
@@ -4985,12 +5004,12 @@ impl PlannedOperator {
         }
     }
 
-    /// For `static_block_lu` (D246) on a `block_diagonal` leaf over `dofs`
-    /// with `ncells` cells: the operator's recorded elimination order of the
-    /// leaf's variables that it holds (each the variable's index in the
-    /// leaf, `dofs` being species-major, §8.3), and the entries `(row, col)`
-    /// of a cell's block that its Jacobian can fill. `None` when the
-    /// operator records no `block_diagonal` order.
+    /// For `static_block_lu` (D246) on a leaf over `dofs` whose DOF `i` lies
+    /// in the block of cell `i % ncells` (spec/methods.md §4.2): the
+    /// operator's recorded elimination order of the block's elements that the
+    /// leaf holds (each its index in the block), and the entries `(row, col)`
+    /// of a block that its Jacobian can fill. `None` when the operator records
+    /// no order, or one of elements whose cells do not follow each other.
     pub(crate) fn static_block(&self, dofs: &[usize], ncells: usize) -> Option<StaticBlock> {
         if self.block_order.is_empty() || ncells == 0 {
             return None;
@@ -11389,6 +11408,36 @@ fn declared_shape(doc: &Value, name: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// The elements of a `cell_block` `structure.block` in its elimination order,
+/// each as its canonical DOFs over the cells. Those follow each other when the
+/// variable holds the cell axes as its first axes; an element of another
+/// variable is left out (spec/methods.md §4.2).
+fn element_order(
+    block: &Value,
+    dofs: &Dofs,
+    shapes: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let axes = list(&block["cell_axes"]);
+    let mut order = Vec::new();
+    for e in list(&block["elements"]) {
+        let wrong = || format!("structure.block.elements entry {e}");
+        let name = e[0].as_str().ok_or_else(wrong)?;
+        let (Some((_, ext)), Some(shape)) = (dofs.states.get(name), shapes.get(name)) else {
+            continue;
+        };
+        let leads = shape.len() >= axes.len() && shape.iter().zip(&axes).all(|(s, a)| a == s);
+        if !leads {
+            continue;
+        }
+        let inner: Option<Vec<i64>> = list(&e[1]).iter().map(Value::as_i64).collect();
+        let cell = [vec![1; axes.len()], inner.ok_or_else(wrong)?].concat();
+        let first = dofs.dof(name, &cell).ok_or_else(wrong)?;
+        order.push(first..first + ext[..axes.len()].iter().product::<usize>());
+    }
+    Ok(order)
+}
+
 /// The blocks of an algebraic operator's unknowns (`names`, the unknown
 /// variable of each position), from its structure's `block` (spec/plan.md
 /// §5.4), else `None`: per cell, the positions among the unknowns of the
@@ -11706,6 +11755,8 @@ fn build_operator(
             })
             .filter_map(|name| name.map(|v| dofs.dofs_of(v)).transpose())
             .collect::<Result<Vec<_>, _>>()?
+    } else if st["class"].as_str() == Some("cell_block") {
+        element_order(&st["block"], dofs, shapes).map_err(bad)?
     } else {
         Vec::new()
     };

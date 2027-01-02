@@ -340,6 +340,62 @@ fn grouped_parameter_stencil_keeps_a_block() {
     }
 }
 
+/// `static_block_lu` on `cell_block` storage: every cell's block holds the
+/// same elements, so the blocks are factored over one pattern in the order the
+/// plan records for the block's elements (spec/methods.md §4.2), to roundoff
+/// of `dense_lu`.
+#[test]
+fn static_leaf_over_cell_blocks() {
+    for (name, case, dense) in [
+        ("cell_block_leaf", "rodas4", "rodas4_dense"),
+        ("cell_block_leaf", "trbdf2_nopivot", "trbdf2_dense"),
+        ("cell_block_wide", "rodas4", "rodas4_dense"),
+    ] {
+        let fx = fixture(name);
+        let model = read_json(&fx.join("model.esm"));
+        let mut config = read_json(&fx.join(format!("{case}.run.json")));
+        config["schedule"]["linsolve"] = json!("static_block_lu");
+        let (run, _, chosen) = run_config(&format!("{name}/{case}-static"), &model, &config);
+        assert_eq!(chosen, json!({"static_block_lu": {}}));
+        let (reference, _) = run_case(name, dense);
+        assert_eq!(run.tape.records.len(), reference.tape.records.len());
+        assert_close(&run, &reference);
+    }
+}
+
+/// A state that holds the cell axis after another one has its cells apart, so
+/// the blocks share no pattern with the cell innermost: refused, with the
+/// reason, and never factored in a guessed order.
+#[test]
+fn static_leaf_refuses_cells_that_are_not_innermost() {
+    let fx = fixture("cell_block_leaf");
+    let text = std::fs::read_to_string(fx.join("model.esm")).unwrap();
+    let mut model: Value = serde_json::from_str(&text).unwrap();
+    model["models"]["Cond"]["variables"]["r"]["shape"] = json!(["bin", "lev"]);
+    fn swap(v: &mut Value) {
+        match v {
+            Value::Array(a) if *a == [json!("r"), json!("l"), json!("b")] => a.swap(1, 2),
+            Value::Array(a) if *a == [json!("l"), json!("b")] => a.swap(0, 1),
+            Value::Array(a) => a.iter_mut().for_each(swap),
+            Value::Object(o) => o.values_mut().for_each(swap),
+            _ => {}
+        }
+    }
+    swap(&mut model["models"]["Cond"]["equations"]);
+    let mut config = read_json(&fx.join("rodas4.run.json"));
+    config["schedule"]["linsolve"] = json!("static_block_lu");
+    let input = write_inputs("static-cells-outer", &model, &config);
+    let planned = plan(&input, &Options::default(), &AstDiffBands).unwrap();
+    let out = input.with_file_name("plan");
+    planned.write(&out).unwrap();
+    let lp = load_plan::<f64>(&out).unwrap();
+    let Err(e) = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None) else {
+        panic!("static_block_lu took blocks whose cells are not innermost");
+    };
+    let e = e.to_string();
+    assert!(e.contains("cell axes as its first axes"), "{e}");
+}
+
 fn assert_close(run: &ForwardRun<f64>, reference: &ForwardRun<f64>) {
     let solution = run.final_state();
     assert_eq!(solution.len(), reference.final_state().len());

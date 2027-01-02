@@ -397,6 +397,13 @@ impl<T: Scalar> StaticBlockLu<T> {
         std::mem::size_of_val(&self.lu[..]) + std::mem::size_of_val(&self.inv[..])
     }
 
+    /// The factors' storage in slot order, for factors made over several lanes
+    /// at once, and whether those are regular.
+    pub(crate) fn set_factors(&mut self, ok: bool) -> &mut [T] {
+        self.ok = ok;
+        &mut self.lu
+    }
+
     pub(crate) fn empty_like(&self) -> Self {
         Self::new(self.ncells, self.pattern.clone())
     }

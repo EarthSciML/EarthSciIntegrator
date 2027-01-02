@@ -1465,6 +1465,80 @@ fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>
         .collect()
 }
 
+/// The most lanes with parameters of their own that a direct driver's call
+/// has had, over the process, in debug builds: how the tests see that they
+/// share calls.
+pub static OWN_PARAMETER_LANES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// How often lanes differed in inputs that no program at hand holds per lane
+/// ([`CellLanes::share`]), over the process: how the tests see that what a
+/// lane holds of its own ([`CellLanes::holding`]) is no such difference.
+#[doc(hidden)]
+pub static LANES_DIFFERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`serve_requests`] for the lanes of a direct driver, whose parameters may
+/// differ in what a program can hold per lane ([`CellLanes::share`]), such as
+/// the length of the lane's own step. A shared call that fails where no lane
+/// fails alone is at fault itself (spec/partitioning.md §3.5): the first is
+/// left for [`crate::planned::wide::take_broken`], which ends the run.
+fn serve_lanes(
+    pending: &[(usize, Request)],
+    batch: Option<usize>,
+) -> Vec<Result<Vec<f64>, String>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (k, (_, r)) in pending.iter().enumerate() {
+        let same = |g: &&mut Vec<usize>| {
+            let q = &pending[g[0]].1;
+            match &q.target {
+                Target::Cells { lanes, .. } => {
+                    q.target.same_document(&r.target) && lanes.share(q, r)
+                }
+                Target::Leaf { .. } => false,
+            }
+        };
+        match groups.iter_mut().find(same) {
+            Some(g) => g.push(k),
+            None => groups.push(vec![k]),
+        }
+    }
+    let mut out: Vec<Option<Result<Vec<f64>, String>>> = (0..pending.len()).map(|_| None).collect();
+    for g in groups {
+        let reqs: Vec<&Request> = g.iter().map(|&k| &pending[k].1).collect();
+        let Target::Cells { lanes, .. } = &reqs[0].target else {
+            unreachable!("a direct driver's evaluations are at groups' cells")
+        };
+        if cfg!(debug_assertions) {
+            let held = |r: &Request| r.aux.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            let mut own: Vec<_> = reqs.iter().map(|r| (r.inputs_key(), held(r))).collect();
+            own.sort_unstable();
+            own.dedup();
+            OWN_PARAMETER_LANES.fetch_max(own.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        // The masked lanes repeat one that asks, and their results are not
+        // read.
+        let mut calls = reqs.clone();
+        calls.resize(batch.unwrap_or(0).max(reqs.len()), reqs[0]);
+        lanes.eval_strict(&calls, reqs.len(), &mut |l, column| {
+            out[g[l]] = Some(match column {
+                Ok((du, stride, lane)) => {
+                    Ok(du.iter().skip(lane).step_by(stride).copied().collect())
+                }
+                Err(fault) => {
+                    if !fault.alone {
+                        let cells = reqs[l].target.coords();
+                        crate::planned::wide::broken(&lanes.source.label, cells, &fault.text);
+                    }
+                    Err(fault.text)
+                }
+            });
+        });
+    }
+    out.into_iter()
+        .map(|r| r.expect("every request served"))
+        .collect()
+}
+
 /// Leaves a lane's pool when the lane's thread ends, however it ends: on a
 /// panic the pool fails, so that the other lanes stop waiting for this one
 /// and the panic reaches the executor's scope.
@@ -2312,6 +2386,7 @@ impl CellLanes {
             return false;
         }
         if names != columns.names || columns.programs.is_none() {
+            LANES_DIFFERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let source = self.source.with_names(&names);
             let Some(first) = source.build(self.sizes.sizes()[0]) else {
                 columns.refused.push(names);
@@ -2783,6 +2858,12 @@ pub(crate) fn cell_batch() -> Option<(Arc<Batcher>, usize)> {
 struct RoundState {
     /// The second pass: evaluations take their served columns.
     replay: bool,
+    /// The lanes are a direct driver's ([`round_of_lanes`]): what an
+    /// evaluation reads is the same in both passes.
+    direct: bool,
+    /// The run's parameters each of a direct driver's lanes has its own
+    /// value of, such as its step length (`bind_dt`).
+    own: Vec<usize>,
     /// The lane whose code runs.
     lane: usize,
     /// The first pass's requests, by lane.
@@ -2824,36 +2905,76 @@ pub static ROUND_LANES_MISSED: std::sync::atomic::AtomicUsize =
 /// partitioning.md §3.1 rule 4), whatever the batch. `f` must do the same
 /// thing given the same state: its first pass's effects are overwritten by
 /// its second's.
-pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            ROUND.with(|r| *r.borrow_mut() = None);
-        }
+pub(crate) fn round(lanes: &[usize], f: impl FnMut(usize)) {
+    round_served(lanes, serve_requests, None, f);
+}
+
+/// [`round`] for the lanes of a direct driver ([`serve_lanes`]). No
+/// evaluation of `f` may read what another one of the same pass gave: the
+/// second pass takes the served columns by their order, document, cell and
+/// time, and only debug builds compare the rest of the request. `own` are the
+/// run's parameters each lane has its own value of, which the programs hold
+/// per lane ([`CellLanes::holding`]).
+///
+/// With `batch` every call is as wide as that many lanes, those not in `lanes`
+/// masked.
+pub(crate) fn round_of_lanes(
+    lanes: &[usize],
+    own: Vec<usize>,
+    batch: Option<usize>,
+    f: impl FnMut(usize),
+) {
+    let serve = |pending: &[(usize, Request)]| serve_lanes(pending, batch);
+    round_served(lanes, serve, Some(own), f);
+}
+
+/// The run's parameters each lane of the current round has its own value of.
+pub(crate) fn round_own() -> Vec<usize> {
+    ROUND.with(|r| r.borrow().as_ref().map_or(Vec::new(), |st| st.own.clone()))
+}
+
+/// Ends the calling thread's round, however its code ends.
+struct EndRound;
+
+impl Drop for EndRound {
+    fn drop(&mut self) {
+        ROUND.with(|r| *r.borrow_mut() = None);
     }
+}
+
+fn set_round_lane(l: usize) {
+    ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
+}
+
+/// `serve` serves the requests of the round, each with its lane.
+fn round_served(
+    lanes: &[usize],
+    serve: impl FnOnce(&[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>,
+    direct: Option<Vec<usize>>,
+    mut f: impl FnMut(usize),
+) {
+    crate::profile::round(lanes.len());
     let n = lanes.iter().max().map_or(0, |&l| l + 1);
     ROUND.with(|r| {
         let mut r = r.borrow_mut();
         assert!(r.is_none(), "a lock-step round inside another");
         *r = Some(RoundState {
             replay: false,
+            direct: direct.is_some(),
+            own: direct.unwrap_or_default(),
             lane: 0,
             pending: Vec::new(),
             served: (0..n).map(|_| std::collections::VecDeque::new()).collect(),
         });
     });
-    let _clear = Clear;
-    let set_lane = |l: usize| {
-        ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
-    };
-    crate::profile::round(lanes.len());
+    let _round = EndRound;
     for &l in lanes {
-        set_lane(l);
+        set_round_lane(l);
         f(l);
     }
     let pending =
         ROUND.with(|r| std::mem::take(&mut r.borrow_mut().as_mut().expect("a round").pending));
-    let res = serve_requests(&pending);
+    let res = serve(&pending);
     ROUND.with(|r| {
         let mut r = r.borrow_mut();
         let st = r.as_mut().expect("a round");
@@ -2863,7 +2984,7 @@ pub(crate) fn round(lanes: &[usize], mut f: impl FnMut(usize)) {
         }
     });
     for &l in lanes {
-        set_lane(l);
+        set_round_lane(l);
         f(l);
     }
 }
@@ -2909,7 +3030,9 @@ impl CellLanes {
     /// Inside a [`round`]: the evaluation of the document at `cell` (as
     /// [`CellLanes::eval_into`] takes it). In the first pass it is
     /// collected and `du` is left as it was; in the second, `du` gets its
-    /// served column, or its value alone. `None` outside a round.
+    /// served column, or its value alone. `None` outside a round. `own` are
+    /// the places in `p` the lanes hold their own values of
+    /// ([`CellLanes::holding`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn round_eval(
         self: &Arc<Self>,
@@ -2918,9 +3041,42 @@ impl CellLanes {
         t: f64,
         fs: &earthsci_ast::ForcingSet,
         cell: &[i32],
+        own: &[usize],
         du: &mut [f64],
     ) -> Option<Result<(), String>> {
-        let req = self.request(u, &self.inputs(p, fs), t, cell);
+        let request = || {
+            // What a lane holds of its own is no part of its inputs, by which
+            // lanes share a call.
+            let shared = |k: usize| if own.contains(&k) { f64::NAN } else { p[k] };
+            let inputs = Inputs::new(p.len(), shared, self.parameter_reads.as_ref(), fs);
+            let mut req = self.request(u, &Arc::new(inputs), t, cell);
+            if !own.is_empty() {
+                req.hold(&own.iter().map(|&k| p[k]).collect::<Vec<_>>());
+            }
+            req
+        };
+        let known = ROUND.with(|r| {
+            let mut r = r.borrow_mut();
+            let st = r.as_mut().filter(|st| st.replay && st.direct)?;
+            let queue = st.served.get_mut(st.lane)?;
+            let q = &queue.front()?.0;
+            let same = matches!(&q.target, Target::Cells { lanes, cell: c } if Arc::ptr_eq(lanes, self) && c[..] == *cell)
+                && q.t.to_bits() == t.to_bits()
+                && q.inputs.fs.epoch() == fs.epoch();
+            same.then(|| queue.pop_front()).flatten()
+        });
+        if let Some((q, col)) = known {
+            if cfg!(debug_assertions) {
+                assert!(
+                    same_request(&q, &request()),
+                    "{}: an evaluation of a round read another one's result",
+                    self.source.label
+                );
+            }
+            ROUND_LANES_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(col.map(|c| self.scatter(&c, cell, du)));
+        }
+        let req = request();
         let served = ROUND.with(|r| {
             let mut r = r.borrow_mut();
             let st = r.as_mut()?;
@@ -3231,8 +3387,8 @@ pub(crate) fn profile_update(update: impl Fn() + 'static) {
     }
 }
 
-/// The first fault of each operator in each lane of the lock-step batch the
-/// calling thread runs. The lanes share the operators, and a fault kept with
+/// The first fault of each operator in each lane of the lock-step batch, or
+/// group of the batch of trials, that the calling thread runs. The lanes share the operators, and a fault kept with
 /// one would be any lane's.
 struct LeafFaults {
     /// The lane whose code runs.

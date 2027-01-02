@@ -1761,10 +1761,9 @@ struct PlannedOperator{R <: PlanDocument, J <: Union{Nothing, PlanDocument, Defe
     # out (spec/plan.md §6.2): the operator may still read them.
     unscattered_reads::Vector{Int}
     restricted_jacobian::Bool
-    # A `block_diagonal` `structure.block`'s variables in its elimination
-    # order (that of its `vars`), else empty: `static_block_lu` eliminates a leaf's
-    # blocks in it (D246).
-    block_order::Vector{String}
+    # `structure.block`'s elimination order ([`_block_order`](@ref)):
+    # `static_block_lu` eliminates a leaf's blocks in it (D246).
+    block_order::Vector{Tuple{String, Vector{Int}}}
     # Point indices grouped by row in band order, built at first
     # use: a solve's `G_z` visits only the points in its unknowns' rows.
     by_row::DeferredBuild{Tuple{Vector{Int}, Vector{Int}}}
@@ -2668,6 +2667,13 @@ function bind_planned_leaf(ops, prob, id; nown = length(ops), jac_indices = 1:no
             ConfigError("leaf $id: $block_solver needs block_diagonal or cell_block storage (operator-interface.md §8.3): $cb")
         )
         st = cb
+        if block_solver == "static_block_lu"
+            # One pattern for every block, the cell innermost (spec/methods.md §4.2).
+            st = same_blocks(cb)
+            st === nothing && throw(
+                ConfigError("leaf $id: static_block_lu on cell_block storage needs every state of the leaf to hold the cell axes as its first axes, and every block the same elements (spec/methods.md §4.2)")
+            )
+        end
     end
     bg = prob.u0
     bound = map(ops) do o
@@ -2848,6 +2854,16 @@ function cell_block_structure(jac_ops, L::DofLayout, loc, held, dofs)
         end
     end
     return s
+end
+
+"""
+The blocks of `s` as `block_diagonal` storage of their elements, leaf DOF `i`
+(from 0) in block `i % ncells`, or `nothing` when they are not laid out so.
+"""
+function same_blocks(s::CellBlockStructure)
+    nc, n = length(s.blocks), length(first(s.blocks))
+    strided(c, b) = length(b) == n && all(k -> b[k] == (k - 1) * nc + c, 1:n)
+    return all(c -> strided(c, s.blocks[c]), 1:nc) ? BlockDiagonalStructure(nc, n) : nothing
 end
 
 function cell_blocks(cell, ids)
@@ -4512,10 +4528,40 @@ function planned_operator(
     )
 end
 
-"""A `block_diagonal` `structure.block`'s variables in its elimination order, that of its `vars` (spec/plan.md §5.4), else none (D246)."""
+"""
+A `structure.block`'s elimination order (spec/plan.md §5.4, D246): its `vars`,
+or a `cell_block` one's `elements`, each a variable and its indices along the
+axes that are not the cells'. Empty without a block.
+"""
 function _block_order(entry)
-    _blockable(entry) || return String[]
-    return String.(entry["structure"]["block"]["vars"])
+    block = get(entry["structure"], "block", nothing)
+    block === nothing && return Tuple{String, Vector{Int}}[]
+    _blockable(entry) && return [(String(x), Int[]) for x in block["vars"]]
+    return [(String(x), Vector{Int}(at)) for (x, at) in get(block, "elements", ())]
+end
+
+"""
+    _element_dofs(o::PlannedOperator) -> Vector{UnitRange{Int}}
+
+The model DOFs over the cells of each entry of `o`'s elimination order. Those
+of a `cell_block`'s element follow each other when its variable holds the cell
+axes as its first axes; an element of another variable, or of one that is not a
+state, is left out (spec/methods.md §4.2).
+"""
+function _element_dofs(o::PlannedOperator)
+    L = o.layout
+    order = [e for e in o.block_order if haskey(L.offset, first(e))]
+    o.blockable && return [_var_dofs(L, x) for (x, _) in order]
+    axes, shapes = o.cellblock
+    held = state_shapes(shapes)
+    nd = length(axes)
+    order = [(x, at) for (x, at) in order if length(held[x]) >= nd && held[x][1:nd] == axes]
+    return map(order) do (x, at)
+        ext = L.extents[x]
+        cells = prod(ext[1:nd])
+        skip = sum((at[d] - 1) * prod(ext[(nd + 1):(nd + d - 1)]; init = 1) for d in eachindex(at); init = 0)
+        first(_var_dofs(L, x)) .+ cells * skip .+ (0:(cells - 1))
+    end
 end
 
 function scatter_points(j, bands, bandpts, L, name)
