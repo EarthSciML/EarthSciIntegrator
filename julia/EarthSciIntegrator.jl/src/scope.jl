@@ -1236,8 +1236,13 @@ mutable struct ScopeState
     lock::ReentrantLock
 end
 
-"""The default lane capacity when the plan gives none (spec/partitioning.md §10.1: the runtime chooses; it changes no result)."""
-const DEFAULT_LANES = 8
+"""
+The lane capacity of a leaf of `dt_scope` `kind` when the plan gives none
+(spec/partitioning.md §10.1: the runtime chooses; it changes no result). Each
+call of a lane program costs about the same beside its cells' work, which 8 cells
+do not outweigh. On reseact 32 take a third of the forward time of 8.
+"""
+default_lanes(kind::Symbol) = kind === :shard ? 32 : 8
 
 ScopeState(kind::Symbol, ncells, n, nshards, reshard_every, capacity) = ScopeState(
     kind, ncells, n, max(nshards, 1), reshard_every, max(capacity, 1), 1, false, ControllerState[], Vector{Int}[], -1,

@@ -303,7 +303,7 @@ function build_run(
         s === nothing && continue
         part = partition === nothing ? Dict{String, Any}() : partition
         s.nshards = max(Int(get(get(part, "shards", Dict()), l.id, 1)), 1)
-        s.capacity = Int(get(get(part, "lanes", Dict()), l.id, DEFAULT_LANES))
+        s.capacity = Int(get(get(part, "lanes", Dict()), l.id, default_lanes(s.kind)))
         s.capacity >= 1 || throw(ConfigError("leaf $(l.id): lanes = $(s.capacity)"))
         r = get(get(part, "reshard", Dict()), l.id, "none")
         if r == "none"
