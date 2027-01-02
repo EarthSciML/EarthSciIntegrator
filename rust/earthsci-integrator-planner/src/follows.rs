@@ -35,9 +35,29 @@ pub struct Follows {
     reads: BTreeMap<Item, BTreeSet<Item>>,
     /// The states of the host each reads with no other item between, and `t`.
     states: BTreeMap<Item, BTreeSet<String>>,
+    /// The data and the parameters that a node sets that each reads with no
+    /// other item between.
+    given: BTreeMap<Item, BTreeSet<String>>,
     /// The components whose observeds each reads with no other item between.
     components: BTreeMap<Item, BTreeSet<String>>,
 }
+
+/// Where the schedule evaluates a document of the host more than once with no
+/// change between that every value it reads would see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Span {
+    /// The node, and what one run of it changes: states, parameters and data,
+    /// and `t`. Empty for `states`.
+    pub node: String,
+    changes: BTreeSet<String>,
+    /// Whether the evaluations are those of an operator held once for several
+    /// states, one for each at one state of the host (§7.8), and not all those
+    /// of the node's run.
+    pub states: bool,
+}
+
+/// The spans of a document, by their places, in which a value is invariant.
+type Held = BTreeSet<usize>;
 
 /// One step: the inputs the host gives every cell, then the values each cell
 /// gives the host.
@@ -250,6 +270,9 @@ impl Follows {
             let components = observeds.filter_map(|n| n.split('.').next());
             let components = components.map(str::to_string).collect();
             found.components.insert(item.clone(), components);
+            let mut given = states.clone();
+            given.retain(|n| model.data_fed.contains_key(n) || set.contains(n));
+            found.given.insert(item.clone(), given);
             states.retain(|n| {
                 n == "t"
                     || match &item {
@@ -279,7 +302,11 @@ impl Follows {
 
     /// The names `of` gives for the value `x` and every item it reads.
     fn through(&self, x: &str, of: &BTreeMap<Item, BTreeSet<String>>) -> BTreeSet<String> {
-        let mut todo = vec![Item::Output(x.to_string())];
+        self.through_item(Item::Output(x.to_string()), of)
+    }
+
+    fn through_item(&self, item: Item, of: &BTreeMap<Item, BTreeSet<String>>) -> BTreeSet<String> {
+        let mut todo = vec![item];
         let mut seen = BTreeSet::new();
         let mut states = BTreeSet::new();
         while let Some(item) = todo.pop() {
@@ -293,9 +320,21 @@ impl Follows {
         states
     }
 
+    /// The places among `spans` of those in which `item` is invariant
+    /// (spec/plan.md §6.13): nothing it reads, itself or through others,
+    /// changes there.
+    fn invariant(&self, item: &Item, spans: &[Span]) -> Held {
+        let mut read = self.through_item(item.clone(), &self.states);
+        read.extend(self.through_item(item.clone(), &self.given));
+        let same = |s: &Span| read.is_disjoint(&s.changes);
+        (0..spans.len()).filter(|&k| same(&spans[k])).collect()
+    }
+
     /// The steps that give a document that reads the values `read` those of
-    /// them that follow the host's state: only what these need, in order.
-    pub fn steps(&self, read: &BTreeSet<String>) -> Vec<Step> {
+    /// them that follow the host's state: only what these need, in order. A
+    /// step holds only values that are invariant in the same of the `spans`
+    /// in which the document is evaluated, whose places come with it.
+    pub(crate) fn steps(&self, read: &BTreeSet<String>, spans: &[Span]) -> Vec<(Step, Held)> {
         let mut todo: Vec<Item> = read
             .iter()
             .filter(|x| self.outputs.contains_key(*x))
@@ -303,18 +342,34 @@ impl Follows {
             .map(Item::Output)
             .collect();
         let mut seen = BTreeSet::new();
-        let mut steps: BTreeMap<usize, Step> = BTreeMap::new();
+        // By the place in the order, what is held in more spans first: an
+        // invariant value reads invariant ones only.
+        let mut steps: BTreeMap<(usize, std::cmp::Reverse<usize>, Held), Step> = BTreeMap::new();
+        let mut inputs = Vec::new();
         while let Some(item) = todo.pop() {
             if !seen.insert(item.clone()) {
                 continue;
             }
             todo.extend(self.reads.get(&item).into_iter().flatten().cloned());
+            let held = self.invariant(&item, spans);
             match item {
-                Item::Output(x) => steps.entry(self.outputs[&x]).or_default().outputs.insert(x),
-                Item::Input(x) => steps.entry(self.inputs[&x]).or_default().inputs.insert(x),
+                Item::Output(x) => {
+                    let key = (self.outputs[&x], std::cmp::Reverse(held.len()), held);
+                    steps.entry(key).or_default().outputs.insert(x);
+                }
+                Item::Input(x) => inputs.push((x, held)),
             };
         }
-        steps.into_values().collect()
+        // An input comes with the first values that may read it.
+        for (x, held) in inputs {
+            let from = self.inputs[&x];
+            let step = (steps.iter_mut()).find(|(k, _)| k.0 >= from && k.2.is_subset(&held));
+            let (_, step) = step.expect("a value reads the input");
+            step.inputs.insert(x);
+        }
+        (steps.into_iter())
+            .map(|((_, _, held), step)| (step, held))
+            .collect()
     }
 }
 
@@ -578,6 +633,108 @@ impl Planned {
             }
         }
         Value::Array(out)
+    }
+
+    /// The spans in which the schedule evaluates the document `path` more than
+    /// once, for the values it reads that are invariant there.
+    pub(crate) fn spans(&self, path: &String) -> Vec<Span> {
+        let name = path.trim_start_matches("derived/").trim_end_matches(".esm");
+        let (op, kind) = name.rsplit_once('.').unwrap_or((name, ""));
+        let mut out = Vec::new();
+        for at in self
+            .evaluations([path].into_iter())
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let (Some(id), Some(when)) = (at["node"].as_str(), at["evaluated"].as_str()) else {
+                continue;
+            };
+            let nodes = self.schedule.preorder();
+            let node = nodes.into_iter().find(|n| n.id() == id);
+            let Some(node) = node.filter(|n| n.children().is_empty()) else {
+                continue;
+            };
+            let applied = self.applied.get(op).filter(|a| a.states.len() > 1);
+            if let Some(a) = applied.filter(|_| !kind.ends_with("_once")) {
+                out.push(Span {
+                    node: id.to_string(),
+                    changes: BTreeSet::from([a.state.clone()]),
+                    states: true,
+                });
+            }
+            // A node with no step of its own takes one a run.
+            let steps = ["dt", "control", "n"].iter();
+            let one = node.value.contains_key("split_explicit")
+                && !steps.into_iter().any(|k| node.value.contains_key(*k))
+                && matches!(when, "step" | "last_stage");
+            if when != "visit" && !one {
+                out.push(Span {
+                    node: id.to_string(),
+                    changes: self.changes(node),
+                    states: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// What a run of `node`, which has no children, changes: the states its
+    /// operators and maps write, the parameters they and it set, the time, and
+    /// the data, which are read anew as the time goes on.
+    fn changes(&self, node: &Node) -> BTreeSet<String> {
+        fn names(v: &Value, out: &mut BTreeSet<String>) {
+            match v {
+                Value::String(s) => {
+                    out.insert(s.clone());
+                }
+                Value::Array(a) => a.iter().for_each(|x| names(x, out)),
+                Value::Object(o) => {
+                    out.extend(o.keys().cloned());
+                    o.values().for_each(|x| names(x, out));
+                }
+                _ => {}
+            }
+        }
+        fn resolved<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
+            match v {
+                Value::Object(o) if o.get("id").is_some_and(|x| x == id) => Some(v),
+                Value::Object(o) => o.values().find_map(|x| resolved(x, id)),
+                Value::Array(a) => a.iter().find_map(|x| resolved(x, id)),
+                _ => None,
+            }
+        }
+        let mut own = BTreeSet::new();
+        names(&Value::Object(node.value.clone()), &mut own);
+        if let Some(v) = resolved(&self.resolved_schedule, node.id()) {
+            names(v, &mut own);
+        }
+        let mut out = BTreeSet::from(["t".to_string()]);
+        out.extend(self.model.data_fed.keys().cloned());
+        let operators = self.run_config.at("/operators");
+        for op in own.clone() {
+            if let Some(entry) = operators.and_then(|o| o.get(&op)) {
+                names(entry, &mut own);
+            }
+            if let Some(o) = self.operators.get(&op) {
+                out.extend(o.writes.iter().cloned());
+            }
+            out.extend(self.applied.get(&op).map(|a| a.state.clone()));
+            for entry in [self.maps.get(&op), self.mapped.get(&op)]
+                .into_iter()
+                .flatten()
+            {
+                names(entry, &mut own);
+            }
+        }
+        // The states and parameters it names, whatever for: a map's targets,
+        // a bound step length, a scaled parameter.
+        let model = &self.model;
+        out.extend(
+            own.into_iter()
+                .filter(|n| model.is_state(n) || model.is_parameter(n)),
+        );
+        out
     }
 
     /// When a node with averaged inputs evaluates the document `held` or

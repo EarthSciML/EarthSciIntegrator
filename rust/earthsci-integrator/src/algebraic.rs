@@ -10,7 +10,9 @@ use crate::tape::ActiveSet;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::linalg::DenseLu;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 /// A Jacobian over a solve's unknowns: `(row, column)` positions to values.
 pub type Entries = BTreeMap<(usize, usize), f64>;
@@ -37,6 +39,102 @@ pub type Observed = BTreeMap<String, Vec<f64>>;
 /// residual document gives it (D245), the residual `G` at the unknowns.
 pub type ValuesWithResidual = (Vec<Vec<f64>>, Option<Vec<f64>>);
 
+/// Values that take the place of a column's own.
+pub struct Given<'a> {
+    /// The elements they are, in the column's vector.
+    pub at: Range<usize>,
+    /// The element `d` of the column `c` of `n` at `d * n + c`, or one value
+    /// of each element for all columns.
+    pub values: &'a [f64],
+    pub per_column: bool,
+}
+
+/// Consecutive columns of a field, at which one model is evaluated: each has
+/// its own state and parameters, and over them what another model gives it.
+/// Neither is copied for a column.
+pub struct Columns<'a> {
+    /// The field's number of columns, and the first of these.
+    pub of: usize,
+    pub first: usize,
+    pub u: Vec<Cow<'a, [f64]>>,
+    pub p: Vec<&'a [f64]>,
+    pub given_u: &'a [Given<'a>],
+    pub given_p: &'a [Given<'a>],
+    /// The elements of the parameter vector that may differ between the
+    /// columns, in order and apart: found by name before the run, never by
+    /// comparing values. The columns have the same bits in every other.
+    pub own_p: &'a [Range<usize>],
+    /// Whether the parameter vector holds arrays.
+    pub arrays: bool,
+    /// The most columns a call takes.
+    pub capacity: usize,
+}
+
+impl Columns<'_> {
+    /// The state and the parameters of the column `k` of these, written into
+    /// `buf` where something is given in place of its own.
+    pub fn at<'b>(&'b self, k: usize, buf: &'b mut (Vec<f64>, Vec<f64>)) -> (&'b [f64], &'b [f64]) {
+        let c = self.first + k;
+        let laid = |own: &'b [f64], given: &[Given<'_>], buf: &'b mut Vec<f64>| -> &'b [f64] {
+            if given.is_empty() {
+                return own;
+            }
+            buf.clear();
+            buf.extend_from_slice(own);
+            for g in given {
+                let (first, step) = if g.per_column { (c, self.of) } else { (0, 1) };
+                let from = g.values.iter().skip(first).step_by(step);
+                for (x, y) in buf[g.at.clone()].iter_mut().zip(from) {
+                    *x = *y;
+                }
+            }
+            buf
+        };
+        (
+            laid(&self.u[k], self.given_u, &mut buf.0),
+            laid(self.p[k], self.given_p, &mut buf.1),
+        )
+    }
+
+    /// Writes the values of the column `k` of these where they are taken.
+    pub fn put(&self, k: usize, values: &[Vec<f64>], to: &mut [Taken<'_>]) {
+        for Taken { observed, to } in to {
+            let to = to[self.first + k..].iter_mut().step_by(self.of);
+            to.zip(&values[*observed]).for_each(|(to, x)| *to = *x);
+        }
+    }
+}
+
+/// A frozen observed whose values at several columns are taken.
+pub struct Taken<'a> {
+    /// Its place among the document's.
+    pub observed: usize,
+    /// Its values over the whole field, the element `d` of the column `c` of
+    /// `n` at `d * n + c`.
+    pub to: &'a mut [f64],
+}
+
+/// Why one of several columns has no values.
+pub struct PointFault {
+    /// Its place among them.
+    pub place: usize,
+    pub text: String,
+    /// Whether it has values alone, and only a call shared with others fails:
+    /// a fault of the evaluation, after which no run goes on.
+    pub disagrees: bool,
+}
+
+impl PointFault {
+    /// The column at `place` has no values, alone as in a shared call.
+    pub fn alone(place: usize, text: String) -> PointFault {
+        PointFault {
+            place,
+            text,
+            disagrees: false,
+        }
+    }
+}
+
 /// An algebraic operator's frozen documents (spec/plan.md §6.5), evaluated
 /// at a model state `x`.
 pub trait FrozenEval: Send + Sync {
@@ -62,6 +160,24 @@ pub trait FrozenEval: Send + Sync {
 
     /// The values of the frozen observeds `O_m` at `x`, each column-major.
     fn values(&self, x: &[f64], p: &[f64], t: f64) -> Result<Vec<Vec<f64>>, String>;
+    /// [`values`](Self::values) at each of `columns` into `to`, with the same
+    /// bits: in shared calls where the evaluator has them. An error is that
+    /// of the first column that has one, with its place.
+    fn values_at(
+        &self,
+        columns: &Columns<'_>,
+        t: f64,
+        to: &mut [Taken<'_>],
+    ) -> Result<(), PointFault> {
+        let mut buf = Default::default();
+        for k in 0..columns.p.len() {
+            let (u, p) = columns.at(k, &mut buf);
+            let _scope = crate::planned::ParamScope::enter_with_binding_buffers(p, columns.arrays);
+            let values = self.values(u, p, t);
+            columns.put(k, &values.map_err(|e| PointFault::alone(k, e))?, to);
+        }
+        Ok(())
+    }
     /// Whether [`values_by`](Self::values_by) evaluates here at the current
     /// cell scope's cells only (its values elsewhere are not specified).
     fn at_cells(&self) -> bool {

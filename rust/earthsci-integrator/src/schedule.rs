@@ -26,6 +26,7 @@ use earthsci_integrator_solvers::implicit::Implicit;
 use earthsci_integrator_solvers::initdt::{initial_dt, InitDtInput};
 use earthsci_integrator_solvers::linalg::{CellBlockLayout, ColumnLayout, ColumnVar, LinsolveKind};
 use earthsci_integrator_solvers::norm::Tolerances;
+use earthsci_integrator_solvers::ros_lanes::StaticLanes;
 use earthsci_integrator_solvers::rosenbrock::Rosenbrock;
 use earthsci_integrator_solvers::static_block::StaticBlockPattern;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
@@ -5966,6 +5967,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let cap = lanes.min(groups.len().div_ceil(threads.max(1))).max(1);
             debug_assert!(lockstep_batch(lanes, groups.len(), threads, 2) == Some(cap));
             let batches: Vec<&[usize]> = order.chunks(cap).collect();
+            let workers = threads.min(batches.len()).max(1);
             let spec = &self.sched.limits[limits.expect("checked by lockstep_leaves")];
             let run_batch = || {
                 let _profile = crate::profile::enter(profile.clone());
@@ -5990,6 +5992,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             t0,
                             t1,
                             &first_failed,
+                            StaticLanes::for_batches(workers, cap),
                         ),
                         lockstep::Lockstep::Nodes => lockstep::node_batch(
                             &seed,
@@ -6043,7 +6046,6 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     }
                 }
             };
-            let workers = threads.min(batches.len()).max(1);
             if workers == 1 {
                 // D248: one thread runs every batch on the calling thread.
                 run_batch();
@@ -6260,6 +6262,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         increment_params: Option<&[f64]>,
     ) -> Result<(), Error> {
         let _profiled = crate::profile::node(node.id());
+        let _span = crate::lifted::enter_span(Some(node.id()));
         // Every invocation's Δ is its interval's length, `t1 − t0`.
         let delta = t1 - t0;
         match node {
