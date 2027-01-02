@@ -601,6 +601,139 @@ fn rosenbrock_second_order_products() {
     }
 }
 
+/// The adjoint of a `dt_scope: shard` leaf (spec/partitioning.md §11,
+/// spec/adjoint.md §5.1): reseact_mini's chemistry in shards of their own step
+/// sequences, re-composed every two macro steps, under Rosenbrock23 and
+/// TRBDF2. Central differences of the frozen tape, bitwise replay, the same
+/// bits for every thread count and whatever the replay keeps, and agreement
+/// with the evaluation of every shard over the whole model state.
+#[test]
+fn shard_scope_gradient() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::kept_steps::set_limit;
+    use earthsci_integrator::planned::load_plan_with;
+    use serde_json::json;
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4_shard");
+    let fx = repo().join("tests/conformance/plans/fixtures/reseact_mini");
+    for case in ["adjoint_rosenbrock", "adjoint_params"] {
+        let dir = work.join(case);
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fx.join(format!("{case}.golden")), &dir);
+        let read = |p: PathBuf| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+        };
+        let pj = read(dir.join("plan.json"));
+        let mut adj = read(fx.join(format!("{case}.run.json")))["adjoint"].clone();
+        // Neither Mini.dtrec nor, under TRBDF2, Mini.omega (see above).
+        adj["wrt"] = json!([
+            "u0",
+            "params:Mini.dx",
+            "params:Mini.e0",
+            "params:Mini.j0",
+            "params:Mini.k0",
+            "params:Mini.kmix",
+            "params:Mini.u",
+            "params:Mini.vd"
+        ]);
+        let mut schedule = pj["schedule"].clone();
+        let leaf = &mut schedule["sequence"][1];
+        leaf["control"]["dt_scope"] = json!("shard");
+        leaf["partition"] = json!({"shards": 7, "reshard": {"every": 2}});
+        let data = DataOptions {
+            model: Some(
+                fx.join("../../../toys/reseact_mini.esm")
+                    .canonicalize()
+                    .unwrap(),
+            ),
+            cache_dir: Some(work.join("esio-cache")),
+            ..Default::default()
+        };
+        let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("{case}: load: {e}"));
+        let rcrun = RunConfig::from_value(&json!({
+            "esm_integrator": "0.1.0", "model": "model.esm",
+            "schedule": schedule, "step": pj["step"], "adjoint": adj,
+        }))
+        .unwrap();
+        let spec = RunSpec::<f64>::with_problem_and_tstops(
+            lp.problem,
+            &rcrun,
+            (79200.0, 84600.0),
+            None,
+            lp.timeline.refresh_times(),
+        )
+        .unwrap_or_else(|e| panic!("{case}: run spec: {e}"));
+        assert_eq!(
+            spec.unit_products_over_state(),
+            Vec::<String>::new(),
+            "{case}: reverse products without lanes"
+        );
+        let mut records = Vec::new();
+        spec.macro_step(
+            0,
+            &mut spec.u0(),
+            &mut spec.schedule.initial_persist(),
+            &spec.problem.p,
+            79200.0,
+            79500.0,
+            300.0,
+            None,
+            Some(&mut records),
+            &mut Default::default(),
+        )
+        .unwrap();
+        let Some(earthsci_integrator::schedule::AdjRecord::Units { units, .. }) = records.last()
+        else {
+            panic!("missing shard record");
+        };
+        assert_eq!(units.len(), 7);
+        assert!(units
+            .iter()
+            .all(|(cells, steps)| !cells.is_empty() && !steps.is_empty()));
+        let (u0, p) = (spec.u0(), spec.problem.p.clone());
+        let run = spec
+            .forward(&u0, &p)
+            .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
+        let g = spec.gradient(&run, &p).unwrap();
+        assert_wrt_entries(&spec, &g);
+        let bits = |g: &earthsci_integrator::adjoint::Gradient| -> Vec<u64> {
+            g.u0.iter().chain(&g.p).map(|x| x.to_bits()).collect()
+        };
+        for threads in [2, 5] {
+            spec.set_threads(threads);
+            let again = spec.forward(&u0, &p).unwrap();
+            assert_eq!(
+                bits(&spec.gradient(&again, &p).unwrap()),
+                bits(&g),
+                "{case}: {threads} threads"
+            );
+        }
+        spec.set_threads(1);
+        for bytes in [0, 1 << 16] {
+            let limit = set_limit(bytes);
+            let h = spec.gradient(&run, &p);
+            set_limit(limit);
+            assert_eq!(bits(&h.unwrap()), bits(&g), "{case}: {bytes} bytes kept");
+        }
+        spec.set_whole_state_units(true);
+        let h = spec.gradient(&run, &p).unwrap();
+        spec.set_whole_state_units(false);
+        for (a, b) in g.u0.iter().chain(&g.p).zip(h.u0.iter().chain(&h.p)) {
+            assert!(
+                a.is_nan() && b.is_nan() || close(*a, *b, 1e-11),
+                "{case}: {a} by lanes, {b} whole"
+            );
+        }
+        pass(
+            check_fd(&spec, &run, &g, 1e-6, &[1e-4, 1e-5, 1e-6]),
+            &format!("{case} by shard fd"),
+        );
+        pass(
+            check_replay(&spec, &run, &u0, &p),
+            &format!("{case} by shard replay"),
+        );
+    }
+}
+
 /// The gradient of a run as JSON by parameter name, for the comparison with
 /// Julia's.
 fn gradient_json(spec: &RunSpec<f64>, g: &earthsci_integrator::adjoint::Gradient) -> Value {
@@ -826,6 +959,45 @@ fn toy_gridded_field() {
         "schedule": pj["schedule"], "step": pj["step"], "adjoint": rc["adjoint"],
     }))
     .unwrap();
+    let mut config = serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"],
+    });
+    config["schedule"]["control"]["dt_scope"] = "shard".into();
+    // Explicit recording is possible even without an adjoint in the run config.
+    let loaded = load_plan_with::<f64>(&dir, &data).unwrap();
+    let shard = RunConfig::from_value(&config).unwrap();
+    let forward = RunSpec::with_problem(loaded.problem, &shard, lp.tspan, None).unwrap();
+    let mut u = forward.u0();
+    let err = forward
+        .macro_step(
+            0,
+            &mut u,
+            &mut forward.schedule.initial_persist(),
+            &forward.problem.p,
+            lp.tspan.0,
+            lp.tspan.1,
+            2.0,
+            None,
+            Some(&mut Vec::new()),
+            &mut Default::default(),
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("gridded parameters"), "{err}");
+    assert_eq!(u, forward.u0());
+
+    // Even an unselected field would allocate a full cotangent per shard.
+    config["adjoint"] = rc["adjoint"].clone();
+    for wrt in [rc["adjoint"]["wrt"].clone(), serde_json::json!(["u0"])] {
+        config["adjoint"]["wrt"] = wrt;
+        let shard = RunConfig::from_value(&config).unwrap();
+        let loaded = load_plan_with::<f64>(&dir, &data).unwrap();
+        let err = RunSpec::with_problem(loaded.problem, &shard, lp.tspan, None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("gridded parameters"), "{err}");
+    }
     let spec = RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     let at = |n: &str| {

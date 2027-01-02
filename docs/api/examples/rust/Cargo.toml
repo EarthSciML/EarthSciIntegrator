@@ -13,7 +13,7 @@ publish = false
 # Match rust/Cargo.toml until the lane APIs ship. Cargo only applies patches
 # from the workspace root.
 [patch.crates-io]
-earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "1f6db6d7d063705f7e35f8032e303e3b82000edc" }
+earthsci-ast = { git = "https://github.com/EarthSciML/EarthSciAST.git", rev = "d7ac8f10bb92f4b6b228ce9081eead64deee36c9" }
 
 [dependencies]
 earthsci-integrator = { path = "../../../../rust/earthsci-integrator" }

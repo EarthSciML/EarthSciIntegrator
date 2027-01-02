@@ -249,7 +249,8 @@ fn subcycled_and_split_leaves() {
     check(&case, &["transport"], 1e-11);
 }
 
-const TSPAN: (f64, f64) = (82500.0, 83400.0);
+// Keep one 15 s IMEX step on either side of the hourly forcing refresh.
+const TSPAN: (f64, f64) = (82785.0, 82815.0);
 
 /// `leaf` on reseact_mini's transport and mixing, then its chemistry.
 fn mini(leaf: Value, wrt: Value) -> Value {
@@ -265,7 +266,7 @@ fn mini(leaf: Value, wrt: Value) -> Value {
             "chemistry": {"select": {"locality": "pointwise"}}
         },
         "schedule": {"sequence": [leaf, chemistry]},
-        "step": {"dt": 300, "hit": ["forcing_refresh"]},
+        "step": {"dt": 15, "hit": ["forcing_refresh"]},
         "adjoint": {"functional": {"mean": "Mini.O3", "over": "final"}, "wrt": wrt},
     })
 }
