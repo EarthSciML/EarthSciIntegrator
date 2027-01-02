@@ -293,6 +293,9 @@ The values in this example are illustrative:
 ```
 
 - `producer` is `julia`, `rust`, `python`, or `reference` (a high-accuracy OrdinaryDiffEq solve, for cases without an exact solution).
+- `device_stepper` is optional and says what computed a device stepper's result ([`device.md`](device.md) §14.2), as in `"device_stepper": {"device": "cpu", "configuration": "reference_order"}`. A device stepper SHOULD write it. A host stepper's result and a `reference` MUST NOT have it. Without it, the result is a host stepper's or its writer did not say.
+  - `device` is the kind of device, `cpu` or `gpu`.
+  - `configuration` is the configuration of the runtime's arithmetic, where the runtime offers more than one. `reference_order` always means the reference-order configuration of spec/device.md §6.3. Any other name is the runtime's own, which its documentation defines, so it is read together with `producer`. Without it, the configuration is the runtime's default.
 - `t` is $t_0$ followed by the case's output times: the times of the case's `saveat` list that lie in $(t_0, t_f]$, in increasing order and each once, or $t_f$ alone when the case has no `saveat`. A listed $t_0$ is not repeated, a listed time outside $[t_0, t_f]$ is dropped, and $t_f$ is not added to a list that omits it; so `saveat` `[0, 1, 2]` with `tspan` `[0, 2]` gives `t` = `[0, 1, 2]`. `u` holds the full state at each of them, in the layout of §1. Numbers are written in shortest round-trip form.
 - `functional` and `gradient` are present for gradient cases only.
 - `gradient.u0` is present when `wrt` has `u0`, and `gradient.p` holds the entries of the parameters `wrt` matches, in parameter order, when there are any (spec/adjoint.md §6.1: the others are NaN, which JSON cannot hold).

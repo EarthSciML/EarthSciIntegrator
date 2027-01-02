@@ -489,7 +489,8 @@ What the two sides read of each other falls into three cases, which the planner 
 
 The third case runs in **steps** that the plan lists for each document of the host: the host's document evaluates the inputs of the columns over the field, each column's document evaluates its values, and the host's document reads them as array parameters. A second step exists only where the host makes an input of a first step's value.
 
-- The work is fixed when the plan is made. A run compares no states and keeps no value for a later evaluation, so the same form serves a batch of fixed shape on a GPU. Where a column scheme read at every stage costs too much, the model or the run config holds it (`hold`, `frozen`, `step_start`, a map into a state), which is visible in the schedule.
+- The work is fixed when the plan is made. A run compares no states, so the same form serves a batch of fixed shape on a GPU. The planner names the steps that several evaluations share (`following.invariant`): those that read nothing the node changes, once for a run of the node, and those that an operator held once for several states reads, once for all of them. It is the rule of a solve's invariant observeds (spec/plan.md §6.13), with the same bits. A held input (§5.4.1) is another thing: it may differ from the value at the evaluation. Where a column scheme read at every stage costs too much, the model or the run config holds it (`hold`, `frozen`, `step_start`, a map into a state), which is visible in the schedule.
+- The columns' documents are evaluated for several columns in one call, as many as the run takes together, by the lane programs that the columns' own maps use, here with a whole column as a lane. A lane holds the column's state and those of its parameters that may differ between columns, which the runtime knows by name before the run (spec/plan.md §7.8): a scalar as a value of the lane, an array as a buffer with the columns side by side, into which the values of the field are written once and which the program reads in place. So the arithmetic on what a column is given is shared by the call too, and not done for one column at a time before it. A document with a rule that a lane does not hold is evaluated one column after another.
 - The array inputs of a document are formed in one place in the runtime, and the steps run there. Every kind of read (a stage, a frozen operator, a held input, a map) thus goes the same way.
 - The derivative of such a value with respect to the host's state crosses the lift twice and is in neither plan, so a node that needs it is refused.
 
@@ -566,7 +567,7 @@ Under D10 the replay is **bitwise** equal to the forward pass, so the replay-ver
 
 | Primitive | Source |
 |---|---|
-| `vjp_u`, `vjp_p` (including array parameters), `vjp_forcing` | EarthSciASTDiff band models in both languages (U7). Recurrence and scan operators get dedicated VJP models (U9). |
+| `vjp_u`, `vjp_p` (including array parameters), `vjp_forcing` | EarthSciASTDiff band models in both languages (U7). `vjp_u` of an operator whose Jacobian no reverse step forms (explicit leaves, the explicit part of IMEX) is a product document of its own, not the transposed bands (spec/plan.md §6.6). Recurrence and scan operators get dedicated VJP models (U9). |
 | Rosenbrock second order: `∇_u`, `∇_p`, `∇_F` of `μᵀJ(u)w`, and `∂f_t/∂u` where a method uses `f_t` (nonzero inside forcing brackets) | Second-order band models, one contraction per step (U8) |
 | `Wᵀ` solves | Reused factorizations for Rosenbrock; the exact system at each converged stage for SDIRK (§6.1, D42) |
 

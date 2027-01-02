@@ -6,7 +6,7 @@ same values, so they have no part in the leaf's Jacobian.
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 import jax
@@ -45,6 +45,16 @@ class Lasting(NamedTuple):
     """The observeds it holds over a trial of step doubling, in the order of `StepStart.trial`."""
 
 
+class StepConstants(NamedTuple):
+    """What every evaluation in a step takes as it is where the step starts."""
+
+    given: dict[str, dict[str, jax.Array]]
+    """The observeds that each of the leaf's operators holds, by its name. Those that hold none
+    are left out."""
+    added: jax.Array | None
+    """The sum of the frozen tendencies, for a leaf with any."""
+
+
 def held_observeds(node: StepOptions, context: BuildContext) -> dict[str, tuple[str, ...]]:
     """Return the observeds that a leaf holds for each of its operators that has any.
 
@@ -68,6 +78,24 @@ def held_observeds(node: StepOptions, context: BuildContext) -> dict[str, tuple[
             "operators reads as an observed"
         )
     return found
+
+
+def unset_constants(node: StepOptions, context: BuildContext) -> StepConstants:
+    """Return zeros like the constants of a leaf's steps."""
+    held = held_observeds(node, context)
+    return StepConstants(
+        given={
+            name: {
+                each: jnp.zeros(shape.shape, shape.dtype)
+                for each, shape in context.sample_shapes(name, held[name]).items()
+            }
+            for name in node.operators
+            if name in held
+        },
+        added=jnp.zeros(context.positions(node).size, context.problem.u0.dtype)
+        if node.frozen
+        else None,
+    )
 
 
 def changes_every_step(node: StepOptions, context: BuildContext) -> bool:
@@ -154,6 +182,7 @@ class StepStart:
         last: Lasting,
         *,
         extent: jax.Array | None = None,
+        needed: jax.Array | None = None,
     ) -> tuple["Equations", Lasting, DocumentFault]:
         """Return the leaf's equations in a step of size `h` from the state `u` at `t`.
 
@@ -167,13 +196,13 @@ class StepStart:
         model, p, forcing = equations.place(u), equations.parameters(h), equations.forcing.at_start
         end = t + (h if extent is None else extent)
 
-        given: dict[str, Mapping[str, jax.Array]] = {}
+        given: dict[str, dict[str, jax.Array]] = {}
         holds = last.trial
 
         def ready(
             operator: Operator, holds: TrialHolds, fault: DocumentFault, *, frozen: bool = False
         ) -> tuple[Operator, TrialHolds, DocumentFault]:
-            """Return the operator with the observeds that the leaf holds for it."""
+            """Sample held observeds. Bind frozen operators here and active ones in holding()."""
             if operator.name not in self.held:
                 return operator, holds, fault
             trial, known = list(holds.values), list(holds.known)
@@ -202,51 +231,54 @@ class StepStart:
                 )
                 trial[place], known[place] = values[name], jnp.bool_(True)
                 fault = first_failed(fault, failed)
-            if not frozen:
-                given[operator.name] = values
-            return sampling.given(values), TrialHolds(tuple(trial), tuple(known)), fault
-
-        active = []
-        for op in equations.operators:
-            bound, holds, fault = ready(op, holds, fault)
-            active.append(bound)
-        operators = tuple(active)
-        if not self.frozen:
-            return (
-                replace(equations, operators=operators, given=given),
-                last._replace(trial=holds),
-                fault,
-            )
-
-        added = jnp.zeros_like(u)
-        kept = iter(last.tendencies)
-        now: list[jax.Array] = []
-        for entry, operator, part in self.frozen:
-
-            def evaluated(
-                holds: TrialHolds, fault: DocumentFault, operator: Operator = operator
-            ) -> tuple[jax.Array, TrialHolds, DocumentFault]:
-                bound, holds, fault = ready(operator, holds, fault, frozen=True)
-                made = call_operator(bound.rhs, model, p, t, forcing)
-                return made.value, holds, first_failed(fault, made.fault)
-
-            if entry.period is None:
-                value, holds, fault = evaluated(holds, fault)
+            if frozen:
+                operator = sampling.given(values)
             else:
-                before = next(kept)
-                fires = jnp.any(jnp.isnan(before)) | fires_in(
-                    jnp, entry.period, entry.phase, t, end
-                )
-                value, holds, fault = lax.cond(
-                    fires, evaluated, lambda h, f, before=before: (before, h, f), holds, fault
-                )
-                now.append(value)
-            added = added.at[part].add(value)
-        return (
-            replace(equations, operators=operators, given=given, added=added),
-            Lasting(tuple(now), holds),
-            fault,
-        )
+                given[operator.name] = values
+            return operator, TrialHolds(tuple(trial), tuple(known)), fault
+
+        for op in equations.operators:
+            _, holds, fault = ready(op, holds, fault)
+        if not self.frozen:
+            constants = StepConstants(given, None)
+            return equations.holding(constants), last._replace(trial=holds), fault
+
+        def tendencies(
+            holds: TrialHolds, fault: DocumentFault
+        ) -> tuple[jax.Array, Lasting, DocumentFault]:
+            added = jnp.zeros_like(u)
+            kept = iter(last.tendencies)
+            now: list[jax.Array] = []
+            for entry, operator, part in self.frozen:
+
+                def evaluated(
+                    holds: TrialHolds, fault: DocumentFault, operator: Operator = operator
+                ) -> tuple[jax.Array, TrialHolds, DocumentFault]:
+                    bound, holds, fault = ready(operator, holds, fault, frozen=True)
+                    made = call_operator(bound.rhs, model, p, t, forcing)
+                    return made.value, holds, first_failed(fault, made.fault)
+
+                if entry.period is None:
+                    value, holds, fault = evaluated(holds, fault)
+                else:
+                    before = next(kept)
+                    fires = jnp.any(jnp.isnan(before)) | fires_in(
+                        jnp, entry.period, entry.phase, t, end
+                    )
+                    value, holds, fault = lax.cond(
+                        fires, evaluated, lambda h, f, before=before: (before, h, f), holds, fault
+                    )
+                    now.append(value)
+                added = added.at[part].add(value)
+            return added, Lasting(tuple(now), holds), fault
+
+        if needed is None:
+            added, lasting, fault = tendencies(holds, fault)
+        else:
+            added, lasting, fault = lax.cond(
+                needed, tendencies, lambda h, f: (jnp.zeros_like(u), last, f), holds, fault
+            )
+        return equations.holding(StepConstants(given, added)), lasting, fault
 
 
 def _replaced(

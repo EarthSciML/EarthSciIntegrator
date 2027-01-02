@@ -24,6 +24,7 @@ import test_step_start
 from earthsci_integrator import ConfigError, RunError, UnsupportedError, load_plan, run
 from earthsci_integrator.host import restart, streams
 from earthsci_integrator.host.restart import file_name, files_in
+from earthsci_integrator.kernels.location import LocationCounts
 from earthsci_integrator.parse_schedule import plan_identity
 from earthsci_integrator.schedule import (
     Adjoint,
@@ -553,6 +554,7 @@ def test_the_fields_of_a_file(tmp_path):
         "integrals": [],
     }
     assert raw.pop("solves") == result.solves._asdict()  # all are zero
+    assert raw.pop("locations") == result.locations._asdict()
     for name in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations"):
         assert 0 <= raw.pop(name) <= getattr(result, name)
     del raw["checkpoint"]
@@ -678,6 +680,39 @@ def test_a_file_that_was_changed(written, field, value, match):
         raw[field] = value
     path.write_bytes(msgpack.packb(raw))
     refused(written, match)
+
+
+def with_valid_checksum(content):
+    import msgpack
+
+    pack = msgpack.Packer().pack
+    del content["sha256"]
+    # The checksum is the last field of the map, and covers every byte before it.
+    data = msgpack.packb({**content, "sha256": bytes(32)})
+    data = data[: -len(pack("sha256") + pack(bytes(32)))]
+    return data + pack("sha256") + pack(hashlib.sha256(data).digest())
+
+
+def test_a_file_without_counts_of_locations(written):
+    path = Path(written.config.restart.start_from)
+    whole = run(written)
+    content = content_of(path)
+    del content["locations"]
+    path.write_bytes(with_valid_checksum(content))
+    resumed = run(written)
+    assert resumed.locations == whole.locations == LocationCounts()
+    assert resumed.accepted == whole.accepted
+    np.testing.assert_array_equal(resumed.final_state, whole.final_state)
+
+
+@pytest.mark.parametrize(
+    "locations",
+    [None, {}, {"switches": 1}, LocationCounts()._asdict() | {"margins": "many"}],
+)
+def test_a_file_with_damaged_counts_of_locations(written, locations):
+    path = Path(written.config.restart.start_from)
+    path.write_bytes(with_valid_checksum(content_of(path) | {"locations": locations}))
+    refused(written, "it is damaged: (Key|Type|Value)Error")
 
 
 def test_a_file_that_is_cut_short(written):

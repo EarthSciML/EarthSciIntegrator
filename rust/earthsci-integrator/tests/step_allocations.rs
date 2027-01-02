@@ -26,7 +26,7 @@ use std::path::Path;
 /// The most calls of a step after the first: with substeps of a given size and
 /// with substeps found by trials, each with one column at a time and with all
 /// of them together.
-const STILL_MADE: [[usize; 2]; 2] = [[5242, 5238], [13676, 13672]];
+const STILL_MADE: [[usize; 2]; 2] = [[5158, 5154], [13676, 13672]];
 
 struct Counting;
 
@@ -205,7 +205,7 @@ const PARTS: usize = 40;
 /// The values that the quantities of a level share.
 const HANDED: usize = 16;
 const COLUMNS: usize = 2;
-const STEPS: usize = 2;
+const STEPS: usize = 3;
 
 /// The column lifted over `x`. Every level takes its own substeps: of a fixed
 /// size (`limits` alone), or of sizes found by trials against a `tolerance`.
@@ -252,8 +252,8 @@ fn run_config(tolerance: bool) -> Value {
     })
 }
 
-/// The most calls of a step after the first, `chunk` columns at a time, and
-/// where they are `named`, the functions that made them in that step.
+/// Count one step between the first input callbacks of steps two and three.
+/// When `named`, also report the functions that made the calls.
 fn calls(
     spec: &mut LiftedSpec<f64>,
     chunk: usize,
@@ -261,22 +261,24 @@ fn calls(
 ) -> (usize, BTreeMap<String, usize>) {
     spec.set_chunk(chunk);
     let inputs = spec.step_inputs(&["Salt.supply".to_string()]).unwrap();
-    let mut most = (0, BTreeMap::new());
-    let mut ended = |step: usize| {
-        COUNTED.with(|c| c.set(false));
-        let made = CALLS.with(|c| c.replace(0));
-        let callers = CALLERS.with(|c| c.replace(named.then(BTreeMap::new)));
-        if made > most.0 {
-            most = (made, callers.unwrap_or_default());
-        }
-        COUNTED.with(|c| c.set(step > 0 && step < STEPS));
-    };
+    let mut measured = None;
+    let mut next_step = 0;
     let run = spec.run_with(
         &inputs,
         // Asked for the values of a chunk just before the chunk's step.
         |at: &StepCells, rows| {
             if at.cells.start == 0 {
-                ended(at.step);
+                assert_eq!(at.step, next_step);
+                next_step += 1;
+                if at.step == 1 {
+                    CALLS.with(|c| c.set(0));
+                    CALLERS.with(|c| c.replace(named.then(BTreeMap::new)));
+                    COUNTED.with(|c| c.set(true));
+                } else if at.step == 2 {
+                    COUNTED.with(|c| c.set(false));
+                    let callers = CALLERS.with(|c| c.take()).unwrap_or_default();
+                    measured = Some((CALLS.with(Cell::get), callers));
+                }
             }
             rows.fill(0.1);
             Ok(())
@@ -284,8 +286,7 @@ fn calls(
         |_, _, _| Ok(()),
     );
     run.unwrap();
-    ended(STEPS);
-    most
+    measured.expect("missing complete step after warmup")
 }
 
 // An optimized build may leave out calls, so it has other numbers.
