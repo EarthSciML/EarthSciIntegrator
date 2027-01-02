@@ -62,23 +62,21 @@ pub trait RosLanes {
 /// factorization, and every lane's stage solve, as one pass over the pattern
 /// with the lanes innermost ([`StaticBlockLanes`]). Each lane's result is that
 /// of [`Rosenbrock::factor_formed`] and [`Rosenbrock::stage_solve`] bit for
-/// bit. Keep one for the batch's whole run: its buffers are used again.
+/// bit. Keep one for the batch's whole run; its storage is the pattern's and
+/// serves later batches too.
 #[derive(Debug)]
-pub struct StaticLanes<T> {
+pub struct StaticLanes<T: Scalar> {
     lu: Option<StaticBlockLanes<T>>,
-    /// The lanes of the last factorization, ascending.
-    lanes: Vec<usize>,
+    /// The batches that run at once, and the lanes of the largest.
+    batches: usize,
+    lanes: usize,
     /// Whether that factorization served its lanes.
     serves: bool,
 }
 
-impl<T> Default for StaticLanes<T> {
+impl<T: Scalar> Default for StaticLanes<T> {
     fn default() -> Self {
-        StaticLanes {
-            lu: None,
-            lanes: Vec::new(),
-            serves: false,
-        }
+        Self::for_batches(1, 0)
     }
 }
 
@@ -98,6 +96,18 @@ fn static_lane<T: Scalar>(w: &RosWork<T>) -> Option<(&Arc<StaticBlockPattern>, &
 }
 
 impl<T: Scalar> StaticLanes<T> {
+    /// For one of up to `batches` batches at once, each of up to `lanes`
+    /// lanes: the first over a pattern makes the storage of them all, so that
+    /// none after it allocates.
+    pub fn for_batches(batches: usize, lanes: usize) -> Self {
+        StaticLanes {
+            lu: None,
+            batches,
+            lanes,
+            serves: false,
+        }
+    }
+
     /// Factors `σI − J`, `σ = 1/(h·γ)`, of every lane from the Jacobian in its
     /// workspace; `works` gives each lane's index, workspace and `h`, the
     /// indices ascending. Returns whether each succeeded, or `None`, with
@@ -109,33 +119,40 @@ impl<T: Scalar> StaticLanes<T> {
         works: impl Iterator<Item = (usize, &'w RosWork<T>, f64)> + Clone,
     ) -> Option<&[bool]> {
         self.serves = false;
-        self.lanes.clear();
-        let mut pattern: Option<&Arc<StaticBlockPattern>> = None;
-        for (l, w, _) in works.clone() {
-            let (p, _) = static_lane(w)?;
-            if !pattern.is_none_or(|q| Arc::ptr_eq(p, q)) {
-                return None;
-            }
-            pattern = Some(p);
-            self.lanes.push(l);
-        }
-        let pattern = pattern?;
+        let mut check = works.clone();
+        let (first, w, _) = check.next()?;
+        let (pattern, _) = static_lane(w)?;
         if !self
             .lu
             .as_ref()
             .is_some_and(|lu| Arc::ptr_eq(lu.pattern(), pattern))
         {
-            self.lu = Some(StaticBlockLanes::new(pattern.clone()));
+            self.lu = Some(StaticBlockLanes::for_batches(
+                pattern.clone(),
+                self.batches,
+                self.lanes,
+            ));
         }
         let lu = self.lu.as_mut().expect("just set");
+        let index = lu.index();
+        index.clear();
+        index.push(first);
+        for (l, w, _) in check {
+            let (p, _) = static_lane(w)?;
+            if !Arc::ptr_eq(pattern, p) {
+                return None;
+            }
+            index.push(l);
+        }
+        let n = index.len();
         lu.factor_iter(
-            self.lanes.len(),
+            n,
             works.map(|(_, w, h)| {
                 let (_, jac) = static_lane(w).expect("validated above");
                 (jac, T::from_f64(1.0 / (h * m.w_gamma())))
             }),
         );
-        self.lanes.iter().for_each(|_| crate::counters::factored());
+        (0..n).for_each(|_| crate::counters::factored());
         self.serves = true;
         Some(lu.ok())
     }
@@ -160,13 +177,15 @@ impl<T: Scalar> StaticLanes<T> {
         };
         // By place in the factorization; a lane that has left has none.
         let mut works = works.peekable();
-        lu.solve_iter(self.lanes.iter().map(|l| {
+        let index = std::mem::take(lu.index());
+        lu.solve_iter(index.iter().map(|l| {
             let (_, w, h, has_ft) = works.next_if(|(index, ..)| index == l)?;
             m.stage_rhs(w, i, h, has_ft);
             // Solve directly in the destination stage.
             w.k[i].copy_from_slice(&w.r);
             Some(&mut w.k[i][..])
         }));
+        *lu.index() = index;
         true
     }
 }

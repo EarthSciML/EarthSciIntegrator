@@ -778,10 +778,48 @@ pub mod field_work {
 #[derive(Default)]
 struct SharedBuffers(Mutex<Vec<ArrayBuffers>>);
 
+/// The buffers in use of one array. Steps bring new values all the time, so
+/// the memory is kept: the first of them makes room for what the columns open
+/// have before and after a change of their values, and it grows only when more
+/// are in use at once, however many a run has seen.
 #[derive(Default)]
 struct ArrayBuffers {
-    by_hash: HashMap<u64, Vec<std::sync::Weak<[f64]>>>,
+    by_hash: HashMap<u64, std::sync::Weak<[f64]>>,
+    /// The buffers in use whose hash `by_hash` has another one for.
+    others: Vec<std::sync::Weak<[f64]>>,
+    /// The most that `by_hash` holds, twice the buffers in use at most.
+    room: usize,
+    /// The size of `by_hash` at which those no longer in use are let go.
     sweep_at: usize,
+}
+
+impl ArrayBuffers {
+    fn add(&mut self, hash: u64, values: &Arc<[f64]>) {
+        let new = Arc::downgrade(values);
+        match self.by_hash.get_mut(&hash) {
+            Some(b) if b.strong_count() > 0 => {
+                self.others.retain(|b| b.strong_count() > 0);
+                self.others.push(new);
+            }
+            Some(b) => *b = new,
+            None => {
+                self.by_hash.insert(hash, new);
+            }
+        }
+        // Look at all of them only after enough new ones to pay for it.
+        if self.by_hash.len() < self.sweep_at {
+            return;
+        }
+        self.by_hash.retain(|_, b| b.strong_count() > 0);
+        let in_use = self.by_hash.len();
+        if in_use > self.room / 2 {
+            self.room = 4 * in_use.max(columns_open());
+            // A map at most half full clears the places of removed entries
+            // without new memory.
+            self.by_hash.reserve(2 * self.room - in_use);
+        }
+        self.sweep_at = 2 * in_use;
+    }
 }
 
 impl SharedBuffers {
@@ -793,30 +831,25 @@ impl SharedBuffers {
         for x in &*values {
             hash.write_u64(x.to_bits());
         }
+        let hash = hash.finish();
         let mut arrays = self.0.lock().expect("shared buffers");
         if arrays.len() <= k {
             arrays.resize_with(k + 1, ArrayBuffers::default);
         }
-        let ArrayBuffers { by_hash, sweep_at } = &mut arrays[k];
-        // Sweep dead keys only after enough insertions to pay for a scan.
-        if by_hash.len() >= *sweep_at {
-            by_hash.retain(|_, bucket| bucket.iter().any(|b| b.strong_count() > 0));
-            *sweep_at = 2 * by_hash.len().max(1);
-            by_hash.shrink_to(*sweep_at);
-        }
-        let used = by_hash.entry(hash.finish()).or_default();
-        used.retain(|b| b.strong_count() > 0);
-        let equal = |b: &Arc<[f64]>| {
-            b.len() == values.len()
-                && (b.iter().zip(&*values)).all(|(x, y)| x.to_bits() == y.to_bits())
-        };
+        let array = &mut arrays[k];
         // One column open shares with none.
-        let several = columns_open() > 1;
-        let mut live = used.iter().filter_map(std::sync::Weak::upgrade);
-        if let Some(b) = several.then(|| live.find(equal)).flatten() {
-            return b;
+        if columns_open() > 1 {
+            let equal = |b: &Arc<[f64]>| {
+                b.len() == values.len()
+                    && (b.iter().zip(&*values)).all(|(x, y)| x.to_bits() == y.to_bits())
+            };
+            let known = array.by_hash.get(&hash).into_iter().chain(&array.others);
+            let mut in_use = known.filter_map(std::sync::Weak::upgrade);
+            if let Some(b) = in_use.find(equal) {
+                return b;
+            }
         }
-        used.push(Arc::downgrade(&values));
+        array.add(hash, &values);
         values
     }
 }
@@ -2472,6 +2505,8 @@ impl ArrayInputs {
     }
 }
 
+#[path = "planned_columns.rs"]
+mod columns;
 #[path = "planned_wide.rs"]
 pub(crate) mod wide;
 
@@ -4326,7 +4361,7 @@ impl std::ops::Deref for ScopedEntries<'_> {
     type Target = [JacobianEntry];
     fn deref(&self) -> &[JacobianEntry] {
         match self {
-            Self::Cell(index, pos) => &index.cells[pos],
+            Self::Cell(index, pos) => index.cells.get(pos).map_or(&[], Vec::as_slice),
             Self::Cells(entries) => entries,
         }
     }
@@ -4963,9 +4998,7 @@ impl PlannedOperator {
         }?;
         if cells.len() == index.extents.len() {
             let pos = cell_position(&index, cells)?;
-            if index.cells.contains_key(&pos) {
-                return Some(ScopedEntries::Cell(index, pos));
-            }
+            return Some(ScopedEntries::Cell(index, pos));
         }
         entries_at_cells(all, &index, cells).map(ScopedEntries::Cells)
     }
@@ -9045,6 +9078,11 @@ pub(crate) struct PlannedFrozen {
     groups: Mutex<Vec<(Vec<String>, GroupsElements)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
+    /// The programs that evaluate the document at several columns in one call.
+    columns: columns::ColumnLanes,
+    /// Those of a document that has none of the former: what depends on a
+    /// column's inputs alone is computed for one column after another.
+    whole: wide::WholeLanes,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -9388,6 +9426,8 @@ impl PlannedFrozen {
             cell_elements: Mutex::new(Vec::new()),
             groups: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            columns: Default::default(),
+            whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
     }
@@ -10564,6 +10604,67 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         out
     }
 
+    fn values_at(
+        &self,
+        columns: &crate::algebraic::Columns<'_>,
+        t: f64,
+        to: &mut [crate::algebraic::Taken<'_>],
+    ) -> Result<(), crate::algebraic::PointFault> {
+        use crate::algebraic::PointFault;
+        let fault = match self.values_held(columns, t, to) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(fault)) => Some(fault),
+            None => None,
+        };
+        let mut points = vec![Default::default(); columns.p.len()];
+        let points: Vec<(&[f64], &[f64])> = (points.iter_mut().enumerate())
+            .map(|(k, buf)| columns.at(k, buf))
+            .collect();
+        let params: Vec<_> = points
+            .iter()
+            .map(|x| ParamCache::new(x.1, columns.arrays, 1))
+            .collect();
+        let _scope = ParamScope::enter_columns(params.iter());
+        let one = |k: usize| {
+            let (x, p) = points[k];
+            (self.values(x, p, t)).map_err(|e| PointFault::alone(k, e))
+        };
+        let label = &self.observeds.as_ref().unwrap_or(&self.resid).label;
+        // A column is evaluated alone for its own message only: values alone
+        // are never a result, but the fault that the two ways of evaluating
+        // it disagree.
+        let disagrees = |place: usize, text: &str| PointFault {
+            place,
+            text: crate::lanes::shared_columns_fault(label, text),
+            disagrees: true,
+        };
+        if let Some(fault) = fault {
+            for k in fault.place.map_or(0..points.len(), |k| k..k + 1) {
+                one(k)?;
+            }
+            return Err(disagrees(fault.place.unwrap_or(0), &fault.text));
+        }
+        match self.values_together(&points, t) {
+            Some(together) => {
+                for (k, found) in together.into_iter().enumerate() {
+                    match found {
+                        Ok(values) => columns.put(k, &values, to),
+                        Err(text) => {
+                            one(k)?;
+                            return Err(disagrees(k, &text));
+                        }
+                    }
+                }
+            }
+            None => {
+                for k in 0..points.len() {
+                    columns.put(k, &one(k)?, to);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn gives_residual(&self) -> bool {
         self.gslots.is_some()
     }
@@ -10739,19 +10840,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         t: f64,
         points: &[(usize, usize, usize)],
     ) -> Result<crate::algebraic::Entries, String> {
-        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
-        let held_dofs: HashMap<_, _> = held
-            .elements
-            .iter()
-            .zip(&self.fdofs)
-            .zip(frozen)
-            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
-            .collect();
-        let read = |j| match self.fromf[j] {
-            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
-            i => x(i),
-        };
-        jac.eval_by(read, self.nf, &self.scratch, p, t, |du| {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| {
             let mut a = crate::algebraic::Entries::new();
             for &(s, r, c) in points {
                 *a.entry((r, c)).or_insert(0.0) += du[s];
@@ -10772,6 +10861,85 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<crate::algebraic::Entries, String> {
+        self.eval_jacobian_at(x, frozen, p, t, |du| {
+            let mut a = crate::algebraic::Entries::new();
+            for &(s, r, c) in &self.points {
+                *a.entry((r, c)).or_insert(0.0) += du[s];
+            }
+            a
+        })
+    }
+
+    fn jacobian_into(
+        &self,
+        at: crate::algebraic::FrozenJacobian<'_>,
+        p: &[f64],
+        t: f64,
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        use crate::algebraic::FrozenJacobian;
+        let FrozenJacobian::Full(x, frozen) = at else {
+            return Err("the frozen Jacobian has no evaluation at the group's elements".into());
+        };
+        let values;
+        let o = match frozen {
+            Some(o) => o,
+            None => {
+                values = self.values(x, p, t)?;
+                &values
+            }
+        };
+        self.eval_jacobian_at(x, o, p, t, |du| out.points(&self.points, du))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn jacobian_selected_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        points: &[(usize, usize, usize)],
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| out.points(points, du))
+    }
+}
+
+impl PlannedFrozen {
+    fn eval_jacobian_selected<R>(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
+        let held_dofs: HashMap<_, _> = held
+            .elements
+            .iter()
+            .zip(&self.fdofs)
+            .zip(frozen)
+            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
+            .collect();
+        let read = |j| match self.fromf[j] {
+            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
+            i => x(i),
+        };
+        jac.eval_by(read, self.nf, &self.scratch, p, t, emit)
+    }
+
+    fn eval_jacobian_at<R>(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
         let mut uf = self.state(x);
         for (ds, v) in self.fdofs.iter().zip(frozen.iter().cloned()) {
@@ -10779,13 +10947,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
                 uf[d] = y;
             }
         }
-        jac.eval(&uf, p, t, |du| {
-            let mut a = crate::algebraic::Entries::new();
-            for &(s, r, c) in &self.points {
-                *a.entry((r, c)).or_insert(0.0) += du[s];
-            }
-            a
-        })
+        jac.eval(&uf, p, t, emit)
     }
 }
 
@@ -12018,6 +12180,15 @@ mod tests {
     }
 
     #[test]
+    fn single_cell_without_a_bucket_has_no_entries() {
+        let index = Arc::new(crate::operator::CellEntries {
+            extents: vec![2],
+            cells: HashMap::from([(0, vec![(0, 0, 0)])]),
+        });
+        assert!(ScopedEntries::Cell(index, 1).is_empty());
+    }
+
+    #[test]
     fn entries_for_a_whole_part_borrow_the_cached_slice() {
         // Two bands over a part with DOFs at cells 2 and 4.
         let all = [(0, 0, 0), (1, 1, 1), (2, 0, 2), (3, 1, 3)];
@@ -12464,6 +12635,40 @@ mod tests {
             );
         }
 
+        // A whole-column fallback spans a full batch and a singleton tail.
+        use crate::algebraic::{Columns, FrozenEval, Taken};
+        let params = [[1.0]; 65];
+        let columns = Columns {
+            of: params.len(),
+            first: 0,
+            u: (0..params.len())
+                .map(|i| vec![i as f64; 4].into())
+                .collect(),
+            p: params.iter().map(|p| &p[..]).collect(),
+            given_u: &[],
+            given_p: &[],
+            own_p: &[],
+            arrays: false,
+            capacity: 1, // Decline the held program.
+        };
+        let mut values = vec![f64::NAN; 4 * columns.of];
+        let mut to = [Taken {
+            observed: 0,
+            to: &mut values,
+        }];
+        crate::lanes::take_max_cells_together();
+        frozen
+            .values_at(&columns, 0.0, &mut to)
+            .map_err(|e| e.text)
+            .unwrap();
+        assert_eq!(crate::lanes::take_max_cells_together(), 64);
+        for (i, p) in params.iter().enumerate() {
+            assert!(!ParamScope::has_binding_buffers(p));
+            for row in values.chunks_exact(columns.of) {
+                assert_eq!(row[i], i as f64);
+            }
+        }
+
         for dofs in [[0, 1], [2, 3]] {
             let group = PlannedRelaxCells::new(
                 &op,
@@ -12568,6 +12773,43 @@ mod tests {
             buffers.shared(0, Arc::from([-0.0]))[0].to_bits(),
             (-0.0f64).to_bits()
         );
+    }
+
+    #[test]
+    fn shared_buffers_keep_the_room_of_the_first_step() {
+        for n in [1, 2, 3, 5, 16, 37, 64, 128] {
+            let _scope = ParamCache::new(&[], true, n).enter();
+            let buffers = SharedBuffers::default();
+            let step = |step: usize| -> Vec<_> {
+                let value = |i: usize| Arc::from([(1000 * step + i) as f64]);
+                (0..n).map(|i| buffers.shared(0, value(i))).collect()
+            };
+            // What a removed entry leaves behind lowers the capacity, and
+            // only new memory raises it.
+            let room = || buffers.0.lock().unwrap()[0].by_hash.capacity();
+            let mut in_use = step(0);
+            let first = room();
+            assert!(first <= 32 * n, "{n} in use: room for {first}");
+            for k in 1..200 {
+                // All new values are there before the old ones go.
+                in_use = step(k);
+                assert!(room() <= first, "{n} in use, step {k}");
+            }
+            drop(in_use);
+        }
+    }
+
+    #[test]
+    fn buffers_made_by_columns_alone_are_shared_while_one_is_in_use() {
+        let buffers = SharedBuffers::default();
+        let made = |x: f64| buffers.shared(0, Arc::from([x]));
+        let alone = [made(1.0), made(1.0), made(1.0)];
+        assert!(!Arc::ptr_eq(&alone[0], &alone[1]));
+        let _scope = ParamCache::new(&[], true, 2).enter();
+        let [first, second, third] = alone;
+        assert!(Arc::ptr_eq(&first, &made(1.0)));
+        drop((first, second));
+        assert!(Arc::ptr_eq(&third, &made(1.0)));
     }
 
     #[test]

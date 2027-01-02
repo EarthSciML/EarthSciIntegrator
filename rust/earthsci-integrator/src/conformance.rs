@@ -283,7 +283,7 @@ fn write_result(res: &Value, id: &str, paths: &Paths) -> Result<PathBuf, String>
 /// A JSON Schema (2020-12) validator for the keywords the result schema uses:
 /// `type`, `required`, `properties`, `additionalProperties`, `items`,
 /// `minItems`, `enum`, `const`, `minimum`, `pattern` (as a character-class
-/// check of `^[A-Za-z0-9_.-]+$` only) and `dependentRequired`.
+/// check of `^[A-Za-z0-9_.-]+$` only), `dependentRequired`, `if`, `then` and `not`.
 pub fn validate(v: &Value, s: &Value, root: &Value, at: &str) -> Result<(), String> {
     let err = |m: String| Err(format!("{at}: {m}"));
     let Some(so) = s.as_object() else {
@@ -354,6 +354,19 @@ pub fn validate(v: &Value, s: &Value, root: &Value, at: &str) -> Result<(), Stri
             "const" => {
                 if kw != v {
                     return err(format!("{v} is not {kw}"));
+                }
+            }
+            "if" => {
+                if let Some(then) = so.get("then") {
+                    if validate(v, kw, root, at).is_ok() {
+                        validate(v, then, root, at)?;
+                    }
+                }
+            }
+            "then" => {} // Applied by the sibling `if`.
+            "not" => {
+                if validate(v, kw, root, at).is_ok() {
+                    return err(format!("matches forbidden schema {kw}"));
                 }
             }
             "minimum" => {
@@ -999,6 +1012,13 @@ mod tests {
         let mut bad = good.clone();
         bad["functional"] = json!(1.0);
         assert!(validate(&bad, &schema, &schema, "$").is_err());
+        let mut device = good.clone();
+        device["device_stepper"] = json!({"device": "cpu", "configuration": "reference_order"});
+        validate(&device, &schema, &schema, "$").unwrap();
+        device["producer"] = json!("reference");
+        assert!(validate(&device, &schema, &schema, "$").is_err());
+        device.as_object_mut().unwrap().remove("device_stepper");
+        validate(&device, &schema, &schema, "$").unwrap();
         let mut result = good;
         result["producer"] = json!("python");
         validate(&result, &schema, &schema, "$").unwrap();

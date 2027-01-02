@@ -8,7 +8,7 @@ what it costs. A new family of methods adds a class like `ExplicitMethod` and a 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import compress
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
 import jax
 import jax.numpy as jnp
@@ -41,6 +41,7 @@ from ..numerics import call_operator
 from ..operators.interface import (
     DocumentFault,
     Evaluation,
+    HoldingOperator,
     Operator,
     no_document_fault,
 )
@@ -50,7 +51,7 @@ from ..time_arithmetic import stage_time
 from .context import BuildContext
 from .forcing import ForcingEpochs
 from .linearization import Linearization, build_linearization
-from .step_start import changes_every_step
+from .step_start import StepConstants, changes_every_step
 
 if TYPE_CHECKING:
     from .switching import InMode
@@ -83,6 +84,20 @@ class Equations:
     def place(self, u: jax.Array) -> jax.Array:
         """Return the model state with the leaf's states `u` in it."""
         return self.model.at[self.states].set(u)
+
+    @property
+    def constants(self) -> StepConstants:
+        """What the equations hold constant in the step that they are those of."""
+        return StepConstants({name: dict(own) for name, own in self.given.items()}, self.added)
+
+    def holding(self, constants: StepConstants) -> "Equations":
+        """Return the equations in a step with these constants."""
+        given, added = constants
+        operators = tuple(
+            cast(HoldingOperator, each).given(given[each.name]) if each.name in given else each
+            for each in self.operators
+        )
+        return replace(self, operators=operators, given=given, added=added)
 
     def only(self, chosen: Sequence[bool]) -> "Equations":
         """Return the equations with those operators for which `chosen` holds, in order."""
