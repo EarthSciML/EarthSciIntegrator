@@ -176,7 +176,8 @@ fn tape_paths_follow_the_schedule() {
     );
     let s = spec(&r, (0.0, 0.02), None);
     let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
-    let paths: Vec<&str> = fwd.tape.records.iter().map(|r| r.path()).collect();
+    let paths = fwd.tape.records.iter().map(|r| r.path().to_string());
+    let paths: Vec<String> = paths.collect();
     assert_eq!(
         &paths[..7],
         &[
@@ -764,7 +765,11 @@ fn fixed_boundaries_snap_to_tstops() {
     let ts: Vec<f64> = fwd.outputs.iter().map(|o| o.0).collect();
     assert_eq!(ts, vec![0.0, 0.3]);
     assert_eq!(fwd.outputs[1].1, fwd.checkpoints[3].u);
-    match fwd.tape.index().get("2") {
+    match fwd
+        .tape
+        .index()
+        .get(&earthsci_integrator::tape::Invocation::macro_step(2))
+    {
         Some(TapeRecord::Macro { t, dt, .. }) => {
             assert_eq!(
                 (t.to_bits(), dt.to_bits()),
@@ -825,7 +830,8 @@ fn unnamed_node_paths_are_positional() {
     let ids: Vec<String> = s.schedule.algs().into_iter().map(|a| a.0).collect();
     assert_eq!(ids, vec!["root.0.0", "root.1.subcycle"]);
     let fwd = s.forward_with_history(&s.u0(), &s.problem.p).unwrap();
-    let paths: Vec<&str> = fwd.tape.records.iter().map(|r| r.path()).collect();
+    let paths = fwd.tape.records.iter().map(|r| r.path().to_string());
+    let paths: Vec<String> = paths.collect();
     assert_eq!(
         paths,
         vec![

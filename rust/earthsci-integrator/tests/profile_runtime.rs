@@ -87,9 +87,7 @@ fn from_tape(run: &ForwardRun<f64>) -> (BTreeMap<String, u64>, BTreeMap<String, 
             | TapeRecord::Subcycle { path, .. } => path,
             _ => continue,
         };
-        // `<macro step>/<id>` or `<macro step>/<id>#<occurrence>`.
-        let id = path.split_once('/').unwrap().1;
-        let id = id.split('#').next().unwrap().to_string();
+        let id = path.node().unwrap().to_string();
         *invocations.entry(id.clone()).or_insert(0) += 1;
         if let TapeRecord::Leaf {
             accepted, rejected, ..
