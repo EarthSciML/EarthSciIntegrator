@@ -36,17 +36,21 @@ function leaf_adjoint!(entry, λ, p̄, seeds)
         λo .+= seeds[τ]
     end
     λo[S.dofs] = _leaf_adjoint!(entry, λ[S.dofs], p̄, sx)
-    # The integrand's part over states the leaf does not advance,
-    # w·uⱼ·(t₁ − t₀) per invocation, adds w·(t₁ − t₀) to their cotangents
-    # (spec/adjoint.md §2.1).
+    return held_cotangent!(λo, leaf, entry[3].dt)
+end
+
+"""
+The integrand's part over states the leaf does not advance, w·uⱼ·(t₁ − t₀)
+per invocation over `span`, adds w·(t₁ − t₀) to their cotangents
+(spec/adjoint.md §2.1).
+"""
+function held_cotangent!(λ, leaf, span)
     ψ = leaf.ψ
-    if ψ !== nothing && !isempty(ψ.held)
-        span = entry[3].dt
-        for j in ψ.held
-            λo[j] += ψ.weight * span
-        end
+    ψ === nothing && return λ
+    for j in ψ.held
+        λ[j] += ψ.weight * span
     end
-    return λo
+    return λ
 end
 
 function _leaf_adjoint!(entry, λ, p̄, seeds)
@@ -117,6 +121,7 @@ function macro_adjoint(run::Run, k::Integer, λ::Vector{Float64}; seeds = Dict{F
     λ = copy(λ)
     for entry in Iterators.reverse(trace)
         λ = entry[1] === :leaf ? leaf_adjoint!(entry, λ, p̄, seeds) :
+            entry[1] === :shards ? scoped_adjoint!(entry, λ, p̄, seeds) :
             entry[1] === :map ? map_adjoint!(entry, λ, p̄) : algebraic_adjoint!(run, entry, λ, p̄)
     end
     return λ, p̄

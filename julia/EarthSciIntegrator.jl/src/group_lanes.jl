@@ -291,6 +291,17 @@ _bits(x::Float64) = reinterpret(UInt64, x)
 # values (and uniform times) must agree bit for bit.
 function _lane_parts(c::SharedCall, ls)
     parts = Vector{GroupLane}[]
+    for l in ls
+        # Bound the linear search even when every group has its own time.
+        length(parts) == 8 && return _hashed_lane_parts(c, ls)
+        k = findfirst(part -> _same_call(c, first(part), l), parts)
+        k === nothing ? push!(parts, GroupLane[l]) : push!(parts[k], l)
+    end
+    return parts
+end
+
+function _hashed_lane_parts(c::SharedCall, ls)
+    parts = Vector{GroupLane}[]
     sets = IdDict{Any, Dict{Vector{UInt64}, Vector{GroupLane}}}()
     for l in ls
         byvalue = get!(valtype(sets), sets, l.set)
@@ -304,6 +315,21 @@ function _lane_parts(c::SharedCall, ls)
         push!(part, l)
     end
     return parts
+end
+
+function _same_call(c::SharedCall, a::GroupLane, b::GroupLane)
+    a.set === b.set || return false
+    c.uniform && _bits(a.time) != _bits(b.time) && return false
+    return _same_shared(c.P[a.index], c.P[b.index], c.uniform ? () : c.own)
+end
+
+# Whether two lanes' parameters agree outside their own ones, `own`.
+function _same_shared(p, q, own)
+    length(p) == length(q) || return false
+    for j in eachindex(p, q)
+        _bits(p[j]) == _bits(q[j]) || j in own || return false
+    end
+    return true
 end
 
 function _lanes_rhs!(c::SharedCall, ls::Vector{GroupLane}, width::Int)

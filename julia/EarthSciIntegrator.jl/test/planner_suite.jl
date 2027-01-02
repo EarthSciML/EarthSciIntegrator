@@ -24,6 +24,8 @@ EarthSciIntegrator.GROUP_WRITE_CHECK[] = true
             "held_runtime.jl",
             "kept_observeds_runtime.jl",
             "solve_invariants_runtime.jl",
+            "algebraic_runtime.jl",
+            "cell_block_runtime.jl",
         )
         @testset "$file" begin
             include(file)
