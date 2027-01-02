@@ -27,6 +27,7 @@ from .kernels.linear import UNSUPPORTED_SOLVERS
 from .numerics import require_64_bit
 from .operators.interface import Operator
 from .problem import Problem, RunOptions, RunSpec, StateLayout
+from .program.context import check_chord
 from .program.initialization import (
     FROZEN_OF_COUPLED,
     GMRES_OF_COUPLED,
@@ -38,7 +39,7 @@ from .program.initialization import (
 from .program.integrands import UNSUPPORTED as UNSUPPORTED_INTEGRALS
 from .program.integrands import integrates
 from .program.linearization import UNSUPPORTED_PRECISIONS, automatic_linsolve
-from .program.solve_attempts import UNSUPPORTED_OPTIONS, keeps_jacobian_through_subcycle
+from .program.solve_attempts import UNSUPPORTED_OPTIONS
 from .program.split_rules import check_lists, check_operators
 from .schedule import (
     Adjoint,
@@ -230,6 +231,7 @@ class _Reader:
                     "another node has the same id",
                 )
         _check_increments(root, ())
+        check_chord(root)
         return root
 
     def node(self, raw: Json, path: str) -> ScheduleNode:
@@ -1062,11 +1064,6 @@ _NOT_SUPPORTED: tuple[
     (CoupledNode, GMRES_OF_COUPLED, lambda node, _: solved_by_gmres(node)),
     (
         SubcycleNode,
-        "a subcycle with tolerance.locate",
-        lambda node, _: node.tolerance is not None and bool(node.tolerance.locate),
-    ),
-    (
-        SubcycleNode,
         "a subcycle with tolerance.reuse_jacobian 'trial'",
         lambda node, _: node.tolerance is not None and node.tolerance.reuse_jacobian == "trial",
     ),
@@ -1085,8 +1082,6 @@ _NOT_SUPPORTED: tuple[
             lambda node, _, test=test: (solve := node.initialization) is not None and test(solve),
         )
         for construct, test in UNSUPPORTED_OPTIONS
-        # `check_coupled` refuses this one, which the specification does not allow there.
-        if test is not keeps_jacobian_through_subcycle
     ),
     (
         StepOptions,

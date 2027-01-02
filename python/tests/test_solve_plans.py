@@ -46,6 +46,7 @@ ROOTS = {
     "box_state_scale/state_scale": (0.5, 0.0),
     "guess_start/newton": CUBIC,
     "guess_start/observed": CUBIC,
+    "salt_dip/step_limit": (0.12722830699125282, 0.14639355366290574),
     "toy_box_lcp/newton": (0.25, 0.0),
     "toy_box_lcp/newton_inexact": (0.25, 0.0),
     "toy_box_lcp/ptc": (0.25, 0.0),

@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ...numerics import total
 from ...operators.interface import (
     BlockDiagonalLayout,
     CellBlockLayout,
@@ -20,6 +21,9 @@ from ...operators.interface import (
 )
 
 type BlockLayout = DenseLayout | BlockDiagonalLayout | SparseBlockLayout | CellBlockLayout
+
+_GROUP = 8
+"""The most terms of a row that one pass of a sparse product adds up. It is a power of 2."""
 
 
 def by_row(layout: BlockLayout, x: jax.Array) -> jax.Array:
@@ -73,14 +77,19 @@ def without_columns(layout: BlockLayout, matrix: jax.Array, held: jax.Array) -> 
 
 
 def product(layout: BlockLayout | DecoupledLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
-    """Return the matrix times `x`."""
+    """Return the matrix times `x`.
+
+    The stored terms of a row are added as `numerics.total` adds them, in ascending order of the
+    columns. Only the couplings of a `DecoupledLayout` are added to that
+    sum afterwards, in an order that the compiler chooses.
+    """
     return _product(layout, matrix, x, transposed=False)
 
 
 def product_transposed(
     layout: BlockLayout | DecoupledLayout, matrix: jax.Array, x: jax.Array
 ) -> jax.Array:
-    """Return the transposed matrix times `x`."""
+    """Return the transposed matrix times `x`, summed as in `product`."""
     return _product(layout, matrix, x, transposed=True)
 
 
@@ -100,42 +109,60 @@ def _product(
         made = _product(layout.blocks, matrix, x[layout.order], transposed=transposed)
         return jnp.zeros_like(made).at[layout.order].set(made)
     if isinstance(layout, DenseLayout):
-        return x @ matrix if transposed else matrix @ x
+        return total(matrix * x[:, None]) if transposed else total(matrix * x, axis=1)
     by_cell = x.reshape(layout.block_size, layout.cells)
     if isinstance(layout, SparseBlockLayout):
         to, read = layout.rows, layout.columns
         if transposed:
             to, read = read, to
-        made = jnp.zeros_like(by_cell).at[to].add(matrix * by_cell[read])
-    else:
-        made = jnp.einsum("crn,cn->rn" if transposed else "rcn,cn->rn", matrix, by_cell)
-    return made.ravel()
+        # The layout of a leaf is in this order already. That of reduced blocks need not be.
+        if np.any((to[1:] < to[:-1]) | ((to[1:] == to[:-1]) & (read[1:] < read[:-1]))):
+            order = np.lexsort((read, to))
+            to, read, matrix = to[order], read[order], matrix[order]
+        return _sum_rows(to, matrix * by_cell[read], layout.block_size).ravel()
+    terms = matrix * (by_cell[:, None] if transposed else by_cell)
+    return total(terms, axis=0 if transposed else 1).ravel()
 
 
-def ordered_product(layout: BlockLayout, matrix: jax.Array, x: jax.Array) -> jax.Array:
-    """GMRES sums each row in ascending column order (§15.3)."""
-    if isinstance(layout, CellBlockLayout):
-        made = ordered_product(layout.blocks, matrix, x[layout.order])
-        return jnp.zeros_like(made).at[layout.order].set(made)
-    if isinstance(layout, SparseBlockLayout):
-        rows, columns = layout.rows, layout.columns
-        # Leaf layouts are already in row-major order. Reduced blocks need not be.
-        if np.any(rows[1:] < rows[:-1]) or np.any(
-            (rows[1:] == rows[:-1]) & (columns[1:] < columns[:-1])
-        ):
-            order = np.lexsort((columns, rows))
-            rows, columns, matrix = rows[order], columns[order], matrix[order]
-        by_cell = x.reshape(layout.block_size, layout.cells)
-        terms = matrix * by_cell[columns]
+def _sum_rows(rows: np.ndarray, terms: jax.Array, count: int) -> jax.Array:
+    """Return the sum of the terms of each of `count` rows, as `total` of the row's terms alone.
 
-        def add(i: jax.Array, result: jax.Array) -> jax.Array:
-            return result.at[targets[i]].add(terms[i])
+    `rows` holds the row of each term, in ascending order. The terms are summed in groups of
+    `_GROUP`, then the sums of the groups in the same way until each row has one. Because
+    `_GROUP` is a power of 2, this adds the pairs that `total` does, and the tables stay in
+    proportion to the terms and the rows also where one row is much longer than the others.
+    """
+    active = np.arange(count)
+    counts = np.bincount(rows, minlength=count)
+    levels: list[jax.Array] = []
+    result = np.empty(count, dtype=int)
+    offset = 0
+    while True:
+        groups = np.maximum(-(-counts // _GROUP), 1)
+        number = np.arange(rows.size) - (np.cumsum(counts) - counts)[rows]
+        starts = np.cumsum(groups) - groups
+        group = starts[rows] + number // _GROUP
+        most = min(int(counts.max(initial=0)), _GROUP)
+        table = np.full((most, int(groups.sum())), rows.size)
+        table[number % _GROUP, group] = np.arange(rows.size)
+        terms = total(terms.at[table].get(mode="fill", fill_value=0.0))
 
-        targets = jnp.asarray(rows)
-        return jax.lax.fori_loop(0, len(rows), add, jnp.zeros_like(by_cell)).ravel()
-    vector = x if isinstance(layout, DenseLayout) else x.reshape(layout.block_size, layout.cells)
-    terms = jnp.moveaxis(matrix * vector, 1, 0)
-    return jax.lax.scan(lambda y, term: (y + term, None), jnp.zeros_like(vector), terms)[0].ravel()
+        # Remember each finished row's position in the concatenated levels.
+        done = groups == 1
+        if done.all() and not levels:
+            return terms
+        if done.any():
+            levels.append(terms)
+            result[active[done]] = offset + starts[done]
+            if done.all():
+                return jnp.concatenate(levels)[result]
+
+            offset += len(terms)
+            terms = terms[np.repeat(~done, groups)]
+            active = active[~done]
+            groups = groups[~done]
+        counts = groups
+        rows = np.repeat(np.arange(active.size), counts)
 
 
 def by_position(layout: BlockLayout, usable: jax.Array) -> jax.Array:
@@ -146,6 +173,16 @@ def by_position(layout: BlockLayout, usable: jax.Array) -> jax.Array:
     if isinstance(layout, DenseLayout):
         return jnp.broadcast_to(usable, layout.positions.shape)
     return jnp.broadcast_to(usable, (layout.block_size, layout.cells)).ravel()
+
+
+def finite_blocks(layout: BlockLayout, matrix: jax.Array) -> jax.Array:
+    """Return for each block whether all its entries are finite, as a solver returns whether its
+    factors can be used."""
+    if isinstance(layout, CellBlockLayout):
+        return finite_blocks(layout.blocks, matrix)
+    if isinstance(layout, DenseLayout):
+        return jnp.all(jnp.isfinite(matrix))
+    return jnp.all(jnp.isfinite(matrix), axis=tuple(range(matrix.ndim - 1)))
 
 
 def meets_transposed(

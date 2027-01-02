@@ -11,10 +11,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..kernels.algebraic import SolveWork
+from ..kernels.algebraic import KeptRows, SolveWork
 from ..kernels.algebraic import no_work as no_solve_work
 from ..kernels.controllers import Controller, ControllerState
 from ..kernels.linearized import Work
+from ..kernels.location import LocationCounts
 from ..operators.interface import Forcing
 from ..schedule import StepOptions, walk
 from ..tableau import tableau
@@ -50,8 +51,8 @@ class LeafCarry(NamedTuple):
 
 
 class Counts(NamedTuple):
-    """The work done, per leaf and per `solve` node. All but `solves` are int64[leaves], indexed
-    by `leaf_numbers`.
+    """The work done, per leaf and per `solve` node. All but `solves` and `locations` are
+    int64[leaves], indexed by `leaf_numbers`.
 
     A leaf that reads its steps from a table counts no steps here, because the host counts
     them, and its work only if the host cannot tell it from the table (`step_counts.counted_by_host`).
@@ -63,6 +64,8 @@ class Counts(NamedTuple):
     solves: SolveWork
     """Each field is int64[solves], first the `solve` nodes by `solve_numbers` and then
     `BuildContext.initializations`."""
+    locations: LocationCounts
+    """Each field is an int64 scalar, for all `subcycle` nodes."""
 
     def with_solve(self, solve: int, work: SolveWork) -> "Counts":
         """Return the counts with the work of an invocation of a `solve` node added."""
@@ -107,6 +110,15 @@ class TrialHolds(NamedTuple):
         return self._replace(known=tuple(jnp.bool_(False) for _ in self.known))
 
 
+class KeptJacobian(NamedTuple):
+    """The Jacobian that a `solve` node with `newton.chord: "subcycle"` keeps."""
+
+    start: KeptRows
+    """What its solves start with."""
+    latest: KeptRows
+    """That, with the rows that the solves since have formed."""
+
+
 class Carry(NamedTuple):
     """Everything a segment passes from one macro step to the next, and returns.
 
@@ -146,6 +158,9 @@ class Carry(NamedTuple):
     paused: Paused | None = None
     """`None` unless `BuildContext.in_parts` holds. It is read only in the middle of a macro
     step, so a checkpoint does not need it."""
+    jacobians: Mapping[str, KeptJacobian] = {}
+    """Those that the `subcycle` node now running keeps for the solves below it, by their ids. It
+    is empty outside of one, so a checkpoint has none."""
 
 
 class Boundary(NamedTuple):
@@ -379,6 +394,7 @@ def initial_carry(
                 lambda _: jnp.zeros(len(context.solves) + len(context.initializations), jnp.int64),
                 no_solve_work(),
             ),
+            locations=LocationCounts(*(jnp.int64(0) for _ in LocationCounts._fields)),
         ),
         records=empty_records(steps=0, recoveries=0, samples=0, state_size=u.size, dtype=u.dtype),
         status=no_fault(),

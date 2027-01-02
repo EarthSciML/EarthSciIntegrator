@@ -10,6 +10,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from ..errors import RunError
+from ..kernels.location import LocationCounts
 from .tape import Tape
 
 
@@ -122,6 +123,7 @@ class ForwardRun:
     """The functional over `time` from the start of the run to `final_time`, if the run
     configuration's `adjoint` has one."""
     solves: SolveCounts
+    locations: LocationCounts
     compilations: int
     """The segment programs compiled. More than one means a record buffer had to grow."""
 

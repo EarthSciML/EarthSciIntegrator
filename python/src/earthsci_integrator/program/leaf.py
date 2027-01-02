@@ -70,7 +70,7 @@ from .method import (
 from .records import STEPS, Records, StepRecords, append_clip, append_step, write_sample
 from .status import ReturnCode, Status, first_document_fault, first_fault
 from .step_counts import FixedStepCalls, counted_by_host
-from .step_start import Lasting, StepStart
+from .step_start import Lasting, StepConstants, StepStart, held_observeds
 from .switching import Hindrance, Located, Switching, Watch, Watcher
 
 _MOST_ATTEMPTS = 1_000_000
@@ -129,11 +129,19 @@ class LeafSystem:
     start: StepStart
     switching: Switching | None
     """The surfaces that it steps to, and not across."""
+    decides_by_size: bool
+    """Whether its mode at the start of an invocation depends on the size of its first step, as
+    its frozen tendencies do. Each attempt at that step then decides the mode
+    (spec/methods.md §16.3)."""
 
     @classmethod
     def of(cls, node: StepOptions, context: BuildContext) -> "LeafSystem":
         operators = tuple(context.problem.operators[name] for name in node.operators)
         positions = context.positions(node)
+        switching = Switching.of(node, context)
+        sized = "leaf" in node.bind_dt.values() or any(
+            entry.period is not None for entry in node.frozen
+        )
         return cls(
             node.id,
             positions,
@@ -141,7 +149,8 @@ class LeafSystem:
             bind_parameters(node, context),
             context.integrand,
             StepStart.of(node, context, positions),
-            Switching.of(node, context),
+            switching,
+            switching is not None and bool(node.frozen) and sized,
         )
 
     def equations(
@@ -170,22 +179,18 @@ class LeafSystem:
         p = self.bind(carry.p, local, interval, None)
         return Watcher(Located(self.switching, p, interval.dt), equations)
 
-    def frozen(
-        self, equations: Equations, u: jax.Array, t: jax.Array, extent: jax.Array, held: Lasting
-    ) -> Callable[[], tuple[jax.Array, DocumentFault]] | None:
-        """Return what evaluates the leaf's frozen tendencies at `t`, if it has any.
-
-        One with a period is evaluated if it fires within `extent` from there.
-        """
-        if not self.start.frozen:
+    def constants(
+        self, equations: Equations, u: jax.Array, t: jax.Array, h: jax.Array, held: Lasting
+    ) -> Callable[[], tuple[StepConstants, DocumentFault]] | None:
+        """Return what evaluates the constants of a step of size `h` from `t`, if it has any."""
+        if not self.start.frozen and not self.start.held:
             return None
 
-        def added() -> tuple[jax.Array, DocumentFault]:
-            own, _, fault = self.start.equations(equations, u, t, extent, held)
-            assert own.added is not None
-            return own.added, fault
+        def evaluated() -> tuple[StepConstants, DocumentFault]:
+            own, _, fault = self.start.equations(equations, u, t, h, held)
+            return own.constants, fault
 
-        return added
+        return evaluated
 
     def integrals(
         self, carry: Carry, interval: Interval, own: jax.Array, part: MacroParts | None
@@ -243,7 +248,7 @@ def paused_leaf(context: BuildContext) -> Paused | None:
     method = step_method(root, context, positions, tolerances_of(root.control, positions, context))
     u = jnp.zeros(positions.size, context.problem.u0.dtype)
     surfaces = Switching.of(root, context)
-    watch = None if surfaces is None else Watch.unset(surfaces, u if root.frozen else None)
+    watch = None if surfaces is None else Watch.unset(surfaces)
     return Paused(jnp.int64(0), method.start(u), jnp.float64(jnp.nan), jnp.float64(0.0), watch)
 
 
@@ -270,11 +275,12 @@ def _step_if(
     carried: Carried,
     held: Lasting,
     searching: jax.Array | None = None,
-) -> tuple[StepResult, Lasting, jax.Array | None]:
+    prepared: tuple[Equations, Lasting, DocumentFault] | None = None,
+) -> tuple[StepResult, Lasting, StepConstants | None]:
     """Return a method's step if `taken` holds, and otherwise one that leaves `u` as it is.
 
     With it comes what the leaf holds after the step if it accepts it. It holds `held` before.
-    The last value is the frozen tendencies of the step, for a leaf with switching surfaces.
+    The last value is the constants of the step, for a leaf with switching surfaces.
 
     Every step of every leaf is made here, as a branch that the compiler does not merge with
     what is around it. A step that a leaf chose and the same step read from a table are then
@@ -283,23 +289,27 @@ def _step_if(
     other, and what is left would be rounded differently.
     """
 
-    def whole(using: StepMethod) -> tuple[StepResult, Lasting, jax.Array | None]:
-        own, now, fault = start.equations(equations, u, t, h, held)
+    def whole(using: StepMethod) -> tuple[StepResult, Lasting, StepConstants | None]:
+        if prepared is None:
+            own, now, fault = start.equations(equations, u, t, h, held)
+        else:
+            own, now, fault = prepared
+            own = replace(own, mode=equations.mode)
         made = using.step(own, u, t, h, carried)
-        added = None if own.mode is None else own.added
-        return made._replace(fault=first_failed(fault, made.fault)), now, added
+        constants = None if own.mode is None else own.constants
+        return made._replace(fault=first_failed(fault, made.fault)), now, constants
 
     # Traced once, because the other branch needs the shapes and an operator can be large.
     traced, shapes = jax.make_jaxpr(lambda: whole(method), return_shape=True)()
 
-    def step() -> tuple[StepResult, Lasting, jax.Array | None]:
+    def step() -> tuple[StepResult, Lasting, StepConstants | None]:
         values = eval_jaxpr(traced.jaxpr, traced.consts)
         return jax.tree.unflatten(jax.tree.structure(shapes), values)
 
-    def stay() -> tuple[StepResult, Lasting, jax.Array | None]:
-        nothing, _, added = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes)
+    def stay() -> tuple[StepResult, Lasting, StepConstants | None]:
+        nothing, _, constants = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes)
         stays = nothing._replace(u=u, fault=no_document_fault(), carried=method.start(u))
-        return stays, held, added
+        return stays, held, constants
 
     if searching is None:
         return lax.cond(taken, step, stay)
@@ -307,11 +317,11 @@ def _step_if(
     assert isinstance(method, ExplicitMethod | RosenbrockMethod | SdirkMethod)
     locator = replace(method, settings=replace(method.settings, estimates=False, locating=True))
 
-    def locate() -> tuple[StepResult, Lasting, jax.Array | None]:
-        made, now, added = whole(locator)
+    def locate() -> tuple[StepResult, Lasting, StepConstants | None]:
+        made, now, constants = whole(locator)
         # The controller result is discarded. Match the ordinary branch's shapes.
         empty = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), shapes[0])
-        return made._replace(error=empty.error, least_error=empty.least_error), now, added
+        return made._replace(error=empty.error, least_error=empty.least_error), now, constants
 
     return lax.cond(taken, lambda: lax.cond(searching, locate, step), stay)
 
@@ -433,7 +443,7 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
             t, h, end, taken = upcoming(progress)
             row = first_row + progress.done
             watch = progress.watch
-            made, held, added = _step_if(
+            made, held, constants = _step_if(
                 taken,
                 method,
                 system.start,
@@ -507,8 +517,8 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
                 kept = records.kept.with_step(table_number, row, made.kept)
                 records = records._replace(kept=kept)
             if watcher is not None:
-                assert watch is not None
-                watch, changed, hindrance = watcher.repeat(watch, u, end, added, taken)
+                assert watch is not None and constants is not None
+                watch, changed, hindrance = watcher.repeat(watch, u, end, constants, taken)
                 carried = _select(changed, _after_clip(made, method.start(u)), carried)
                 status = watcher.recorded(status, hindrance, **where)
             work, reusable = made.work, progress.reusable
@@ -533,31 +543,35 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
 
         u = carry.u[equations.states]
         before = _paused_at(carry, part, method.start(u))
-        held, status, watch = system.start.lasting(carry), carry.status, None
+        start = _Progress(
+            done=jnp.int32(0),
+            t=interval.t0,
+            u=u,
+            carried=before.carried,
+            held=system.start.lasting(carry),
+            reusable=before.reusable,
+            work=no_work(),
+            integral=before.integral,
+            records=carry.records,
+            status=carry.status,
+            watch=None,
+        )
         if watcher is not None:
-            frozen = system.frozen(equations, u, interval.t0, interval.dt, held)
-            watch, hindrance = _watch(carry, part, partial(watcher.begin, u, interval.t0, frozen))
+            first = upcoming(start)
+            extent = jnp.where(first.taken, first.h, first.end - first.t)
+            constants = system.constants(equations, u, interval.t0, extent, start.held)
+            watch, hindrance = _watch(
+                carry, part, partial(watcher.begin, u, interval.t0, constants)
+            )
             status = watcher.recorded(
-                status,
+                start.status,
                 hindrance,
                 node=node_number,
                 macro_index=carry.clock.macro_index,
                 macro_t=carry.clock.t,
                 node_t=interval.t0,
             )
-        start = _Progress(
-            done=jnp.int32(0),
-            t=interval.t0,
-            u=u,
-            carried=before.carried,
-            held=held,
-            reusable=before.reusable,
-            work=no_work(),
-            integral=before.integral,
-            records=carry.records,
-            status=status,
-            watch=watch,
-        )
+            start = start._replace(status=status, watch=watch)
         end = lax.while_loop(keep_going, step, start)
         status, counts, cursors = end.status, carry.counts, carry.cursors
         if left is not None:
@@ -671,6 +685,8 @@ class _Lane(NamedTuple):
     status: Status
     watch: Watch | None
     """`None` for a leaf without switching surfaces."""
+    undecided: jax.Array
+    """bool: whether each attempt decides the mode, which the next accepted step then keeps."""
 
 
 def _with_chosen_steps(
@@ -735,17 +751,32 @@ def _with_chosen_steps(
             next_stop = jnp.asarray(next_stop, jnp.int32)
             size, status = memory.dt, carry.status
             calls, now, watch = jnp.int64(0), equations, None
+            estimates = control.dt0 is None and not controller.starts_afresh
+            farthest = jnp.minimum(dtmax, upcoming(next_stop)[0] - t)
+            undecided = jnp.bool_(False)
             if watcher is not None:
-                frozen = system.frozen(equations, u, t, interval.dt, held)
-                watch, hindrance = _watch(carry, part, partial(watcher.begin, u, t, frozen))
+                constants = system.constants(equations, u, t, farthest, held)
+                decided = partial(watcher.begin, u, t, constants)
+                decide: Callable[[], tuple[Watch, Hindrance]] = decided
+                if system.decides_by_size:
+                    # Before the first attempt, only the estimate of its size reads a mode.
+                    nothing = Watch.unset(watcher.located.surfaces), Hindrance.none()
+                    decide = (
+                        partial(lax.cond, jnp.isnan(size), decided, lambda: nothing)
+                        if estimates
+                        else lambda: nothing
+                    )
+                    undecided = jnp.bool_(True)
+                    if part is not None and carry.paused is not None:
+                        undecided = ~part.keeps_mode
+                watch, hindrance = _watch(carry, part, decide)
                 status = watcher.recorded(status, hindrance, **where, node_t=t)
                 now = watcher.in_mode(watch)
             unset = jnp.isnan(size) & (status.code == ReturnCode.Success)
-            if control.dt0 is not None or controller.starts_afresh:
+            if not estimates:
                 given = max(control.dtmin, 1e-5) if control.dt0 is None else control.dt0
                 size = jnp.where(unset, clamp_step(jnp, t, given, dtmin, dtmax), size)
             else:
-                farthest = jnp.minimum(dtmax, upcoming(next_stop)[0] - t)
 
                 def estimated() -> tuple[jax.Array, jax.Array, DocumentFault]:
                     none = jnp.float64(0.0)
@@ -780,6 +811,7 @@ def _with_chosen_steps(
                 records=carry.records,
                 status=status,
                 watch=watch,
+                undecided=undecided,
             )
 
         def refusal(
@@ -827,11 +859,33 @@ def _with_chosen_steps(
                 code = refusal(lane, h, lands, sizes.bounded)
                 code = jnp.where(sizes.searching, ReturnCode.Success, code)
             allowed = code == ReturnCode.Success
+            status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
+            short = lands & (h < eps(jnp, lane.t))
+            prepared = None
+            if system.decides_by_size:
+                assert watcher is not None and watch is not None and sizes is not None
+                # The steps that locate a crossing are taken in the mode of the one that crossed.
+                deciding = lane.undecided & allowed & ~sizes.searching
+                prepared = system.start.equations(
+                    equations, lane.u, lane.t, h, lane.held, needed=deciding | (allowed & ~short)
+                )
+                own, _, failed = prepared
+
+                def constants_of_attempt() -> tuple[StepConstants, DocumentFault]:
+                    return own.constants, failed
+
+                watch, hindrance = lax.cond(
+                    deciding,
+                    partial(watcher.decide_again, watch, lane.u, lane.t, constants_of_attempt),
+                    lambda watch=watch: (watch, Hindrance.none()),
+                )
+                status = watcher.recorded(status, hindrance, **where, node_t=lane.t)
+                allowed = status.code == ReturnCode.Success
             # A stop step this short is accepted without computing it.
-            skipped = allowed & lands & (h < eps(jnp, lane.t))
+            skipped = allowed & short
             computed = allowed & ~skipped
 
-            made, held, added = _step_if(
+            made, held, constants = _step_if(
                 computed,
                 method,
                 system.start,
@@ -842,8 +896,8 @@ def _with_chosen_steps(
                 lane.carried,
                 lane.held,
                 None if sizes is None else sizes.searching,
+                prepared,
             )
-            status = first_fault(lane.status, ~allowed, code=code, **where, node_t=lane.t)
             status = first_document_fault(status, made.fault, **where, node_t=lane.t)
             computed = computed & (status.code == ReturnCode.Success)
 
@@ -875,9 +929,9 @@ def _with_chosen_steps(
             # Whether the controller judged the step, and whether the next one starts here too.
             judged, again, ending = computed, rejected, None
             if watcher is not None:
-                assert watch is not None and sizes is not None
+                assert watch is not None and sizes is not None and constants is not None
                 ending = watcher.ending(
-                    watch, sizes, lane.t, reached, made, added, computed, skipped, accepted
+                    watch, sizes, lane.t, reached, made, constants, computed, skipped, accepted
                 )
                 status = first_document_fault(status, ending.fault, **where, node_t=lane.t)
                 accepted, rejected = accepted & ~ending.retried, rejected & ~ending.retried
@@ -961,6 +1015,7 @@ def _with_chosen_steps(
                 records=records,
                 status=status,
                 watch=watch,
+                undecided=lane.undecided & ~advances,
             )
 
         def keep_going(lane: _Lane) -> jax.Array:
@@ -1053,6 +1108,14 @@ def _refuse_unsupported(node: StepOptions, context: BuildContext) -> None:
         FROZEN_OF_COUPLED: isinstance(node, CoupledNode) and bool(node.frozen),
         UNKNOWNS_WITHOUT_MACRO_STEP: (
             isinstance(node, CoupledNode) and takes_the_macro_steps(node, context.config.step)
+        ),
+        # The held values can then decide another mode at each attempt at the first step. Rust
+        # decides it at each (`leaf.rs:2775`), and Julia at the first alone (`leaf.jl:397`).
+        "held inputs beside switching surfaces and a parameter bound to the leaf's step": (
+            "leaf" in node.bind_dt.values()
+            and not node.frozen
+            and bool(held_observeds(node, context))
+            and Switching.of(node, context) is not None
         ),
         GMRES_OF_COUPLED: isinstance(node, CoupledNode) and solved_by_gmres(node),
     }
