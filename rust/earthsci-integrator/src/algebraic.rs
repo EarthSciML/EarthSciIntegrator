@@ -7160,6 +7160,7 @@ impl RestrictionIndex {
                 inner: Arc::clone(f),
                 points,
                 pos: pos.clone(),
+                local: OnceLock::new(),
                 held: OnceLock::new(),
             }) as Arc<dyn FrozenEval>)
         });
@@ -7188,14 +7189,27 @@ struct RestrictedFrozen {
     inner: Arc<dyn FrozenEval>,
     /// Ascending; as long as the group, not as the domain.
     pos: Vec<usize>,
+    /// Only full evaluations need to translate global Jacobian entries.
+    local: OnceLock<HashMap<usize, usize>>,
     points: Option<Vec<(usize, usize, usize)>>,
     /// The elements held at the group's cells, found by its first solve.
     held: OnceLock<Arc<HeldElements>>,
 }
 
 impl RestrictedFrozen {
+    fn local(&self) -> &HashMap<usize, usize> {
+        self.local.get_or_init(|| {
+            self.pos
+                .iter()
+                .enumerate()
+                .map(|(i, &old)| (old, i))
+                .collect()
+        })
+    }
+
     fn renumber(&self, a: Entries) -> Entries {
-        let new = |i| self.pos.binary_search(&i).ok();
+        let local = self.local();
+        let new = |i| local.get(&i).copied();
         a.into_iter()
             .filter_map(|((r, c), v)| Some(((new(r)?, new(c)?), v)))
             .collect()
@@ -7312,9 +7326,9 @@ impl FrozenEval for RestrictedFrozen {
             ),
             FrozenJacobian::Full(..) => {
                 self.inner.jacobian_into(at, p, t, out)?;
+                let local = self.local();
                 out.sorted.retain_mut(|((row, col), _)| {
-                    let (Ok(r), Ok(c)) = (self.pos.binary_search(row), self.pos.binary_search(col))
-                    else {
+                    let (Some(&r), Some(&c)) = (local.get(row), local.get(col)) else {
                         return false;
                     };
                     (*row, *col) = (r, c);
@@ -7514,6 +7528,60 @@ mod held_references {
 #[cfg(test)]
 mod kept_buffers {
     use super::*;
+
+    #[test]
+    fn restricted_full_jacobians_reuse_local_positions() {
+        struct Full;
+        impl FrozenEval for Full {
+            fn names(&self) -> &[String] {
+                &[]
+            }
+
+            fn values(&self, _: &[f64], _: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
+                Ok(vec![])
+            }
+
+            fn has_jacobian(&self) -> bool {
+                true
+            }
+
+            fn jacobian(&self, x: &[f64], p: &[f64], t: f64) -> Result<Entries, String> {
+                self.jacobian_at(x, &[], p, t)
+            }
+
+            fn jacobian_at(
+                &self,
+                x: &[f64],
+                _: &[Vec<f64>],
+                _: &[f64],
+                _: f64,
+            ) -> Result<Entries, String> {
+                Ok(Entries::from([
+                    ((0, 1), 1.0),
+                    ((1, 2), 2.0),
+                    ((3, 1), x[3]),
+                ]))
+            }
+        }
+
+        let group = RestrictedFrozen {
+            inner: Arc::new(Full),
+            pos: vec![1, 3],
+            local: OnceLock::new(),
+            points: None,
+            held: OnceLock::new(),
+        };
+        let mut out = JacobianEntries::default();
+        for (v, frozen) in [(4.0, None), (5.0, Some(&[][..]))] {
+            out.sorted.clear();
+            let x = [0.0, 0.0, 0.0, v];
+            group
+                .jacobian_into(FrozenJacobian::Full(&x, frozen), &[], 0.0, &mut out)
+                .unwrap();
+            assert_eq!(out.sorted, [((1, 0), v)]);
+            assert_eq!(group.local.get().unwrap().len(), 2);
+        }
+    }
 
     #[test]
     fn a_refilled_jacobian_holds_the_sums_of_a_tree() {
