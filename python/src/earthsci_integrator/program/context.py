@@ -147,24 +147,31 @@ class BuildContext:
         trial, by the ids of the leaf and the observed: the entries of `Carry.trial`. Those of a
         leaf in a group are in `groups`."""
         found = {}
-        problem, t = self.problem, jax.ShapeDtypeStruct((), np.float64)
         for node in walk(self.config.schedule, into_groups=False):
             if not isinstance(node, SubcycleNode) or node.group or node.tolerance is None:
                 continue
             for leaf in walk(node.child):
                 for name in leaf.evaluated if isinstance(leaf, StepOptions) else ():
-                    operator = problem.operators[name]
+                    operator = self.problem.operators[name]
                     names = tuple(
                         each
                         for each in getattr(operator, "observeds", ())
                         if each in node.tolerance.hold
                     )
                     if names:
-                        sample = partial(cast(SamplingOperator, operator).sample, names)
-                        args = problem.u0, problem.p, t, self.buffer_shapes
-                        values = jax.eval_shape(sample, *args).values
+                        values = self.sample_shapes(name, names)
                         found.update({(leaf.id, each): values[each] for each in names})
         return found
+
+    def sample_shapes(
+        self, operator: str, names: tuple[str, ...]
+    ) -> Mapping[str, jax.ShapeDtypeStruct]:
+        """Return the shapes of observeds that an operator evaluates."""
+        sample = partial(cast(SamplingOperator, self.problem.operators[operator]).sample, names)
+        t = jax.ShapeDtypeStruct((), np.float64)
+        args = self.problem.u0, self.problem.p, t, self.buffer_shapes
+        values: Mapping[str, jax.ShapeDtypeStruct] = jax.eval_shape(sample, *args).values
+        return values
 
     @property
     def map_cursors(self) -> int:

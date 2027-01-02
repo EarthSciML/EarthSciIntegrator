@@ -3,7 +3,7 @@
 //! run holds such cells and where a cell's parameters come from.
 
 use crate::error::{codes, refuse, PlanError, Result};
-use crate::follows::{Follows, Step};
+use crate::follows::{Follows, Span, Step};
 use crate::model::ModelInfo;
 use crate::runconfig::RunConfig;
 use earthsci_ast::{CellInput, EsmFile, FlattenedSystem};
@@ -701,6 +701,7 @@ impl Lift {
         cell: &ModelInfo,
         follows: &Follows,
         reads: &BTreeMap<String, BTreeSet<String>>,
+        spans: impl Fn(&String) -> Vec<Span>,
     ) -> Result<Option<Following>> {
         let mut reads = reads.clone();
         let (_, late) = self.inputs_by_source();
@@ -713,11 +714,14 @@ impl Lift {
         }
         let mut steps: Vec<Step> = Vec::new();
         let mut documents = Map::new();
+        let mut invariants = Vec::new();
         let of_cell = crate::kept::observed_reads(cell);
         for (path, read) in &reads {
             let mut of = Vec::new();
             let mut given = self.held.clone().unwrap_or_default();
-            for step in follows.steps(read) {
+            let spans = spans(path);
+            let mut held = vec![Vec::new(); spans.len()];
+            for (step, invariant) in follows.steps(read, &spans) {
                 // An input that nothing gives would keep the cell's default.
                 given.extend(step.inputs.iter().cloned());
                 let names = Self::closure(step.outputs.iter().cloned(), &of_cell);
@@ -728,9 +732,17 @@ impl Lift {
                     )));
                 }
                 let place = steps.iter().position(|s| *s == step);
-                of.push(place.unwrap_or_else(|| {
+                let place = place.unwrap_or_else(|| {
                     steps.push(step);
                     steps.len() - 1
+                });
+                of.push(place);
+                invariant.into_iter().for_each(|k| held[k].push(place));
+            }
+            for (span, steps) in spans.iter().zip(held).filter(|(_, s)| !s.is_empty()) {
+                invariants.push(json!({
+                    "document": host_path(path), "node": span.node, "steps": steps,
+                    "evaluated": if span.states { "states" } else { "visit" }
                 }));
             }
             if !of.is_empty() {
@@ -771,6 +783,9 @@ impl Lift {
             entries.push(Value::Object(entry));
         }
         found.entry = json!({"steps": entries, "documents": documents});
+        if !invariants.is_empty() {
+            found.entry["invariant"] = json!(invariants);
+        }
         if !late.is_empty() {
             let parameters = self.parameters_json(late.iter());
             found.entry["inputs"] = json!({
