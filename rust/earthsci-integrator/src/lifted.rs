@@ -19,7 +19,7 @@ use crate::planned::{as_f64s, AtState, Fields, Following, InitialStates, ParamSc
 use crate::planned::{LiftedFiles, LoadedPlan, LoadedSide};
 use crate::schedule::{check_fixed_parameters, RunSpec};
 use crate::serve::States;
-use crate::tape::Checkpoint;
+use crate::tape::{Checkpoint, Occurrences};
 use crate::{Error, Scalar};
 use earthsci_integrator_planner::output::Output;
 use serde::Deserialize;
@@ -2203,9 +2203,9 @@ impl<T: Scalar> LiftedSpec<T> {
             let (ta, tb) = (ends[0], ends[1]);
             // The cells' states at the streams' times within the macro step.
             let mut within: Vec<(f64, Vec<T>)> = Vec::new();
-            let mut seen = vec![HashMap::new(); if host.is_some() { now.len() } else { 0 }];
+            let mut seen = vec![Occurrences::new(); if host.is_some() { now.len() } else { 0 }];
             if let Some(field) = &mut field {
-                field.seen = [HashMap::new()];
+                field.seen = [Occurrences::new()];
                 for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
                     set(k, ta, i * self.chunk, chunk, &mut fill, &mut rows)?;
                 }
@@ -2260,7 +2260,7 @@ impl<T: Scalar> LiftedSpec<T> {
                         &mut seen[first..first + chunk.len()]
                     } else {
                         set(k, ta, first, chunk, &mut fill, &mut rows)?;
-                        fresh = vec![HashMap::new(); chunk.len()];
+                        fresh = vec![Occurrences::new(); chunk.len()];
                         &mut fresh[..]
                     };
                     let steps = spec
@@ -2400,7 +2400,7 @@ struct HostState<'a, T: Scalar> {
     own: Vec<Range<usize>>,
     unknowns: Vec<u32>,
     guesses: [Vec<T>; 1],
-    seen: [HashMap<String, usize>; 1],
+    seen: [Occurrences; 1],
     /// Whether the cells, or the host, have changed since the other side
     /// took their values.
     cells_changed: bool,
@@ -2441,7 +2441,7 @@ impl<'a, T: Scalar> HostState<'a, T> {
                 p,
                 every: HashMap::new(),
             }],
-            seen: [HashMap::new()],
+            seen: [Occurrences::new()],
             cells_changed: true,
             host_changed: true,
         }
@@ -2689,7 +2689,7 @@ mod tests {
                     every: HashMap::new(),
                 })
                 .collect();
-            let mut seen = vec![HashMap::new(); now.len()];
+            let mut seen = vec![Occurrences::new(); now.len()];
             let mut records = vec![Vec::new(); now.len()];
             let mut calls = 0;
             for piece in pieces {
@@ -2721,6 +2721,6 @@ mod tests {
         let whole = step(std::slice::from_ref(&(0..n)));
         let pieces: Vec<Range<usize>> = (0..n).map(|i| i..i + 1).collect();
         assert_eq!(step(&pieces), whole);
-        assert!(whole.3.iter().all(|seen| !seen.is_empty()));
+        assert!(whole.3.iter().all(|seen| *seen != Occurrences::new()));
     }
 }

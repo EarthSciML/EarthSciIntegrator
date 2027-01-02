@@ -13,7 +13,9 @@
 
 use earthsci_integrator::debug_checks;
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::lifted::{load_lifted_plan_files, LiftedSpec, StepCells};
+use earthsci_integrator::lifted::{
+    load_lifted_plan_files_with_array_inputs, LiftedSpec, StepCells,
+};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -23,10 +25,22 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The most calls of a step after the first: with substeps of a given size and
-/// with substeps found by trials, each with one column at a time and with all
-/// of them together.
-const STILL_MADE: [[usize; 2]; 2] = [[18930, 18926], [84812, 84808]];
+/// The most calls of a step after the first, for each of [`Substeps`], with one
+/// column at a time and with all of them together.
+const STILL_MADE: [[usize; 2]; 3] = [[3329, 3233], [7866, 7772], [16247, 16109]];
+
+/// How the levels' substeps are made.
+#[derive(Clone, Copy, PartialEq)]
+enum Substeps {
+    /// Of a size that a limit gives.
+    Given,
+    /// Found by trials, with explicit leaves: each level runs its own.
+    Trials,
+    /// Found by trials, with Rosenbrock leaves that keep the trial's Jacobian,
+    /// as the gas-aerosol exchange of a real column: the only leaves whose
+    /// levels can share the calls of their trials.
+    RosenbrockTrials,
+}
 
 struct Counting;
 
@@ -133,7 +147,8 @@ fn plain(name: &str) -> String {
 /// each of its levels; an unknown found by Newton's method, and one whose
 /// `PARTS` elements in a level all end at their bound; and three quantities
 /// that read the same `HANDED` values, which the plan hands on from the first
-/// to the second.
+/// to the second. Two of them also read an array that each step is given, one
+/// by itself and one through a value of it alone, which the plan keeps.
 fn column() -> Value {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/plans/fixtures/box_relax/model.esm");
@@ -151,7 +166,9 @@ fn column() -> Value {
             *a = a.iter().cycle().take(LEVELS).cloned().collect();
         }
     }
-    salt["variables"]["supply"] = json!({"type": "parameter", "default": 0.1});
+    salt["variables"]["supply"] =
+        json!({"type": "parameter", "shape": ["cell"], "default": vec![0.1; LEVELS]});
+    salt["variables"]["gain"] = json!({"type": "unknown", "shape": ["cell"]});
     for (x, start) in [("X", 1.0), ("Y", 2.0), ("C", 0.0)] {
         salt["variables"][x] = json!({"type": "unknown", "shape": ["cell"], "default": start});
     }
@@ -160,6 +177,8 @@ fn column() -> Value {
         salt["variables"][q] = json!({"type": "unknown", "shape": ["cell"]});
     }
     let equations = salt["equations"].as_array_mut().unwrap();
+    equations
+        .push(json!({"lhs": "gain", "rhs": cell(json!({"op": "*", "args": [2.5, ix("supply")]}))}));
     for (n, q) in shared.iter().enumerate() {
         // Each another value, and their sum is K (1 + C).
         let share = (2 * n + 1) as f64 / (HANDED * HANDED) as f64;
@@ -169,8 +188,11 @@ fn column() -> Value {
     let q = json!({"op": "+", "args": shared.iter().map(|q| ix(q)).collect::<Vec<_>>()});
     let rates = [
         ("X", json!({"op": "*", "args": [-0.5, q, ix("X")]})),
-        ("Y", json!({"op": "*", "args": [-0.25, q, ix("Y")]})),
-        ("C", json!({"op": "*", "args": ["supply", q]})),
+        (
+            "Y",
+            json!({"op": "*", "args": [-1.0, ix("gain"), q, ix("Y")]}),
+        ),
+        ("C", json!({"op": "*", "args": [ix("supply"), q]})),
     ];
     for (x, rate) in rates {
         equations.push(
@@ -209,8 +231,15 @@ const STEPS: usize = 3;
 
 /// The column lifted over `x`. Every level takes its own substeps: of a fixed
 /// size (`limits` alone), or of sizes found by trials against a `tolerance`.
-fn run_config(tolerance: bool) -> Value {
-    let leaf = |op: &str| json!({"leaf": op, "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}});
+fn run_config(substeps: Substeps) -> Value {
+    let leaf = |op: &str| {
+        let mut leaf = json!({"leaf": op, "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}});
+        if substeps == Substeps::RosenbrockTrials {
+            leaf["alg"] = json!("ROS2");
+            leaf["linsolve"] = json!("dense_lu");
+        }
+        leaf
+    };
     let mut groups = json!({
         "id": "levels",
         "subcycle": {"sequence": [
@@ -231,10 +260,14 @@ fn run_config(tolerance: bool) -> Value {
             }}
         ]},
         "group": ["cell"],
-        "limits": [{"max": if tolerance { 1.0 } else { 0.5 }}]
+        "limits": [{"max": if substeps == Substeps::Given { 0.5 } else { 1.0 }}]
     });
-    if tolerance {
-        groups["tolerance"] = json!({"reltol": 0.5, "abstol": 0.1});
+    match substeps {
+        Substeps::Given => {}
+        Substeps::Trials => groups["tolerance"] = json!({"reltol": 0.5, "abstol": 0.1}),
+        Substeps::RosenbrockTrials => {
+            groups["tolerance"] = json!({"reltol": 0.5, "abstol": 0.1, "reuse_jacobian": "trial"});
+        }
     }
     json!({
         "esm_integrator": "0.2.0", "model": "host.esm", "lifts": "recorded",
@@ -280,7 +313,8 @@ fn calls(
                     measured = Some((CALLS.with(Cell::get), callers));
                 }
             }
-            rows.fill(0.1);
+            // Each step has other values, and the columns have the same.
+            rows.fill(0.1 + 0.01 * at.step as f64);
             Ok(())
         },
         |_, _, _| Ok(()),
@@ -294,10 +328,19 @@ fn calls(
 #[test]
 fn a_step_makes_no_more_allocator_calls_than_it_may() {
     let mut wrong = String::new();
-    for tolerance in [false, true] {
+    let kinds = [
+        (Substeps::Given, "limits", "of a given size"),
+        (Substeps::Trials, "tolerance", "found by trials"),
+        (
+            Substeps::RosenbrockTrials,
+            "rosenbrock",
+            "found by trials of Rosenbrock leaves",
+        ),
+    ];
+    for ((substeps, name, how), may_make) in kinds.into_iter().zip(STILL_MADE) {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("step_allocations")
-            .join(if tolerance { "tolerance" } else { "limits" });
+            .join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let host = json!({
             "esm": "2.6.0", "metadata": {"name": "Host"},
@@ -311,7 +354,7 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
         let files = [
             ("column.esm", column()),
             ("host.esm", host),
-            ("run.json", run_config(tolerance)),
+            ("run.json", run_config(substeps)),
         ];
         for (name, v) in files {
             std::fs::write(dir.join(name), serde_json::to_vec(&v).unwrap()).unwrap();
@@ -320,16 +363,17 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
             .files()
             .unwrap();
-        let loaded = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+        let loaded = load_lifted_plan_files_with_array_inputs::<f64>(
+            &files,
+            &DataOptions::default(),
+            &["Salt.supply".to_string()],
+        )
+        .unwrap();
         let mut spec = LiftedSpec::new(loaded, Some(&[STEPS as f64])).unwrap();
-        for (chunk, may) in [1, COLUMNS]
-            .into_iter()
-            .zip(STILL_MADE[usize::from(tolerance)])
-        {
+        for (chunk, may) in [1, COLUMNS].into_iter().zip(may_make) {
             let (made, _) = calls(&mut spec, chunk, false);
             let what = format!(
-                "substeps {}, {chunk} columns at a time: {made} calls in a step, and it may make {may}",
-                ["of a given size", "found by trials"][usize::from(tolerance)]
+                "substeps {how}, {chunk} columns at a time: {made} calls in a step, and it may make {may}"
             );
             println!("{what}");
             if made > may {

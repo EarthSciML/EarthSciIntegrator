@@ -420,7 +420,7 @@ fn runtime_matches_the_julia_golden() {
             .iter()
             .filter_map(|r| match r {
                 TapeRecord::Subcycle { path, groups, .. } => {
-                    Some((path.clone(), groups.clone().unwrap()))
+                    Some((path.to_string(), groups.clone().unwrap()))
                 }
                 _ => None,
             })
@@ -451,7 +451,7 @@ fn runtime_matches_the_julia_golden() {
         let wl = want["leaves"].as_array().unwrap();
         assert_eq!(leaves.len(), wl.len(), "{case}: leaf records");
         for ((path, t, dt, steps), w) in leaves.into_iter().zip(wl) {
-            assert_eq!(path, w["path"].as_str().unwrap(), "{case}");
+            assert_eq!(path.to_string(), w["path"].as_str().unwrap(), "{case}");
             assert!(
                 near(t, num(&w["t"])) && near(dt, num(&w["dt"])),
                 "{case} {path}: t {t} dt {dt}, Julia {w}"
