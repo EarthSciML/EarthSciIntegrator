@@ -720,12 +720,6 @@ def test_the_gradient_of_a_run_whose_data_changes(alg, over, tmp_path):
     assert error.smallest <= 1e-6, error
 
 
-def test_the_gradient_by_data_is_refused(tmp_path):
-    wanted = {"functional": {"sum": "M.u", "over": "final"}, "wrt": ["forcing:M.G"]}
-    with pytest.raises(UnsupportedError, match=r"with respect to 'forcing:M\.G'"):
-        gradient(loaded(tmp_path, (0.0, HOUR), adjoint=wanted))
-
-
 def test_the_gradient_of_a_plan_that_was_made_without_one_is_refused(tmp_path):
     spec = differentiating(loaded(tmp_path, (0.0, HOUR)), "M.u")
     with pytest.raises(UnsupportedError, match="the adjoint of operator 'all', which has no vjp_u"):

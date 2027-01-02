@@ -13,7 +13,9 @@ from .errors import ConfigError
 from .forcing import DataBuffer, Epochs
 from .operators.interface import (
     AlgebraicEquations,
+    DataWindow,
     HandedObserveds,
+    InitialState,
     KeptObserveds,
     MapOperator,
     Operator,
@@ -105,10 +107,17 @@ class Problem:
     """From the document, check and details of a `DocumentFault` to its message."""
     fixed_parameters: Mapping[str, float] = field(default_factory=dict)
     """The parameters whose values the operators hold as constants. A run cannot change them."""
+    fields: Mapping[str, tuple[int, tuple[int, ...]]] = field(default_factory=dict)
+    """The array parameters whose elements are among the parameters, one after another and
+    column-major: for each, the position of its first element and its shape."""
     initial_parameters: frozenset[str] = frozenset()
-    """The parameters that the equations of the initial state `u0` read."""
+    """The parameters, fields and data that the equations of the initial state `u0` read."""
+    initial_state: InitialState | None = None
+    """Those equations, where a gradient goes through them."""
     forcing: tuple[DataBuffer, ...] = ()
     """What the operators read of each data-fed parameter, in the order of their buffers."""
+    windows: tuple[DataWindow, ...] = ()
+    """What the operators have derivatives by of the data-fed parameters."""
     kept: KeptObserveds | None = None
     """What the operators read of the observeds that depend on the parameters alone."""
     handed: tuple[HandedObserveds, ...] = ()

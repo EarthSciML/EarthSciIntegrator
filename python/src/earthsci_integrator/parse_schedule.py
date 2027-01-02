@@ -54,6 +54,7 @@ from .schedule import (
     ForwardBackward,
     FrozenOperator,
     Functional,
+    GradientOutput,
     ImexPartition,
     ImplicitAfter,
     IncrementBinding,
@@ -708,18 +709,20 @@ def _macro_step(raw: Json, parameters: Mapping[str, float], root: ScheduleNode) 
     )
 
 
-def parse_adjoint(raw: Json, planned: Json | None = None) -> Adjoint:
+def parse_adjoint(raw: Json, planned: Json | None = None, *, has_stores: bool = False) -> Adjoint:
     """Return the `adjoint` of a run configuration.
 
     `planned` is the `checkpoint_schedule` of its plan, if it has one, which decides the kind of
-    the schedule. One of 0 macro steps leaves the rest to `raw` (spec/plan.md §7.6).
+    the schedule. One of 0 macro steps leaves the rest to `raw` (spec/plan.md §7.6). `has_stores` is
+    whether the plan says where the derivatives by data are written, which decides it.
     """
     if "output" in raw:
         if not any(entry.startswith("forcing:") for entry in raw["wrt"]):
             raise _refusal(
                 "run_config_invalid", "/adjoint/output", "requires a forcing: entry in adjoint.wrt"
             )
-        raise UnsupportedError("adjoint output")
+        if not has_stores:
+            raise UnsupportedError("adjoint output without the stores that a plan names")
     functional = raw["functional"]
     reduction: Literal["mean", "sum"] = "mean" if "mean" in functional else "sum"
     checkpoint = dict(raw.get("checkpoint", {}))
@@ -959,7 +962,7 @@ def parse_plan(raw: Mapping[str, Any]) -> RunConfig:
         partitions=partitions,
     )
     root = reader.tree(raw["schedule"], "root")
-    output, restart = raw.get("output"), raw.get("restart")
+    output, restart, stores = (raw.get(key) for key in ("output", "restart", "gradient_output"))
     return RunConfig(
         model=raw["inputs"]["model"]["path"],
         schedule=root,
@@ -968,8 +971,21 @@ def parse_plan(raw: Mapping[str, Any]) -> RunConfig:
             node_id: PrecisionRoles(**roles) for node_id, roles in raw.get("precision", {}).items()
         },
         adjoint=(
-            parse_adjoint(output["adjoint"], raw.get("checkpoint_schedule"))
+            parse_adjoint(
+                output["adjoint"], raw.get("checkpoint_schedule"), has_stores=stores is not None
+            )
             if output and "adjoint" in output
+            else None
+        ),
+        gradient_output=(
+            GradientOutput(
+                path=stores["path"],
+                time_units=stores["time_units"],
+                stores={
+                    each["path"]: tuple(each["parameters"]) for each in stores["stores"].values()
+                },
+            )
+            if stores
             else None
         ),
         output=_output(output) if output else None,

@@ -418,7 +418,13 @@ def test_maps_take_no_steps():
 def test_segments_share_solution_sizes(monkeypatch):
     clock, context = clock_of(spec_of(small_problem(), root_leaf(0.1), (0.0, 1.0), 0.25))
     rows = np.arange(4.0)[:, None]
-    node = RecordedSolutions(macro=np.array([0, 0, 1, 3]), z=rows, last_pass=rows)
+    node = RecordedSolutions(
+        macro=np.array([0, 0, 1, 3]),
+        z=rows,
+        last_pass=rows,
+        actions=np.empty((4, 0), np.int32),
+        active=np.empty((4, 2, 1), np.uint8),
+    )
     clock = replace(clock, solutions=(node,))
     calls = []
     original = RecordedSolutions.most_within

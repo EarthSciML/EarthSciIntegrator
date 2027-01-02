@@ -101,12 +101,12 @@ def cut_into_parts(clock: RunClock, context: BuildContext) -> Parts:
             macro_dt=as_array((whole[1:] - whole[:-1])[macro]),
             taken=as_array(taken, np.int32),
             changes=as_array(np.isin(bounds[1:], clock.changes)),
-            keeps_mode=as_array(continues & ~np.isin(bounds[:-1], _decisive_times(context))),
+            keeps_mode=as_array(continues & ~np.isin(bounds[:-1], decisive_times(context))),
         ),
     )
 
 
-def _decisive_times(context: BuildContext) -> np.ndarray:
+def decisive_times(context: BuildContext) -> np.ndarray:
     """Return the times at which data changes that a switching function of the root leaf reads."""
     root = context.config.schedule
     surfaces = Switching.of(root, context) if isinstance(root, StepOptions) else None

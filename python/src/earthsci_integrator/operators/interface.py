@@ -541,6 +541,21 @@ class AlgebraicEquations:
         return tuple(each for each in (self.observeds, self.invariant) if each is not None)
 
 
+class AdjointObserveds(SolveObserveds, Protocol):
+    """Those that are bounds of unknowns, for an adjoint (spec/adjoint.md §4.6)."""
+
+    def vjp_p(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
+        w: Mapping[str, jax.Array],
+    ) -> Evaluation:
+        """Return the gradient with respect to the parameters of the sum of the products of some
+        observeds with the vectors `w`. None of these observeds depends on the state."""
+
+
 class HoldingOperator(Operator, Protocol):
     """An operator that can be given the values of observeds it reads.
 
@@ -574,6 +589,54 @@ class SamplingOperator(HoldingOperator, Protocol):
         """Return the operator that reads these values, as does its `sample`."""
 
 
+@dataclass(frozen=True)
+class DataWindow:
+    """The elements of a data-fed parameter by which operators have derivatives.
+
+    The derivatives by the others are zero. The derivatives by several windows are one vector,
+    one window after another, each column-major.
+    """
+
+    name: str
+    buffer: int
+    """The position of the parameter's buffer among those of the problem."""
+    declared: tuple[int, ...]
+    """The shape of the parameter, whose first axis is that of the records when it has two."""
+    offset: tuple[int, ...]
+    """The place of the window's first element, counted from 0 along each axis."""
+    shape: tuple[int, ...]
+    axes: tuple[str, ...] = ()
+    """The index sets of the declared shape."""
+
+    @property
+    def size(self) -> int:
+        return prod(self.shape)
+
+    def whole(self, values: np.ndarray) -> np.ndarray:
+        """Return an array of the parameter's shape with the window's elements in it."""
+        result = np.zeros(self.declared)
+        places = (slice(o, o + n) for o, n in zip(self.offset, self.shape, strict=True))
+        result[tuple(places)] = values.reshape(self.shape, order="F")
+        return result
+
+
+class InitialState(Protocol):
+    """The initial state as the model's `ic` equations give it (spec/adjoint.md §6.2)."""
+
+    @property
+    def differentiated(self) -> frozenset[str]:
+        """The parameters, fields and data-fed parameters that `vjp` covers."""
+
+    def value(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
+        """Return the model state, with zeros for the states that have no such equation."""
+
+    def vjp(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
+    ) -> tuple[Evaluation | None, Evaluation | None]:
+        """Return the transposed derivatives of the state times `w`: those by the parameters of
+        the run, and those by `Problem.windows`. `None` stands for zeros."""
+
+
 class AdjointOperator(Operator, Protocol):
     """An operator with the products of its derivatives that a discrete adjoint needs.
 
@@ -581,6 +644,10 @@ class AdjointOperator(Operator, Protocol):
     respect to the state, and each row of `v`, cover the whole model state, and a result with
     respect to the parameters covers all of them. J is the derivative of `rhs` with respect to
     the state. An explicit method's adjoint needs `vjp_u` and `vjp_p` only.
+
+    The products with respect to data are only for an operator that reads data by which a run is
+    differentiated, and their results cover `Problem.windows`. An operator with an attribute
+    `buffers` reads those of the problem's buffers alone.
     """
 
     def vjp_u(
@@ -624,6 +691,27 @@ class AdjointOperator(Operator, Protocol):
         self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
     ) -> Evaluation:
         """Return the gradient of the same product with respect to the parameters."""
+
+    def vjp_forcing(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
+    ) -> Evaluation:
+        """Return the transposed derivative of `rhs` with respect to data, times w."""
+
+    def hess_forcing(
+        self,
+        u: jax.Array,
+        p: jax.Array,
+        t: jax.Array,
+        forcing: Forcing,
+        mu: jax.Array,
+        v: jax.Array,
+    ) -> Evaluation:
+        """Return the gradient of the sum that `hess_u` differentiates with respect to data."""
+
+    def ft_vjp_forcing(
+        self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing, w: jax.Array
+    ) -> Evaluation:
+        """Return the gradient of wᵀ `ft` with respect to data."""
 
 
 class StepLimitValue(Protocol):

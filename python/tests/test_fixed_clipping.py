@@ -8,13 +8,12 @@ and the clipped states are equal.
 import numpy as np
 import pytest
 
-from earthsci_integrator import Spans, UnsupportedError, replay, run
-from earthsci_integrator.adjoint.nodes import build_reverse
+from earthsci_integrator import Spans, replay, run
 from earthsci_integrator.host.tape import LeafRecord
 from earthsci_integrator.problem import Problem, StateLayout
 from earthsci_integrator.schedule import Control, Domain, ImexPartition, LinsolveSpec, StrangNode
 from earthsci_integrator.tableau import tableau, tableau_names
-from hand_built import context_of, leaf
+from hand_built import leaf
 from plain_run import spec_of
 from plain_schedule import HeldTerm, PlainSchedule, assert_same_run
 
@@ -93,9 +92,3 @@ def test_a_run_without_a_history_clips_too():
     result = run(spec)
     np.testing.assert_allclose(result.final_state, kept.final_state, rtol=1e-14)
     assert (result.tape, result.rhs_calls) == (None, kept.rhs_calls)
-
-
-def test_the_adjoint_is_refused():
-    node = clipping_leaf("Heun")
-    with pytest.raises(UnsupportedError, match="adjoint of clipping to the domain at a fixed step"):
-        build_reverse(node, context_of(problem(), node), False)

@@ -1,17 +1,16 @@
 """The `solve` node, which brings algebraic unknowns to a root (spec/methods.md §15)."""
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 from jax import lax
 
-from ..kernels.algebraic import (
-    ActiveSet,
-)
-from ..schedule import (
-    SolveNode,
-)
+from ..kernels.algebraic import ActiveSet
+from ..kernels.newton import Stage
+from ..schedule import ScaleParameter, SolveNode
 from .bindings import as_index, bind_parameters
-from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs
+from .carry import Carry, Interval, Local, NodeFunction, SegmentInputs, with_kept_state
 from .context import BuildContext
 from .records import RecoveryRecords, SolutionRecords, append_recovery, append_solution
 from .solve_attempts import Invocation
@@ -36,12 +35,42 @@ def describe_invalid(status: Status, context: BuildContext) -> str:
     return ""
 
 
+def recovery_scaling(
+    node: SolveNode, context: BuildContext
+) -> Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
+    """Return what gives, for the parameters of an invocation and the number of recovery actions
+    that it took, the parameters that its last attempt solved with and the factor of each."""
+    names = context.problem.param_names
+    actions: list[ScaleParameter | None] = []
+    for action in node.method.recover:
+        actions += [action] * action.max if isinstance(action, ScaleParameter) else [None]
+
+    def scaled(p: jax.Array, taken: jax.Array) -> tuple[jax.Array, jax.Array]:
+        factors = jnp.ones_like(p)
+        for number, action in enumerate(actions):
+            if action is not None:
+                position = names.index(action.name)
+                by = jnp.where(number < taken, action.by, 1.0)
+                p, factors = p.at[position].multiply(by), factors.at[position].multiply(by)
+        return p, factors
+
+    return scaled
+
+
+def active_sets(packed: jax.Array, size: int) -> tuple[jax.Array, jax.Array]:
+    """Return which unknowns are at their lower and at their upper bound, as bool, from
+    `SolutionTable.active`."""
+    lower, upper = jnp.unpackbits(packed, axis=-1, count=size).astype(bool)
+    return lower, upper
+
+
 def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     """Return the function of a `solve` node.
 
     The unknowns, and the states of a `relax` method's `last_pass`, are assigned when an
     attempt converged. Otherwise nothing is, and the node ends the run. In a replay it takes
-    its solution from the tape.
+    its solution from the tape. `RunOptions.correct_stages` then gets the equations of that
+    solution, with the unknowns that the tape has at a bound held there.
     """
     invocation = context.kept_solves.get(node.id) or Invocation.of(node, context)
     unknowns = as_index(context.positions(node))
@@ -49,6 +78,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     bind = bind_parameters(node, context)
     number, node_number = context.solve_numbers[node.id], context.node_numbers[node.id]
     cursor = context.solve_cursors + number, 0
+    kept, scaling = context.map_numbers.get(node.id), recovery_scaling(node, context)
 
     def assigned(carry: Carry, usable: jax.Array, z: jax.Array, last_pass: jax.Array) -> Carry:
         u = carry.u
@@ -57,7 +87,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
         return carry._replace(u=u)
 
     def recorded(carry: Carry, row: SolutionRecords) -> Carry:
-        if not context.options.history:
+        if not context.options.history or context.for_adjoint:
             return carry
         return carry._replace(records=append_solution(carry.records, number, row))
 
@@ -66,9 +96,20 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     ) -> tuple[Carry, Local]:
         given = jax.tree.map(lambda x: x[carry.cursors[cursor]], inputs.solutions[number])
         carry = carry._replace(cursors=carry.cursors.at[cursor].add(1))
-        carry = assigned(carry, carry.status.code == ReturnCode.Success, given.z, given.last_pass)
-        none = jnp.zeros(given.z.size, bool)
-        row = _solution(given.z, 0, 0, ActiveSet(none, none, none), given.last_pass)
+        z = given.z
+        if (correct := context.options.correct_stages) is not None:
+            p, _ = scaling(bind(carry.p, local, interval, interval.dt), given.actions)
+            f = invocation.on_active_set(
+                carry.u, p, interval.t0, inputs.buffers, *active_sets(given.active, z.size)
+            )
+            # The equations 0 = f(z), written as those of a stage.
+            one, nothing = jnp.float64(1.0), jnp.zeros(z.size)
+            z = correct(f, None, Stage(nothing, 1.0, interval.t0, one, one, jnp.zeros_like), z)
+        if kept is not None:
+            carry = with_kept_state(carry, kept, context)
+        carry = assigned(carry, carry.status.code == ReturnCode.Success, z, given.last_pass)
+        none = jnp.zeros(z.size, bool)
+        row = _solution(z, 0, 0, ActiveSet(none, none, none), given.last_pass)
         return recorded(carry, row), local
 
     def advance(

@@ -26,11 +26,19 @@ from ..schedule import (
     SplitExplicitNode,
     StepOptions,
     SubcycleNode,
+    matches,
     walk,
 )
-from .documents import BoundDocument, CompiledDocument, compile_document, is_local_to
+from .documents import (
+    BoundDocument,
+    CompiledDocument,
+    array_parameters,
+    compile_document,
+    is_local_to,
+)
 from .interface import (
     AlgebraicEquations,
+    DataWindow,
     DocumentFault,
     Forcing,
     HandedObserveds,
@@ -47,9 +55,15 @@ from .planned import (
 )
 from .planned_products import (
     DOCUMENT_KINDS,
+    OF_BOUNDS,
+    OF_DATA,
     OF_PARAMETERS,
+    DifferentiatedObserveds,
     DifferentiatedOperator,
+    PlannedInitialState,
+    ProductDocument,
     bind_product,
+    box_of,
     component_of,
     product_inputs,
 )
@@ -69,6 +83,9 @@ if TYPE_CHECKING:
     from ..plan import PlanFiles
 
 _KEPT_DOCUMENT = "derived/kept.esm"
+_INITIAL = "derived/initial-condition.{}.esm"
+_INITIAL_DOCUMENTS = tuple(_INITIAL.format(kind) for kind in ("rhs", "vjp", "vjp_forcing"))
+"""The equations of the initial state, and the products of their derivatives."""
 
 _VALUES = "FrozenEval"
 """The component of a document whose states' derivatives are the values of observeds."""
@@ -160,6 +177,8 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     map_names = scheduled_maps(files.config.schedule)
     limit_names = scheduled_limits(files.config)
     paths = [*files.documents]
+    wanted = files.config.adjoint.wrt if files.config.adjoint is not None else ()
+    field_names = _fields(files, wanted)
     data_names = tuple(sorted(files.raw.get("forcing", {})))
     kept_names = tuple(files.raw.get("kept", ()))
     handing = _handing(files)
@@ -170,7 +189,8 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     def compiled(path: str) -> CompiledDocument:
         if path not in files.documents:
             raise ConfigError(f"the plan has no document {path}")
-        return compile_document(path, files.documents[path].content, files.tspan, at_start)
+        content = files.documents[path].content
+        return compile_document(path, content, files.tspan, at_start, field_names)
 
     kinds = {
         name: "residual" if files.raw["operators"][name]["kind"] == "algebraic" else "rhs"
@@ -187,6 +207,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
     switching = {node: compiled(_path(files, node, "switching")) for node in located}
     kept_document = compiled(_KEPT_DOCUMENT) if kept_names else None
     handed_documents = [compiled(entry["document"]) for entry in handing]
+    initial_documents = [compiled(path) for path in _INITIAL_DOCUMENTS if path in files.documents]
     first = right_hand_sides[names[0]]
     shapes = _model_shapes(files, names[0], first)
     layout = StateLayout(
@@ -209,7 +230,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         raise ConfigError(f"{initial.path} and {first.path} declare different states")
     u0 = np.concatenate([initial.start[variable.name] for variable in layout.variables])
     others = [kept_document] if kept_document is not None else []
-    parameters = _parameters(
+    parameters, fields = _parameters(
         [
             *right_hand_sides.values(),
             *maps.values(),
@@ -217,8 +238,10 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             *switching.values(),
             *others,
             *handed_documents,
+            *initial_documents,
         ]
     )
+    windows = _windows(files, wanted, data_names, [*right_hand_sides.values(), *initial_documents])
     for name, document in right_hand_sides.items():
         if _model_shapes(files, name, document) != shapes:
             raise ConfigError(f"{document.path} and {first.path} declare different states")
@@ -228,6 +251,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                     f"{document.path} and {first.path} give {state!r} different initial values"
                 )
 
+    by_parameters = any(wrt.startswith(("params:", "fields:")) for wrt in wanted)
     fixed: dict[str, float] = {}
     in_use: dict[int, BoundDocument] = {}
 
@@ -255,7 +279,14 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                     f"{_KEPT_DOCUMENT} computes {kept_sizes[slot.name]} elements of it"
                 )
         in_use[number] = BoundDocument.bind(
-            document, number, layout, parameters, data_names + kept_names, observeds, component
+            document,
+            number,
+            layout,
+            parameters,
+            data_names + kept_names,
+            observeds,
+            component,
+            fields,
         )
         return in_use[number]
 
@@ -320,27 +351,14 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         }
         observeds = _observeds(files.raw["operators"][name])
 
-        def rewritten(
-            path: str, content: Mapping[str, Any], added: Sequence[str], component: str | None
-        ) -> BoundDocument:
-            document = compile_document(path, json.dumps(content).encode(), files.tspan, at_start)
-            paths.append(f"{path} (with switching surfaces)")
-            listed = [*observeds, *added]
-            return bound_as(path, document, len(paths) - 1, listed, component)
-
         shifted = {}
         for document in documents:
             if document is None:
                 continue
-            path, component = document.path, "JacobianEval"
-            content = with_shifts(json.loads(files.documents[path].content), sites, own)
-            if content is None:
-                continue
-            is_rhs = document is documents[0]
-            made = rewritten(path, content, [*shifts], None if is_rhs else component)
-            if not is_rhs and made.blocks != document.blocks:
-                raise ConfigError(f"{path} has other fields with its comparisons shifted")
-            shifted[path] = made
+            component = None if document is documents[0] else "JacobianEval"
+            made = held_on_a_side(name, document, observeds, component)
+            if made is not None:
+                shifted[document.path] = made
         path = _path(files, name, "rhs")
         content = json.loads(files.documents[path].content)
         grid = [sites.sites[i] for i in own if not sites_of[name][i]]
@@ -364,11 +382,44 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 sites_per_cell=len(grid),
                 buffers=frozenset(read_by_sites(content, sites, own, data_names)),
             ),
-            functions=rewritten(path, switching_document(content, sites, own), (), COMPONENT),
+            functions=rewritten(
+                path, switching_document(content, sites, own), observeds, COMPONENT
+            ),
             outputs=tuple(map(function_name, own)),
             shifted=shifted,
             shifts=shifts,
         )
+
+    def rewritten(
+        path: str, content: Mapping[str, Any], given: Sequence[str], component: str | None
+    ) -> BoundDocument:
+        document = compile_document(
+            path, json.dumps(content).encode(), files.tspan, at_start, field_names
+        )
+        paths.append(f"{path} (with switching surfaces)")
+        return bound_as(path, document, len(paths) - 1, given, component)
+
+    def held_on_a_side(
+        name: str,
+        document: BoundDocument,
+        given: Sequence[str],
+        component: str | None,
+        *,
+        reductions: bool = False,
+    ) -> BoundDocument | None:
+        """Return a document of an operator with its comparisons shifted, if it has any.
+
+        `given` are the observeds that it takes, and `component` is as in `bound`.
+        """
+        path, own = document.path, sorted(sites_of[name])
+        content = json.loads(files.documents[path].content)
+        content = with_shifts(content, sites, own, reductions=reductions)
+        if content is None:
+            return None
+        made = rewritten(path, content, [*given, *map(shift_name, own)], component)
+        if component is not None and made.blocks != document.blocks:
+            raise ConfigError(f"{path} has other fields with its comparisons shifted")
+        return made
 
     def explain_surface(slot: int) -> str:
         number = bisect_right(first_slots, slot) - 1
@@ -399,16 +450,39 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 else None
             ),
         )
-        # The adjoint of a `solve` node is not implemented, but that of a `coupled` one is.
-        if files.config.adjoint is None or name not in with_adjoint:
-            return made
-        return differentiated(made)
+        return made if files.config.adjoint is None else differentiated(made)
+
+    def product_document(entry: Mapping[str, Any], product: str, path: str) -> ProductDocument:
+        kind = DOCUMENT_KINDS[product]
+        given = (*_observeds(entry), *product_inputs(entry, kind))
+        document = bound(path, given, component_of(kind))
+        places = {name: (place, 1) for place, name in enumerate(parameters)}
+        places |= {name: (start, prod(shape)) for name, (start, shape) in fields.items()}
+        return bind_product(entry, product, document, layout, places, windows)
+
+    def initial_state() -> PlannedInitialState | None:
+        """Return the equations of the initial state, if the plan has products of them."""
+        if (entry := files.raw.get("initial_condition")) is None or not (by_parameters or windows):
+            return None
+        products = {
+            product: product_document(entry, product, _INITIAL.format(kind))
+            for product, kind, needed in (
+                ("vjp_p", "vjp", by_parameters),
+                ("vjp_forcing", "vjp_forcing", bool(windows)),
+            )
+            if kind in entry and needed
+        }
+        return PlannedInitialState(
+            model=layout,
+            document=bound(_INITIAL.format("rhs")),
+            by_parameters=products.get("vjp_p"),
+            by_data=products.get("vjp_forcing"),
+            differentiated=frozenset(name for kind in entry for name in entry[kind]["vjp"]),
+        )
 
     def differentiated(operator: PlannedOperator) -> DifferentiatedOperator:
         """Return an operator with the products of its derivatives that the plan has."""
         name, entry, whole = operator.name, operator.entry, operator.jacobian
-        assert files.config.adjoint is not None
-        by_parameters = any(wrt != "u0" for wrt in files.config.adjoint.wrt)
         if _find(files, name, DOCUMENT_KINDS["vjp_u"]) is not None:
             whole = None
         elif whole is None or operator.own_columns_only:
@@ -416,15 +490,34 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         products = {}
         for product, kind in DOCUMENT_KINDS.items():
             path = _find(files, name, kind)
+            if product == OF_BOUNDS:
+                continue
             if (path is None) != (kind not in entry):
                 has, lacks = ("entry", "document") if path is None else ("document", "entry")
                 raise ConfigError(f"operator {name!r} has the {has} {kind!r} without its {lacks}")
-            if path is None or (product in OF_PARAMETERS and not by_parameters):
+            if path is None:
                 continue
-            given = (*_observeds(entry), *product_inputs(entry, kind))
-            document = bound(path, given, component_of(kind))
-            products[product] = bind_product(entry, product, document, layout, tuple(parameters))
-        return DifferentiatedOperator.of(operator, tuple(parameters), whole, products)
+            if product in OF_PARAMETERS and not by_parameters:
+                continue
+            if product in OF_DATA and not windows:
+                continue
+            products[product] = product_document(entry, product, path)
+        if operator.switches is not None:
+            switches, shifted = operator.switches, {}
+            if whole is not None and whole.path not in switches.shifted:
+                shifted[whole.path] = held_on_a_side(name, whole, _observeds(entry), "JacobianEval")
+            for product, made in products.items():
+                kind = DOCUMENT_KINDS[product]
+                given = (*_observeds(entry), *product_inputs(entry, kind))
+                shifted[made.document.path] = held_on_a_side(
+                    name, made.document, given, component_of(kind), reductions=True
+                )
+            added = {path: document for path, document in shifted.items() if document}
+            operator = replace(
+                operator, switches=replace(switches, shifted={**switches.shifted, **added})
+            )
+        scalars = tuple(parameters)[: len(parameters) - sum(prod(s) for _, s in fields.values())]
+        return DifferentiatedOperator.of(operator, (*scalars, *fields), whole, products)
 
     def frozen_operator(name: str, observeds: Sequence[str]) -> PlannedOperator | None:
         """Return the residual whose Jacobian holds the observeds that a method freezes."""
@@ -453,6 +546,10 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
                 frozen=frozen_operator(name, listed),
                 unknowns=tuple(state.name for state in operators[name].written) if both else (),
             )
+            if (of_bounds := _find(files, name, DOCUMENT_KINDS[OF_BOUNDS])) is not None:
+                product = product_document(entry, OF_BOUNDS, of_bounds)
+                names = {each: f"{_VALUES}.frozen_{i}" for i, each in enumerate(listed, 1)}
+                observeds = DifferentiatedObserveds.of(observeds, product, names)
         if held := entry.get("invariant", ()):
             invariant = sampler(_path(files, name, "invariant"), held)
         limits = {
@@ -463,7 +560,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         named = {source for pair in limits.values() for source in pair}
         named.update(source for node in solves for source in node.method.scale.values())
         arrays = {source for source in named if isinstance(source, str)}
-        arrays -= {*parameters, *listed}
+        arrays -= {*parameters, *listed, *fields}
         # The document has a default for a data-fed parameter too, which is not its value.
         if fed := sorted(arrays & {*data_names, *kept_names}):
             raise UnsupportedError(
@@ -538,9 +635,6 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             limit_readers=readers("limit", limit_names),
         )
 
-    with_adjoint = {
-        name for name, node in _uses(files.config.schedule) if not isinstance(node, SolveNode)
-    }
     operators = {name: operator(name) for name in names}
     algebraic = {name: algebraic_equations(name) for name in names if kinds[name] == "residual"}
     planned_maps = {name: planned_map(name) for name in map_names}
@@ -566,7 +660,10 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         },
         documents=tuple(paths),
         fixed_parameters=fixed,
-        initial_parameters=initial.initial_names & parameters.keys(),
+        fields=fields,
+        initial_parameters=initial.initial_names & {*parameters, *fields, *data_names},
+        initial_state=initial_state(),
+        windows=windows,
         forcing=tuple(_as_read(data[name], in_use.values()) for name in data_names),
         kept=kept,
         handed=handed,
@@ -758,15 +855,92 @@ def _check_limit_reader(
             )
 
 
-def _parameters(documents: Iterable[CompiledDocument]) -> dict[str, float]:
-    """Return the parameters of all documents, in code-point order of their names."""
+def _parameters(
+    documents: Iterable[CompiledDocument],
+) -> tuple[dict[str, float], dict[str, tuple[int, tuple[int, ...]]]]:
+    """Return the parameters of all documents, and the place and the shape of each field.
+
+    The scalar ones come first, in code-point order of their names, and then the elements of
+    each field, which are named by their number.
+    """
     values: dict[str, float] = {}
+    arrays: dict[str, np.ndarray] = {}
+    shapes: dict[str, tuple[int, ...]] = {}
     for document in documents:
         for name, value in document.defaults.items():
             if value is None:
                 raise ConfigError(f"{document.path} gives the parameter {name!r} no value")
             values.setdefault(name, value)
-    return {name: values[name] for name in sorted(values)}
+        slots = {slot.name: tuple(slot.shape) for slot in document.program.forcing_slots}
+        for name, array in document.fields.items():
+            if not np.array_equal(arrays.setdefault(name, array), array, equal_nan=True):
+                raise ConfigError(f"{document.path} gives {name!r} other values than the others")
+            shapes[name] = slots[name]
+    ordered = {name: values[name] for name in sorted(values)}
+    fields = {}
+    for name in sorted(arrays):
+        fields[name] = len(ordered), shapes[name]
+        ordered |= {f"{name}[{i}]": value for i, value in enumerate(arrays[name].tolist(), 1)}
+    return ordered, fields
+
+
+def _matches(wanted: Sequence[str], kind: str, name: str) -> bool:
+    """Return whether an entry `kind:pattern` of `adjoint.wrt` matches a name."""
+    patterns = [entry.removeprefix(f"{kind}:") for entry in wanted if entry.startswith(f"{kind}:")]
+    return any(matches(pattern, name) for pattern in patterns)
+
+
+def _fields(files: "PlanFiles", wanted: Sequence[str]) -> frozenset[str]:
+    """Return the array parameters that the gradient of a run is with respect to."""
+    if not any(entry.startswith("fields:") for entry in wanted):
+        return frozenset()
+    contents = [json.loads(document.content) for document in files.documents.values()]
+    names = {name for content in contents for name in array_parameters(content)}
+    return frozenset(name for name in names if _matches(wanted, "fields", name))
+
+
+def _windows(
+    files: "PlanFiles",
+    wanted: Sequence[str],
+    data_names: Sequence[str],
+    documents: Sequence[CompiledDocument],
+) -> tuple[DataWindow, ...]:
+    """Return what the operators and the initial state have derivatives by of the data that the
+    gradient of a run is with respect to. `documents` are those of their equations."""
+    shapes = {
+        slot.name: tuple(slot.shape)
+        for document in documents
+        for slot in document.program.forcing_slots
+    }
+    declared = {
+        f"{component}.{name}": variable
+        for document in documents
+        for component, model in json.loads(files.documents[document.path].content)["models"].items()
+        for name, variable in model["variables"].items()
+    }
+    entries = [*files.raw["operators"].values(), files.raw.get("initial_condition", {})]
+    products = [entry["vjp_forcing"] for entry in entries if "vjp_forcing" in entry]
+    windows = []
+    for buffer, name in enumerate(data_names):
+        if name not in shapes or not _matches(wanted, "forcing", name):
+            continue
+        rank = len(shapes[name])
+        boxes = [box_of(product, name) for product in products if name in product["vjp"]]
+        first = np.min([offset for offset, _ in boxes] or [(0,) * rank], axis=0)
+        last = np.max([np.add(*box) for box in boxes] or [np.zeros(rank, dtype=int)], axis=0)
+        if np.any(last > shapes[name]):
+            raise ConfigError(f"the plan has derivatives outside the shape of {name!r}")
+        windows.append(
+            DataWindow(
+                name=name,
+                buffer=buffer,
+                declared=shapes[name],
+                offset=tuple(first.tolist()),
+                shape=tuple((last - first).tolist()),
+                axes=tuple(map(str, declared[name]["shape"])),
+            )
+        )
+    return tuple(windows)
 
 
 def _advanced_with(operator: str, files: "PlanFiles") -> frozenset[str]:

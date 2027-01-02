@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from earthsci_integrator import Capacities, UnsupportedError, gradient, replay, run
+from earthsci_integrator import Capacities, UnsupportedError, replay, run
 from earthsci_integrator.host.replay import Spans
 from earthsci_integrator.host.tape import LeafRecord
 from earthsci_integrator.operators.sites import discover, independent_cells
@@ -24,11 +24,9 @@ from earthsci_integrator.program.context import build_context
 from earthsci_integrator.program.forcing import ForcingEpochs
 from earthsci_integrator.program.method import Equations
 from earthsci_integrator.schedule import (
-    Adjoint,
     Control,
     Domain,
     FrozenOperator,
-    Functional,
     SequenceNode,
 )
 from hand_built import failing, leaf
@@ -502,15 +500,6 @@ def test_surfaces_inside_a_composite_node():
         run(replace(spec, problem=problem, config=replace(spec.config, schedule=both))),
     )
     np.testing.assert_allclose(pair.final_state, alone.final_state, rtol=1e-13)
-
-
-def test_the_adjoint_is_refused():
-    spec = crossing()
-    functional = Functional(reduction="sum", variable="x0", over="final")
-    adjoint = Adjoint(functional=functional, wrt=("u0",))
-    with pytest.raises(UnsupportedError, match="adjoint of a leaf that locates") as error:
-        gradient(replace(spec, config=replace(spec.config, adjoint=adjoint)))
-    assert error.value.node == "root"
 
 
 def test_only_aligned_array_reads_prove_independence():

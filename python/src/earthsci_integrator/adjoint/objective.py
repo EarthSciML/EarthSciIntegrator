@@ -1,14 +1,16 @@
 """What an adjoint run differentiates, and with respect to what."""
 
-import re
+from dataclasses import dataclass
+from math import prod
 
 import numpy as np
 
-from ..errors import ConfigError, RunError, UnsupportedError
+from ..errors import ConfigError, RunError
 from ..host.results import ForwardRun
-from ..problem import Problem, RunSpec
+from ..operators.interface import DataWindow
+from ..problem import RunSpec
 from ..program.integrands import Integrand
-from ..schedule import Adjoint
+from ..schedule import Adjoint, MapNode, SolveNode, StepOptions, matches, walk
 
 
 def adjoint_of(spec: RunSpec) -> Adjoint:
@@ -21,35 +23,69 @@ def adjoint_of(spec: RunSpec) -> Adjoint:
     return spec.config.adjoint
 
 
-def differentiated(adjoint: Adjoint, problem: Problem) -> tuple[bool, np.ndarray]:
-    """Return whether `wrt` asks for the initial state, and which parameters it asks for.
+@dataclass(frozen=True)
+class Asked:
+    """What `adjoint.wrt` asks for."""
 
-    `params:numeric` is every parameter, and in `params:<pattern>` a `*` stands for any
-    characters (spec/run-config.md §7.2).
+    state: bool
+    """The initial state."""
+    parameters: np.ndarray
+    """bool: for each parameter of the run."""
+    windows: tuple[DataWindow, ...]
+    """Those of the problem's data."""
+
+
+def differentiated(spec: RunSpec) -> Asked:
+    """Return what `wrt` asks for.
+
+    `params:numeric` is every scalar parameter, and in a pattern a `*` stands for any characters
+    (spec/run-config.md §7.2). Neither asks for a parameter that `bind_dt` sets, and its name
+    alone is refused, because it is a constant of the tape (spec/adjoint.md §5.8).
     """
-    state, chosen = False, np.zeros(len(problem.param_names), bool)
-    for entry in adjoint.wrt:
+    problem = spec.problem
+    names = problem.param_names
+    bound = {
+        name
+        for node in walk(spec.config.schedule)
+        if isinstance(node, StepOptions | MapNode | SolveNode)
+        for name in node.bind_dt
+    }
+    of_fields = np.zeros(len(names), bool)
+    for start, shape in problem.fields.values():
+        of_fields[start : start + prod(shape)] = True
+    free = np.array([name not in bound for name in names], bool)
+    state, chosen, windows = False, np.zeros(len(names), bool), set()
+    for entry in adjoint_of(spec).wrt:
         kind, _, pattern = entry.partition(":")
         if entry == "u0":
             state = True
         elif kind == "fields":
-            raise UnsupportedError(
-                f"the adjoint with respect to {entry!r}, whose elements a run does not hold as "
-                "parameters"
-            )
+            found = [place for name, place in problem.fields.items() if matches(pattern, name)]
+            if not found:
+                raise ConfigError(
+                    f"adjoint.wrt: {entry!r} matches no array parameter that the operators read"
+                )
+            for start, shape in found:
+                chosen[start : start + prod(shape)] = True
         elif kind == "forcing":
-            raise UnsupportedError(
-                f"the adjoint with respect to {entry!r}, which are not derivatives that "
-                "this runtime computes"
-            )
+            data = [window for window in problem.windows if matches(pattern, window.name)]
+            if not data:
+                raise ConfigError(
+                    f"adjoint.wrt: {entry!r} matches no data-fed parameter that the operators read"
+                )
+            windows.update(data)
         else:
             glob = "*" if pattern == "numeric" else pattern
-            expression = ".*".join(map(re.escape, glob.split("*")))
-            named = [re.fullmatch(expression, name, re.S) for name in problem.param_names]
-            if not any(named):
+            named = np.array([matches(glob, name) for name in names], bool) & ~of_fields
+            if "*" not in glob and np.any(named & ~free):
+                raise ConfigError(
+                    f"adjoint.wrt: {entry!r} names a parameter that bind_dt sets, which is a "
+                    "constant of the tape (spec/adjoint.md §5.8)"
+                )
+            if not np.any(named & free):
                 raise ConfigError(f"adjoint.wrt: {entry!r} matches no parameter")
-            chosen |= np.array([match is not None for match in named])
-    return state, chosen
+            chosen |= named & free
+    return Asked(state, chosen, tuple(each for each in problem.windows if each in windows))
 
 
 def functional_value(spec: RunSpec, run: ForwardRun) -> float:

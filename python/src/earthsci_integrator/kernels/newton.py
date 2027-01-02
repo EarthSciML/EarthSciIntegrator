@@ -58,9 +58,10 @@ class Stage(NamedTuple):
     """Returns its argument with zeros in the rows of algebraic equations."""
 
 
-type StageCorrection = Callable[[RightHandSide, Linearized, Stage, jax.Array], jax.Array]
+type StageCorrection = Callable[[RightHandSide, Linearized | None, Stage, jax.Array], jax.Array]
 """Return the corrected stage increment given the right-hand side, its linearization,
-the stage and the last iterate. Gradient checks differentiate the exact stage solution."""
+the stage and the last iterate. The linearization is `None` for the equations 0 = f of a
+`solve` node on its active set. Gradient checks differentiate the exact stage solution."""
 
 
 class NewtonResult(NamedTuple):

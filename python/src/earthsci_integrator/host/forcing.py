@@ -150,6 +150,11 @@ class DeviceForcing:
         self._reader = None
         self._reads.clear()
 
+    def forget(self) -> None:
+        """Give up every value, so that the next call reads what it needs from the source."""
+        self.close()
+        self._on_device.clear()
+
     def _epoch(self, t: float) -> int:
         return int(np.searchsorted(self._starts, t, side="right")) - 1
 

@@ -71,7 +71,7 @@ from .records import STEPS, Records, StepRecords, append_clip, append_step, writ
 from .status import ReturnCode, Status, first_document_fault, first_fault
 from .step_counts import FixedStepCalls, counted_by_host
 from .step_start import Lasting, StepConstants, StepStart, held_observeds
-from .switching import Hindrance, Located, Switching, Watch, Watcher
+from .switching import Hindrance, KeptInMode, Located, Switching, Watch, Watcher
 
 _MOST_ATTEMPTS = 1_000_000
 """The step attempts an invocation may make when `control.maxiters` does not say
@@ -204,7 +204,7 @@ class LeafSystem:
         if self.integrand is None:
             return carry.integrals
         rest = self.integrand.outside(self.positions)(carry.u)
-        if part is None:
+        if part is None or carry.paused is None:
             return carry.integrals + (own + rest * (interval.t1 - interval.t0))
         after = carry.integrals + (own + rest * interval.dt)
         return jnp.where(part.ends, after, carry.integrals)
@@ -258,9 +258,9 @@ def _watch(
     begin: Callable[[], tuple[Watch, Hindrance]],
 ) -> tuple[Watch, Hindrance]:
     """Return a leaf's mode and monitors when an invocation begins, or goes on in a part."""
-    if part is None or carry.paused is None:
+    kept = carry.watch if carry.paused is None else carry.paused.watch
+    if part is None or kept is None:
         return begin()
-    kept = carry.paused.watch
     return lax.cond(part.keeps_mode, lambda: (kept, Hindrance.none()), begin)
 
 
@@ -514,7 +514,8 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
                 )
             if records.kept is not None:
                 assert table_number is not None  # every leaf of a replay has a table
-                kept = records.kept.with_step(table_number, row, made.kept)
+                own = made.kept if watch is None else KeptInMode(made.kept, watch.mode.side)
+                kept = records.kept.with_step(table_number, row, own)
                 records = records._replace(kept=kept)
             if watcher is not None:
                 assert watch is not None and constants is not None
@@ -601,6 +602,7 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
             invocations=invocations,
             records=end.records,
             status=status,
+            watch=None if carry.watch is None else end.watch,
             paused=_paused(
                 carry,
                 part,

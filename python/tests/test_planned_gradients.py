@@ -16,7 +16,6 @@ from differentiated_plans import (
     ALL,
     CONFORMANCE,
     CONTROL,
-    FIXTURES,
     GLOBAL,
     STRUCTURED,
     Pair,
@@ -33,7 +32,6 @@ from earthsci_integrator.conformance.adjoint_checks import (
 )
 from earthsci_integrator.host.replay import clock_of_run
 from earthsci_integrator.operators.documents import BoundDocument, _initial_names
-from earthsci_integrator.problem import DataOptions
 from plain_adjoint import differs
 from planner import needs_compiler, needs_planner
 
@@ -214,7 +212,7 @@ def recorded_programs(monkeypatch, plan):
     forward = run(spec)
     monkeypatch.setattr(sweep, "compile_segment", recording)
     monkeypatch.setattr(BoundDocument, "__call__", tracing)
-    made = reverse.run(clock_of_run(spec, forward.tape), forward.checkpoints)
+    made, _ = reverse.run(clock_of_run(spec, forward.tape), forward.checkpoints)
     assert reverse.compilations == len(texts) == 2
     return made, texts, len(traced), len(reverse.spans)
 
@@ -376,7 +374,8 @@ def test_initial_parameter_through_pointwise_observeds():
     assert "M.c" in _initial_names({"models": {"M": {"equations": equations}}})
 
 
-def test_nested_initial_parameter_gradient_is_refused(tmp_path):
+def test_nested_initial_parameter(tmp_path):
+    """The initial state is k, and u' = -k u + sin(omega t)."""
     model = json.loads((CONFORMANCE / "toys/forced_decay.esm").read_text())
     decay = model["models"]["Decay"]
     decay["equations"].append({"lhs": {"op": "ic", "args": ["u"]}, "rhs": "k"})
@@ -389,30 +388,20 @@ def test_nested_initial_parameter_gradient_is_refused(tmp_path):
     config["model"] = str(path)
     config["operators"]["decay"]["select"]["components"] = "Parent"
     plan = load_plan(make_plan(tmp_path, config), adjoint=wanted)
-    with pytest.raises(
-        UnsupportedError, match=r"'Parent\.Decay\.k', which the initial state depends on"
-    ):
-        gradient(plan)
+    made = gradient(plan)
+    problem = plan.spec.problem
+    k, omega = (problem.p[problem.param_names.index(f"Parent.Decay.{x}")] for x in ("k", "omega"))
 
+    def end(k):
+        """Return the solution at t = 1, for a complex k."""
+        forced = k * np.sin(omega) - omega * np.cos(omega) + omega * np.exp(-k)
+        return k * np.exp(-k) + forced / (k**2 + omega**2)
 
-INITIAL = FIXTURES / "initial_condition"
-
-
-def test_a_parameter_that_the_initial_state_depends_on():
-    def loaded(*wrt):
-        wanted = adjoint("Decay.u", wrt=list(wrt))
-        data = DataOptions(model=INITIAL / "model.esm")
-        return load_plan(INITIAL / "auto.golden", data=data, adjoint=wanted)
-
-    plan = loaded("u0", "params:Decay.c")
-    assert plan.spec.problem.initial_parameters == {"Decay.c"}
-    with pytest.raises(UnsupportedError, match=r"'Decay\.c', which the initial state depends on"):
-        gradient(plan)
-    by_state = gradient(loaded("u0"))
-    assert by_state.p is None
-    # From a state that the caller gives, the parameter acts through the steps alone.
-    made = gradient(plan, u0=2 * plan.spec.problem.u0)
-    assert made.u0 is not None and np.isfinite(made.p).sum() == 1
+    # The tolerance is 100 times that of the steps.
+    own = made.p[problem.param_names.index("Parent.Decay.k")]
+    np.testing.assert_allclose(made.functional, end(k), rtol=1e-6)
+    np.testing.assert_allclose(own, end(k + 1e-30j).imag / 1e-30, rtol=1e-6)
+    assert dot_product_mismatch(plan.spec, made).whole_run <= 1e-12
 
 
 def with_schedule_of_checkpoints(directory, **schedule):
@@ -452,7 +441,7 @@ def test_a_map_of_a_plan_is_refused():
 
 
 @pytest.mark.parametrize("wrt", ["fields:Reaction.s", "forcing:Reaction.s"])
-def test_gridded_inputs_are_refused(wrt, tmp_path):
+def test_an_array_that_the_model_has_not(wrt, tmp_path):
     directory = oscillator_plan(tmp_path, adjoint("Oscillator.y"))
-    with pytest.raises(UnsupportedError, match=f"with respect to '{wrt}'"):
+    with pytest.raises(ConfigError, match=f"'{wrt}' matches no (array|data-fed) parameter"):
         gradient(load_plan(directory, adjoint=adjoint("Oscillator.y", wrt=[*ALL, wrt])))

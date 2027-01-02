@@ -104,7 +104,7 @@ class BuildContext:
     kept_solves: Mapping[str, "Invocation"] = field(default_factory=dict)
     """The solves that keep Jacobians in the enclosing subcycle, by node id."""
     map_numbers: Mapping[str, int] = field(default_factory=dict)
-    """`map` nodes, and `coupled` nodes with algebraic unknowns, in a replay for an adjoint only.
+    """`map` and `solve` nodes, and `coupled` nodes with algebraic unknowns, in a replay for an adjoint only.
     It keeps a model state for each of their invocations, which their cursors count. These
     follow those of the tables."""
 
@@ -328,7 +328,7 @@ def build_context(
             for node in nodes
             if for_adjoint
             and (
-                isinstance(node, MapNode)
+                isinstance(node, MapNode | SolveNode)
                 or (isinstance(node, CoupledNode) and node.initialization is not None)
             )
         ),

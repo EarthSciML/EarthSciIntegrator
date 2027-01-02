@@ -158,6 +158,11 @@ class Stepper:
         self._segment = build_program(context)
         self._program: Program | None = None
 
+    def forget_data(self) -> None:
+        """Have the next run read its data anew."""
+        if self._program is not None:
+            self._program.forget_data()
+
     def work(self, first: int, last: int) -> Counts:
         """Return the work counted by the host for macro steps first through last - 1."""
         clock, context = self.clock, self.context
@@ -364,6 +369,7 @@ class Program:
         self._kept_values: Forcing = ()
         self._kept_for: bytes | None = None
         self._compiled: SegmentProgram | None = None
+        self.forget_data = self._forcing.forget
         capacities = context.options.capacities
         total = clock.macro.count
         # The run has fewer macro steps than parts if the host acts inside some of them.
@@ -762,7 +768,9 @@ def describe_failure(status: Status, context: BuildContext) -> Failure:
     if status.code == ReturnCode.Unsupported:
         obstacle, first, second, _ = status.details.tolist()
         explain = context.problem.explain_surface or "number {}".format
-        what = describe_obstacle(Obstacle(obstacle), first, second, explain)
+        what = describe_obstacle(
+            Obstacle(obstacle), first, second, explain, for_adjoint=context.for_adjoint
+        )
         raise UnsupportedError(f"{what}, met at t = {float(status.node_t)}", node)
     macro_step, time = int(status.macro_index), float(status.node_t)
     unit = int(status.unit) if status.unit >= 0 else None

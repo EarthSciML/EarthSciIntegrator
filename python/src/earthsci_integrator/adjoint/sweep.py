@@ -6,7 +6,7 @@ once. A span is as long as the memory for what is kept allows, so no buffer can 
 """
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Container, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Any, NamedTuple
@@ -22,8 +22,9 @@ from ..host.checkpoints import Checkpoints, boundary_now, carry_from, kept_bound
 from ..host.driver import describe_failure
 from ..host.forcing import DeviceForcing
 from ..host.results import Checkpoint
-from ..operators.interface import no_document_fault
-from ..parts import Parts
+from ..kernels.explicit import first_failed
+from ..operators.interface import InitialState, no_document_fault
+from ..parts import Parts, decisive_times
 from ..problem import RunSpec
 from ..program.carry import (
     Carry,
@@ -31,18 +32,20 @@ from ..program.carry import (
     SegmentInputs,
     SegmentProgram,
     initial_cursors,
-    make_interval,
     record_buffers,
 )
+from ..program.composite import build_root
 from ..program.context import BuildContext, build_context, visits_per_macro_step
 from ..program.integrands import Integrand
-from ..program.nodes import build_node
 from ..program.records import Kept
-from ..program.segment import build_segment, compile_segment
+from ..program.segment import build_segment, compile_segment, macro_interval
 from ..program.status import ReturnCode
+from ..program.switching import Switching, Watch
 from ..schedule import StepOptions, walk
-from .equations import Cotangents, Unsolved
-from .nodes import LeafStep, ReverseCarry, ReverseFunction, ReverseInputs, build_reverse
+from .carry import LeafStep, ReverseCarry, ReverseFunction, ReverseInputs
+from .data import DataGradient
+from .equations import Cotangents, Unsolved, Wanted
+from .nodes import build_reverse_root
 from .objective import adjoint_of
 from .steps import adjoint_method
 
@@ -70,7 +73,7 @@ def build_reverse_segment(
     def segment(carry: ReverseCarry, inputs: ReverseInputs) -> ReverseCarry:
         def macro_step(done: jax.Array, after: ReverseCarry) -> ReverseCarry:
             row = inputs.segment.macro_count - 1 - done
-            interval = make_interval(inputs.segment.macro_t0[row], inputs.segment.macro_t1[row])
+            interval = macro_interval(inputs.segment, row)
             if output_gradient is not None:
                 own = after.cotangents
                 more = inputs.outputs[row] * output_gradient
@@ -100,6 +103,8 @@ class Replayed(NamedTuple):
 
     span: Span
     start: Checkpoint
+    watch: Watch | None
+    """`Carry.watch` at its start, as arrays of the host."""
     carry: Carry
     """What the replay returned."""
     inputs: SegmentInputs
@@ -114,8 +119,8 @@ class SweepClock:
     boundaries: np.ndarray
     """int64: the sweep's number for each macro-step boundary of the run."""
     rows: MacroParts | None = None
-    """Which steps go on with the invocation of the one before, if the invocations of the leaf
-    that is the whole schedule begin with a solve."""
+    """Which steps go on with the invocation of the one before, and the length of that, if the
+    leaf that is the whole schedule reads either."""
 
     def parts(self, span: "Span", capacity: int) -> MacroParts | None:
         """Return `SegmentInputs.parts` for a span."""
@@ -159,18 +164,27 @@ def sweep_clock(clock: RunClock, context: BuildContext) -> SweepClock:
         changes=np.empty(0),
     )
     rows = None
-    if context.initializations:
+    binds_interval = {"node", "macro"} & {*context.config.schedule.bind_dt.values()}
+    if context.initializations or binds_interval or first_watch(context) is not None:
         as_array: Any = np.asarray
-        none = as_array(np.zeros(count, bool))
+        lengths = np.repeat(np.diff(clock.macro.bounds)[leaf.macro], leaf.steps)
+        continues = ~np.isin(np.arange(count), leaf.first_step)
         rows = MacroParts(
-            continues=as_array(~np.isin(np.arange(count), leaf.first_step)),
+            continues=as_array(continues),
             ends=as_array(np.ones(count, bool)),
-            macro_dt=as_array(np.diff(bounds)),
+            macro_dt=as_array(lengths),
             taken=as_array(np.zeros(count, np.int32)),
-            changes=none,
-            keeps_mode=none,
+            changes=as_array(np.zeros(count, bool)),
+            keeps_mode=as_array(continues & ~np.isin(bounds[:-1], decisive_times(context))),
         )
     return SweepClock(clock=own, boundaries=leaf.first_step, rows=rows)
+
+
+def first_watch(context: BuildContext) -> Watch | None:
+    """Return `Carry.watch` for the start of a sweep's replay."""
+    root = context.config.schedule
+    surfaces = Switching.of(root, context) if isinstance(root, StepOptions) else None
+    return None if surfaces is None else Watch.unset(surfaces)
 
 
 def plan_spans(
@@ -194,7 +208,7 @@ def plan_spans(
 class Sweep:
     """The replay and the reverse program of a run, compiled when they are first needed."""
 
-    def __init__(self, spec: RunSpec, wants_p: bool) -> None:
+    def __init__(self, spec: RunSpec, wanted: Wanted) -> None:
         """Build both programs. This raises `UnsupportedError` for what has no adjoint here."""
         # An operator reads both as data, so its derivatives would leave out what they depend on.
         if spec.problem.kept is not None:
@@ -202,9 +216,7 @@ class Sweep:
         if spec.problem.handed:
             node = spec.problem.handed[0].node
             raise UnsupportedError("the adjoint of a plan with handed-on observeds", node)
-        if spec.config.step.limits:
-            raise UnsupportedError("the adjoint of step.limits")
-        self._spec = spec
+        self._spec, self.wanted = spec, wanted
         self.context = context = build_context(spec, for_adjoint=True)
         functional = adjoint_of(spec).functional
         gradient = None
@@ -215,12 +227,11 @@ class Sweep:
         self.output_gradient = gradient
         """That of the functional with respect to the state at an output time, or `None` for one
         over time."""
-        self.reverse = build_reverse_segment(
-            build_reverse(spec.config.schedule, context, wants_p), gradient
-        )
-        self.replay = build_segment(build_node(spec.config.schedule, context))
+        self.reverse = build_reverse_segment(build_reverse_root(context, wanted), gradient)
+        self.replay = build_segment(build_root(context))
+        self._first_watch = first_watch(context)
         self._steps = tuple(
-            adjoint_method(node, context, context.positions(node), wants_p).kept(
+            adjoint_method(node, context, context.positions(node), wanted).kept(
                 jax.ShapeDtypeStruct((context.positions(node).size,), spec.problem.u0.dtype)
             )
             for node in walk(spec.config.schedule)
@@ -234,20 +245,66 @@ class Sweep:
         self.spans: list[Span] = []
         """Those of the last call of `run`."""
 
-    def run(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> Cotangents:
+    def run(
+        self,
+        clock: RunClock,
+        checkpoints: Sequence[Checkpoint],
+        initial_state: InitialState | None = None,
+        stored: Container[str] = (),
+    ) -> tuple[Cotangents, DataGradient]:
         """Return the gradient of the functional of a run, as arrays of the host.
 
         `clock` has the run's times with the steps of every leaf, and `checkpoints` are all of
-        the run's.
+        the run's. With `initial_state` the run started from what its equations gave, so the
+        derivatives by what they read include those through the initial state. Those by the data
+        that `stored` names go to the stores of the run configuration's `gradient_output`, if it
+        has one.
         """
         self.begin(clock, checkpoints)
         carry = self.cotangents(np.zeros(self.context.problem.u0.size))
+        of_data = DataGradient(self._spec, self.wanted.windows)
+        if stored and (output := self._spec.config.gradient_output) is not None:
+            of_data.write_to(output, stored)
         try:
             for replayed in self.backwards():
                 carry = self.take_back(carry, replayed)
+                if replayed.span.first == 0 and initial_state is not None:
+                    carry = self._through(initial_state, carry, replayed)
+                if self.wanted.windows:
+                    epoch = self.epoch_of(replayed.span)
+                    if replayed.span.first == self._forcing.rows[epoch]:
+                        carry = self._data_taken(carry, epoch, of_data)
         finally:
             self._forcing.close()
-        return self.on_host(carry)
+        return self.on_host(carry), of_data
+
+    def _through(
+        self, initial_state: InitialState, carry: ReverseCarry, first: Replayed
+    ) -> ReverseCarry:
+        """Return the cotangents with those that the initial state takes to the inputs."""
+        own, count = carry.cotangents, self.wanted.count
+        t, forcing = jnp.float64(first.start.t), first.inputs.buffers
+        by_parameters, by_data = jax.jit(initial_state.vjp)(
+            jnp.asarray(first.start.u), jnp.asarray(first.start.p), t, forcing, own.u
+        )
+        p, fault = own.p, own.fault
+        if by_parameters is not None and self.wanted.parameters:
+            p = p.at[:count].add(by_parameters.value)
+            fault = first_failed(fault, by_parameters.fault)
+        if by_data is not None and self.wanted.windows:
+            p = p.at[count : count + self.wanted.size_of_data].add(by_data.value)
+            fault = first_failed(fault, by_data.fault)
+        return carry._replace(cotangents=own._replace(p=p, fault=fault))
+
+    def _data_taken(self, carry: ReverseCarry, epoch: int, of_data: DataGradient) -> ReverseCarry:
+        """Add the derivatives by the data to those by its records, after the steps of an epoch
+        are reversed, and return the cotangents with zeros in their place."""
+        own, count = carry.cotangents, self.wanted.count
+        now, following = np.split(np.asarray(own.p[count:]), 2)
+        of_data.add(epoch, now)
+        of_data.add(epoch + 1, following)
+        of_data.complete(epoch + 1 if epoch else 0)
+        return carry._replace(cotangents=own._replace(p=own.p.at[count:].set(0.0)))
 
     def begin(self, clock: RunClock, checkpoints: Sequence[Checkpoint]) -> None:
         """Divide a run into spans. A sweep serves one run."""
@@ -271,8 +328,8 @@ class Sweep:
 
     def cotangents(self, u: np.ndarray) -> ReverseCarry:
         """Return what `take_back` is given, for the cotangent `u` of the model state."""
-        zeros = jnp.zeros(self.context.problem.p.size)
-        own = Cotangents(jnp.asarray(u), zeros, no_document_fault(), jnp.int32(Unsolved.NONE))
+        nothing = no_document_fault(), jnp.int32(Unsolved.NONE)
+        own = Cotangents(jnp.asarray(u), self.wanted.none, *nothing)
         nowhere = LeafStep(jnp.int32(-1), jnp.float64(0.0), jnp.float64(0.0))
         carry = ReverseCarry(own, initial_cursors(self.context), nowhere)
         return _on_device(carry, self.context.options.device)
@@ -299,10 +356,15 @@ class Sweep:
             raise RunError(f"check {check} of document {document!r} failed in the adjoint")
         return made
 
+    def epoch_of(self, span: Span) -> int:
+        """Return the number of the epoch of the run's data that a span lies in."""
+        return int(np.searchsorted(self._forcing.rows, span.first, side="right")) - 1
+
     def _longest_span(self) -> int:
         """Return the macro steps of the longest span."""
         capacities, clock = self.context.options.capacities, self.clock
-        visits = visits_per_macro_step(self.context.config.schedule)
+        most_substeps = {steps.node: int(steps.steps.max()) for steps in clock.subcycles}
+        visits = visits_per_macro_step(self.context.config.schedule, most_substeps)
         self._map_visits = [visits[node_id] for node_id in self.context.map_numbers]
         u0 = self.context.problem.u0
 
@@ -330,38 +392,44 @@ class Sweep:
         """
         spans, numbers = self.spans, self._numbers
 
-        def gap(start: Checkpoint, first: int, end: int, depth: int) -> Iterator[Replayed]:
+        type _Start = tuple[Checkpoint, Watch | None]
+
+        def here(carry: Carry) -> _Start:
+            return Checkpoints([boundary_now(carry)])[0], jax.device_get(carry.watch)
+
+        def gap(start: _Start, first: int, end: int, depth: int) -> Iterator[Replayed]:
             while end - first > 1 and depth:
                 middle = (first + end) // 2
-                carry = self._at(start)
+                carry = self._at(*start)
                 for k in range(first, middle):
                     carry, _ = self._replayed(carry, spans[k])
-                midpoint = Checkpoints([boundary_now(carry)])[0]
+                midpoint = here(carry)
                 del carry
                 yield from gap(midpoint, middle, end, depth - 1)
                 del midpoint
                 end = middle
             # At the depth limit recompute each remaining start from the same checkpoint.
             for k in range(end - 1, first - 1, -1):
-                carry = self._at(start)
+                carry = self._at(*start)
                 for j in range(first, k):
                     carry, _ = self._replayed(carry, spans[j])
-                own = start if k == first else Checkpoints([boundary_now(carry)])[0]
+                own = start if k == first else here(carry)
                 carry, inputs = self._replayed(carry, spans[k])
-                yield Replayed(spans[k], own, carry, inputs)
+                yield Replayed(spans[k], *own, carry, inputs)
 
         end = len(spans)
         while end:
             begin = next(k for k in range(end - 1, -1, -1) if spans[k].first in numbers)
             first = spans[begin].first
             checkpoint = self._checkpoints[numbers[first]]
-            yield from gap(replace(checkpoint, macro_index=first), begin, end, 8)
+            start = replace(checkpoint, macro_index=first), self._first_watch
+            yield from gap(start, begin, end, 8)
             end = begin
 
-    def _at(self, checkpoint: Checkpoint) -> Carry:
+    def _at(self, checkpoint: Checkpoint, watch: Watch | None) -> Carry:
         """Return the carry that goes on from a checkpoint, with the buffers of the last replay."""
         context, longest = self.context, self._longest
-        carry = carry_from(context, checkpoint)
+        carry = carry_from(context, checkpoint)._replace(watch=watch)
         if self.records is None:
             visits = dict(zip(context.map_numbers, self._map_visits, strict=True))
             records = record_buffers(

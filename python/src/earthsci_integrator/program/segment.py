@@ -41,9 +41,8 @@ def begin_segment(carry: Carry) -> Carry:
     )
 
 
-def macro_interval(carry: Carry, inputs: SegmentInputs) -> Interval:
-    """Return the interval of the next macro step, or of the next part of one."""
-    row = carry.clock.done_in_segment
+def macro_interval(inputs: SegmentInputs, row: jax.Array) -> Interval:
+    """Return the interval of a macro step of a call, or of a part of one."""
     interval = make_interval(inputs.macro_t0[row], inputs.macro_t1[row])
     if inputs.parts is None:
         return interval
@@ -88,7 +87,7 @@ def with_host_bounds(root: NodeFunction) -> MacroStepFunction:
     """Return the function that runs the root node over the macro steps the host gives."""
 
     def advance(carry: Carry, inputs: SegmentInputs) -> tuple[Carry, Interval]:
-        interval = macro_interval(carry, inputs)
+        interval = macro_interval(inputs, carry.clock.done_in_segment)
         carry, _ = root(carry, Local(), interval, inputs)
         return carry, interval
 
