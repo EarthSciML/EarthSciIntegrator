@@ -8,18 +8,22 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property, partial
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..errors import ConfigError
 from ..operators.interface import MapOperator, ReadingMap, SamplingOperator
 from ..problem import Problem, RunOptions, RunSpec, StateVariable
 from ..schedule import (
+    AlternateMethod,
     CoupledNode,
     EveryNode,
     MapNode,
+    Newton,
+    NonlinearMethod,
     RunConfig,
     ScheduleNode,
     SolveNode,
@@ -32,6 +36,27 @@ from ..schedule import (
 )
 from .integrands import Integrand
 from .storage import unique_indices
+
+if TYPE_CHECKING:
+    from .solve_attempts import Invocation
+
+
+def keeps_jacobian(method: NonlinearMethod | AlternateMethod) -> bool:
+    """Whether the method keeps a Jacobian across solves in its subcycle."""
+    return isinstance(method.iteration, Newton) and method.iteration.chord == "subcycle"
+
+
+def check_chord(node: ScheduleNode, inside: bool = False) -> None:
+    """Check the scope of a kept Jacobian (spec/run-config.md §4.10)."""
+    if isinstance(node, SolveNode):
+        alternates = (a for a in node.method.recover if isinstance(a, AlternateMethod))
+        if (not inside and keeps_jacobian(node.method)) or any(map(keeps_jacobian, alternates)):
+            raise ConfigError(
+                f"schedule node {node.id!r}: solve_chord_invalid: newton.chord "
+                "'subcycle' requires the primary method of a solve inside a subcycle"
+            )
+    for child in children(node):
+        check_chord(child, inside or isinstance(node, SubcycleNode))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -76,6 +101,8 @@ class BuildContext:
     """Whether every choice of the run is taken from a tape."""
     for_adjoint: bool = False
     """Whether this is a replay that keeps what the adjoint of its steps reads."""
+    kept_solves: Mapping[str, "Invocation"] = field(default_factory=dict)
+    """The solves that keep Jacobians in the enclosing subcycle, by node id."""
     map_numbers: Mapping[str, int] = field(default_factory=dict)
     """`map` nodes, and `coupled` nodes with algebraic unknowns, in a replay for an adjoint only.
     It keeps a model state for each of their invocations, which their cursors count. These
@@ -100,24 +127,31 @@ class BuildContext:
         """The observeds that a leaf below a `subcycle` node with `tolerance.hold` holds over each
         trial, by the ids of the leaf and the observed: the entries of `Carry.trial`."""
         found = {}
-        problem, t = self.problem, jax.ShapeDtypeStruct((), np.float64)
         for node in walk(self.config.schedule):
             if not isinstance(node, SubcycleNode) or node.tolerance is None:
                 continue
             for leaf in walk(node.child):
                 for name in leaf.evaluated if isinstance(leaf, StepOptions) else ():
-                    operator = problem.operators[name]
+                    operator = self.problem.operators[name]
                     names = tuple(
                         each
                         for each in getattr(operator, "observeds", ())
                         if each in node.tolerance.hold
                     )
                     if names:
-                        sample = partial(cast(SamplingOperator, operator).sample, names)
-                        args = problem.u0, problem.p, t, self.buffer_shapes
-                        values = jax.eval_shape(sample, *args).values
+                        values = self.sample_shapes(name, names)
                         found.update({(leaf.id, each): values[each] for each in names})
         return found
+
+    def sample_shapes(
+        self, operator: str, names: tuple[str, ...]
+    ) -> Mapping[str, jax.ShapeDtypeStruct]:
+        """Return the shapes of observeds that an operator evaluates."""
+        sample = partial(cast(SamplingOperator, self.problem.operators[operator]).sample, names)
+        t = jax.ShapeDtypeStruct((), np.float64)
+        args = self.problem.u0, self.problem.p, t, self.buffer_shapes
+        values: Mapping[str, jax.ShapeDtypeStruct] = jax.eval_shape(sample, *args).values
+        return values
 
     @property
     def map_cursors(self) -> int:
@@ -247,6 +281,7 @@ def build_context(
     """
     replayed = replayed or for_adjoint
     root = spec.config.schedule
+    check_chord(root)
     nodes = tuple(walk(root))
     leaves = [node for node in nodes if isinstance(node, StepOptions)]
     timed = _with_host_times(root, spec.config.step.dt is not None)

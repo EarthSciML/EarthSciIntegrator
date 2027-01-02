@@ -133,7 +133,7 @@ impl ReaderCells {
         if let Some((_, b)) = by.iter().find(|(s, _)| s[..] == sets[..]) {
             return *b;
         }
-        let b = self.progs.iter().all(|p| p.cell_program(sets, 1).is_some());
+        let b = self.progs.iter().all(|p| p.cell_program(sets, 1).is_ok());
         by.push((sets.to_vec(), b));
         b
     }
@@ -147,11 +147,26 @@ impl std::fmt::Debug for HandedRun {
     }
 }
 
-/// Per observed, either the whole field or the group's (element, value) pairs.
+/// The elements of a handed document's observeds at a group's cells, found
+/// once per group: where the group's values of them lie.
+#[derive(Debug, Default)]
+pub(crate) struct GroupElements {
+    /// Per observed, `(element, its place among the values)`.
+    pub(crate) of: Vec<Vec<(usize, usize)>>,
+    /// Per place, the element of the document's result.
+    pub(crate) slots: Vec<usize>,
+    /// The lane programs that evaluated the document at the group, and per
+    /// place its place among a lane's results; `None` where a lane does not
+    /// give them all.
+    pub(crate) lane:
+        std::sync::OnceLock<(std::sync::Weak<crate::lanes::CellLanes>, Option<Vec<usize>>)>,
+}
+
+/// Either each observed's whole field, or the values of a group's elements.
 #[derive(Debug)]
 pub(crate) enum Buffers {
     Whole(Vec<Vec<f64>>),
-    Cells(Vec<Vec<(usize, f64)>>),
+    Cells(Arc<GroupElements>, Vec<f64>),
 }
 
 impl Default for Buffers {
@@ -221,7 +236,8 @@ fn keep_spare(key: usize, v: Option<Arc<Values>>) {
 }
 
 /// Opens span `key` with `v`; `pre` when it is evaluated before its entry.
-pub(crate) fn open(key: usize, v: Arc<Values>, pre: bool) {
+pub(crate) fn open(key: usize, v: impl Into<Arc<Values>>, pre: bool) {
+    let v = v.into();
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         let runs = s.runs;
@@ -354,9 +370,9 @@ impl Binding {
         scratch: &mut earthsci_integrator_planner::numeric::CellScratch,
     ) {
         for (&(_, idx, off, _), v) in self.slots.iter().zip(keep) {
-            if let Buffers::Cells(vals) = &v.vals {
-                for &(i, x) in &vals[idx] {
-                    scratch.set_extra_element(off + i, x);
+            if let Buffers::Cells(at, vals) = &v.vals {
+                for &(i, k) in &at.of[idx] {
+                    scratch.set_extra_element(off + i, vals[k]);
                 }
             }
         }

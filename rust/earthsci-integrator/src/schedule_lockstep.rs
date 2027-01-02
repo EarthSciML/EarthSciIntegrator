@@ -114,7 +114,7 @@ struct Lane {
 /// group's run as D208's threads leave it, with its attempts. A group
 /// after the first failed one (`first_failed`, shared with the other
 /// batches) stops at its next substep or never starts, as on D208's
-/// threads.
+/// threads. `factors` is for the batch's `static_block_lu` lanes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn batch<'m, T: Scalar>(
     seed: &'m ExecSeed<'m, T>,
@@ -129,6 +129,7 @@ pub(super) fn batch<'m, T: Scalar>(
     t0: f64,
     t1: f64,
     first_failed: &'m AtomicUsize,
+    mut factors: StaticLanes<T>,
 ) -> Vec<(usize, GroupDone<T>, u64)> {
     let sched = seed.sched;
     let nl = batch.len();
@@ -173,7 +174,7 @@ pub(super) fn batch<'m, T: Scalar>(
     LeafFaultScope::begin();
     let scope = |l: usize| {
         (
-            crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone()),
+            crate::planned::GroupScope::enter(sets.clone(), groups[batch[l]].cells.clone()),
             LeafFaultScope::enter(l),
         )
     };
@@ -182,7 +183,6 @@ pub(super) fn batch<'m, T: Scalar>(
         sets,
         batch.iter().map(|&g| groups[g].cells.as_ref()),
     );
-    let mut factors = earthsci_integrator_solvers::ros_lanes::StaticLanes::default();
     let fail = |lane: &mut Lane, e: Error| {
         first_failed.fetch_min(lane.g, Ordering::Relaxed);
         lane.res = Some(Err(e));
@@ -594,7 +594,7 @@ pub(super) fn node_batch<'m, T: Scalar>(
                     for (&j, &v) in writes.iter().zip(&owns[l]) {
                         m[j] = v;
                     }
-                    let _scope = crate::planned::CellScope::enter(sets.clone(), gr.cells.clone());
+                    let _scope = crate::planned::GroupScope::enter(sets.clone(), gr.cells.clone());
                     let (a, b, g) = (lane.a, lane.b, lane.g);
                     let history = &mut lane.history;
                     let mut body = || -> Result<Option<f64>, Error> {

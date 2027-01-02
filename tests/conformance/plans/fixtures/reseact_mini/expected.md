@@ -51,6 +51,7 @@ As `coupled`, with `alg` `Rosenbrock23`.
 The chemistry leaf `chem` gives `TRBDF2`, `jacobian` `symbolic`, `control.dt_scope` `"global"`; the run config has `adjoint` with functional the mean of `Mini.O3` at the final time and `wrt` `["u0", "params:*"]` (M4).
 
 - **Derived documents** (§6.6): besides the four `rhs` and `jacobian` documents, `derived/chemistry.vjp.esm` and `derived/transport.vjp.esm`, kind `vjp`: EarthSciASTDiff's `vjp` product on the parameters axis of each operator's right-hand-side document, restricted to the parameters `adjoint.wrt` names (every scalar parameter here), model `VjpEval`, one cotangent input per state (`_lam_Mini_NO`, `_lam_Mini_NO2`, `_lam_Mini_O3`) and one output per parameter, `_vjp_<name>` (a parameter the operator does not read has an output that is zero).
+- **State product** (§6.6): the transport leaf is explicit, so `transport` also gets `derived/transport.vjp_u.esm`, entry `vjp_u` with an input and an output per state, in every `adjoint_*` case. The chemistry leaf is implicit or Rosenbrock and gets none.
 - **Operators.** Each entry gains `vjp`: `lam` maps each state to its input, `vjp` each parameter to its output: `Mini.dtrec`, `Mini.dx`, `Mini.e0`, `Mini.j0`, `Mini.k0`, `Mini.kmix`, `Mini.omega`, `Mini.u`, `Mini.vd`. Neither the data-fed `Mini.TS` nor any array parameter is a column (`params:` matches scalars only).
 - **`checkpoint_schedule`** `{"kind": "all", "macro_steps": 0}` (§7.6).
 
@@ -64,12 +65,12 @@ The model is `../../../toys/reseact_mini_fields.esm` (spec/toy-problems.md §5.1
 
 The `chem` leaf uses `Rosenbrock23` with global step control and symbolic Jacobians. The functional is the final mean of `Mini.O3`, differentiated with respect to `u0` and the scalar parameters as in `adjoint_params`.
 
-The chemistry operator adds `time_derivative`, `hess_u`, `hess_p`, `ft_vjp_u` and `ft_vjp_p` documents alongside its `vjp`. The transport operator still adds only `vjp` to its right-hand-side and Jacobian documents. The checkpoint schedule is `{"kind": "all", "macro_steps": 0}`.
+The chemistry operator adds `time_derivative`, `hess_u`, `hess_p`, `ft_vjp_u` and `ft_vjp_p` documents alongside its `vjp`. The transport operator still adds only `vjp` and `vjp_u` to its right-hand-side and Jacobian documents. The checkpoint schedule is `{"kind": "all", "macro_steps": 0}`.
 
 ## adjoint_forcing
 
-The schedule and functional match `adjoint_params`, with `wrt` set to `["u0", "forcing:Mini.TS"]` (D286). Only chemistry reads the two-record surface temperature `Mini.TS`, so only chemistry adds a forcing product, `derived/chemistry.vjp_forcing.esm`. Neither operator adds a scalar-parameter `vjp`.
+The schedule and functional match `adjoint_params`, with `wrt` set to `["u0", "forcing:Mini.TS"]` (D286). Only chemistry reads the two-record surface temperature `Mini.TS`, so only chemistry adds a forcing product, `derived/chemistry.vjp_forcing.esm`. Neither operator adds a scalar-parameter `vjp`; transport has its `vjp_u`.
 
 ## adjoint_forcing_rosenbrock
 
-As in `adjoint_rosenbrock`, the `chem` leaf uses `Rosenbrock23`. The additional `wrt` pattern `forcing:Mini.*` matches `Mini.TS`. Chemistry adds `vjp_forcing`, `hess_forcing` and `ft_vjp_forcing` alongside its existing products. Transport retains its scalar-parameter `vjp` and adds no forcing products.
+As in `adjoint_rosenbrock`, the `chem` leaf uses `Rosenbrock23`. The additional `wrt` pattern `forcing:Mini.*` matches `Mini.TS`. Chemistry adds `vjp_forcing`, `hess_forcing` and `ft_vjp_forcing` alongside its existing products. Transport retains its scalar-parameter `vjp` and its `vjp_u` and adds no forcing products.

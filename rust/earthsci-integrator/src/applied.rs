@@ -1,6 +1,7 @@
 //! An operator a plan holds once for several states (spec/plan.md §7.8): its
 //! documents are written for a state that stands for each of them, and are
-//! evaluated for one state after the other.
+//! evaluated for one state after the other. What the cells of a lift give
+//! them is the same for each ([`crate::lifted::enter_span`]).
 
 use crate::operator::{Call, Operator, Structure};
 use crate::planned::PlannedOperator;
@@ -162,9 +163,11 @@ impl<T: Scalar> Operator<T> for AppliedOperator {
         !self.held.is_empty()
     }
     fn hold(&self, u: &[T], p: &[f64], t: f64) {
+        let _span = crate::lifted::enter_span(None);
         self.holders().for_each(|o| o.hold(u, p, t));
     }
     fn hold_for(&self, calls: &[Call], u: &[T], p: &[f64], t: f64) {
+        let _span = crate::lifted::enter_span(None);
         self.holders().for_each(|o| o.hold_for(calls, u, p, t));
     }
     fn prepare_held(&self, sets: &[String], calls: &[Call]) {
@@ -181,6 +184,7 @@ impl<T: Scalar> Operator<T> for AppliedOperator {
         &self.averaged
     }
     fn accumulate(&self, u: &[T], p: &[f64], t: f64) {
+        let _span = crate::lifted::enter_span(None);
         self.holders().for_each(|o| o.accumulate(u, p, t));
     }
     fn average(&self, m: usize) {
@@ -190,12 +194,14 @@ impl<T: Scalar> Operator<T> for AppliedOperator {
         &self.started
     }
     fn start_step(&self, u: &[T], p: &[f64], t: f64) {
+        let _span = crate::lifted::enter_span(None);
         self.holders().for_each(|o| o.start_step(u, p, t));
     }
     fn unlocated_switching(&self) -> bool {
         self.any::<T>(|o| o.unlocated_switching())
     }
     fn rhs(&self, out: &mut [T], u: &[T], p: &[f64], t: f64) {
+        let _span = crate::lifted::enter_span(None);
         self.each().for_each(|o| o.rhs(out, u, p, t));
     }
     fn jvp_u(&self, _: &mut [T], _: &[T], _: &[f64], _: f64, _: &[T]) {

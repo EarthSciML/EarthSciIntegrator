@@ -195,7 +195,19 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
             for variable in StateLayout.of(shapes).variables
         )
     )
-    u0 = np.concatenate([first.start[variable.name] for variable in layout.variables])
+    initial = next(
+        (compiled(p) for p, d in files.documents.items() if d.kind == "initial_state"), None
+    )
+    if initial is None:
+        if fed := sorted(first.initial_names & set(data_names)):
+            raise ConfigError(
+                f"the initial state depends on the data of {fed[0]!r}, and the plan has no "
+                "initial-state document: plan the model again"
+            )
+        initial = first
+    elif initial.shapes.items() != shapes.items():
+        raise ConfigError(f"{initial.path} and {first.path} declare different states")
+    u0 = np.concatenate([initial.start[variable.name] for variable in layout.variables])
     others = [kept_document] if kept_document is not None else []
     parameters = _parameters(
         [
@@ -397,11 +409,16 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         name, entry, whole = operator.name, operator.entry, operator.jacobian
         assert files.config.adjoint is not None
         by_parameters = any(wrt != "u0" for wrt in files.config.adjoint.wrt)
-        if whole is None or operator.own_columns_only:
+        if _find(files, name, DOCUMENT_KINDS["vjp_u"]) is not None:
+            whole = None
+        elif whole is None or operator.own_columns_only:
             whole = derivative(name, "jacobian")
         products = {}
         for product, kind in DOCUMENT_KINDS.items():
             path = _find(files, name, kind)
+            if (path is None) != (kind not in entry):
+                has, lacks = ("entry", "document") if path is None else ("document", "entry")
+                raise ConfigError(f"operator {name!r} has the {has} {kind!r} without its {lacks}")
             if path is None or (product in OF_PARAMETERS and not by_parameters):
                 continue
             given = (*_observeds(entry), *product_inputs(entry, kind))
@@ -549,7 +566,7 @@ def plan_problem(files: "PlanFiles", data: Mapping[str, DataBuffer]) -> Problem:
         },
         documents=tuple(paths),
         fixed_parameters=fixed,
-        initial_parameters=first.initial_names & parameters.keys(),
+        initial_parameters=initial.initial_names & parameters.keys(),
         forcing=tuple(_as_read(data[name], in_use.values()) for name in data_names),
         kept=kept,
         handed=handed,

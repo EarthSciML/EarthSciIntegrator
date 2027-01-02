@@ -1,14 +1,16 @@
 """The products of planned operators, against hand-written ones and finite differences."""
 
+import json
 from dataclasses import replace
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from differentiated_plans import STRUCTURED, adjoint, structured_plan
+from differentiated_plans import STRUCTURED, adjoint, make_plan, structured_plan, toy_config
 from earthsci_integrator import load_plan, toy_problem
 from earthsci_integrator.conformance.cases import Plans
+from earthsci_integrator.errors import ConfigError
 from earthsci_integrator.operators.planned_products import _runs, lattices
 from planner import PLANNER, needs_compiler, needs_planner
 from test_planned_operators import _ONE_LEAF, SUITE, over_the_model, rosenbrock_case, states
@@ -153,6 +155,65 @@ def test_the_product_with_a_jacobian_agrees_with_the_matrix(tmp_path, rng):
         expected = w @ whole[operator.writes]
         terms = np.abs(w) @ np.abs(whole[operator.writes])
         assert np.all(np.abs(found - expected) <= 1e-14 * np.max(terms))
+
+
+def split_plan(directory):
+    """Return a plan with an operator of an explicit leaf and one of a Rosenbrock leaf."""
+    wanted = adjoint("Reaction.A")
+    config = toy_config("advection_reaction", SPLIT, wanted, end=0.02, step={"dt": 0.01})
+    return make_plan(directory, config), wanted
+
+
+SPLIT = {
+    "sequence": [
+        {"leaf": "transport", "alg": "SSPRK33", "dt": "step"},
+        {"leaf": "reaction", "alg": "Rodas4", "linsolve": {"block_lu": {}}, "dt": "step"},
+    ]
+}
+
+
+@needs_compiler
+@needs_planner
+def test_the_product_of_an_operator_whose_steps_form_no_jacobian(tmp_path, rng):
+    """It comes from its own document, and the Jacobian document is not compiled."""
+    plan, wanted = split_plan(tmp_path)
+    problem = load_plan(plan, adjoint=wanted).spec.problem
+    transport, reaction = problem.operators["transport"], problem.operators["reaction"]
+    assert transport.products["vjp_u"].document.path == "derived/transport.vjp_u.esm"
+    assert transport.whole_jacobian is None
+    assert "vjp_u" not in reaction.products
+    assert reaction.whole_jacobian is not None
+
+    toy = toy_problem("advection_reaction")
+    u, w = toy.u0, rng.normal(size=transport.writes.size)
+    here = (jnp.asarray(problem.p), jnp.float64(0.0), (), jnp.asarray(w))
+    # The model's order is Reaction.A, Reaction.B in both.
+    assert np.array_equal(problem.u0, u)
+    found = np.asarray(transport.vjp_u(jnp.asarray(u), *here).value)
+    size = 1e-3
+    for _ in range(3):
+        # Transport is linear in the state, so a difference of any size is its derivative.
+        shift = size * rng.normal(size=u.size)
+        ends = [transport.rhs(jnp.asarray(u + s), *here[:3]).value for s in (shift, -shift)]
+        change = w @ (np.asarray(ends[0]) - np.asarray(ends[1])) / 2
+        assert abs(found @ shift - change) <= 1e-9 * (np.abs(found) @ np.abs(shift))
+
+
+@needs_compiler
+@needs_planner
+@pytest.mark.parametrize(("removed", "left"), [("entry", "document"), ("document", "entry")])
+def test_a_product_without_its_document_or_its_entry_is_refused(removed, left, tmp_path):
+    plan, wanted = split_plan(tmp_path)
+    raw = json.loads((plan / "plan.json").read_text())
+    if removed == "entry":
+        del raw["operators"]["transport"]["vjp_u"]
+    else:
+        del raw["derived"]["derived/transport.vjp_u.esm"]
+        (plan / "derived/transport.vjp_u.esm").unlink()
+    (plan / "plan.json").write_text(json.dumps(raw))
+    message = f"operator 'transport' has the {left} 'vjp_u' without its {removed}"
+    with pytest.raises(ConfigError, match=message):
+        load_plan(plan, adjoint=wanted)
 
 
 # The places of the entries

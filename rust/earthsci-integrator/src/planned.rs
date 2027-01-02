@@ -1837,7 +1837,7 @@ impl Invariant {
             return *b;
         }
         let progs = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-        let b = progs.iter().all(|p| p.cell_program(sets, 1).is_some());
+        let b = progs.iter().all(|p| p.cell_program(sets, 1).is_ok());
         by.push((sets.to_vec(), b));
         b
     }
@@ -2472,6 +2472,8 @@ impl ArrayInputs {
     }
 }
 
+#[path = "planned_columns.rs"]
+mod columns;
 #[path = "planned_wide.rs"]
 pub(crate) mod wide;
 
@@ -2506,7 +2508,7 @@ pub(crate) struct Document {
     /// The lifted values it reads that follow the state (§7.8).
     following: Option<FollowingSlots>,
     /// Its evaluations at cells, by cell sets, built on first use inside a
-    /// [`CellScope`] (D196); `None` for sets it has no cell program over.
+    /// [`CellScope`] (D196), or why it has none.
     at_cells: ScopePrograms,
     /// Its lane programs over cell sets for the relaxation's evaluations in
     /// node rounds (D252), by sets, shared by every group's solve: built on
@@ -2542,9 +2544,9 @@ type Scope = (Arc<[String]>, Arc<[i32]>);
 /// A resolved cell program and the cells it will evaluate.
 type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
 
-/// A document's evaluations at cells, by cell sets; `None` for sets it has
-/// no cell program over.
-type ScopePrograms = Mutex<Vec<(Arc<[String]>, Option<Arc<ScopeCells>>)>>;
+/// A document's evaluations at cells, by cell sets; for sets it has no cell
+/// program over, why.
+type ScopePrograms = Mutex<Vec<(Arc<[String]>, Result<Arc<ScopeCells>, Arc<str>>)>>;
 type CellsTogether = (CellProgram, Mutex<Vec<CellScratch>>);
 type RelaxPrograms = Mutex<Vec<(Vec<String>, Option<Arc<DocCells>>)>>;
 
@@ -2605,6 +2607,28 @@ thread_local! {
     /// The cells of the innermost [`CellScope`] on this thread: the sets and
     /// the cells' 1-based indices on them (`[D, n]`, column-major).
     static CELL_SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    // A whole-domain override changes CELL_SCOPE but stays in the group.
+    static GROUP_SETS: RefCell<Option<Arc<[String]>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct GroupScope {
+    _cells: CellScope,
+    prev: Option<Arc<[String]>>,
+}
+
+impl GroupScope {
+    pub(crate) fn enter(sets: Arc<[String]>, cells: Arc<[i32]>) -> Self {
+        Self {
+            prev: GROUP_SETS.with(|g| g.replace(Some(sets.clone()))),
+            _cells: CellScope::enter(sets, cells),
+        }
+    }
+}
+
+impl Drop for GroupScope {
+    fn drop(&mut self) {
+        GROUP_SETS.with(|g| g.replace(self.prev.take()));
+    }
 }
 
 /// While alive, the plan documents this thread evaluates are evaluated
@@ -2701,8 +2725,8 @@ fn cell_programs(prog: &RhsProgram, cell_sets: &[Vec<String>]) -> BuiltCells {
     cell_sets
         .iter()
         .filter_map(|sets| {
-            p.cell_program(sets, SCOPE_CELL_CAPACITY)
-                .map(|cp| (sets.clone(), cp))
+            let cp = p.cell_program(sets, SCOPE_CELL_CAPACITY).ok()?;
+            Some((sets.clone(), cp))
         })
         .collect()
 }
@@ -3384,6 +3408,23 @@ impl Document {
 
     /// The document's cell program over `sets`, built once.
     fn cells_over(&self, sets: &[String]) -> Option<Arc<ScopeCells>> {
+        self.cells_or_why(sets).ok()
+    }
+
+    /// Record a whole-domain evaluation inside a group even when profiling
+    /// is off. Capability checks alone never enter the tally.
+    fn whole_in_group(&self) -> Option<Arc<str>> {
+        let sets = GROUP_SETS.with(|g| g.borrow().clone())?;
+        match self.cells_or_why(&sets) {
+            Err(why) => {
+                self.timeline.whole_in_groups.push(&self.label, &sets, &why);
+                Some(why)
+            }
+            Ok(_) => crate::profile::enabled().then(|| Arc::from(crate::profile::BEYOND_THE_GROUP)),
+        }
+    }
+
+    fn cells_or_why(&self, sets: &[String]) -> Result<Arc<ScopeCells>, Arc<str>> {
         let mut built = self.at_cells.lock().expect("cell programs");
         if let Some((_, c)) = built.iter().find(|(s, _)| s[..] == sets[..]) {
             return c.clone();
@@ -3392,7 +3433,8 @@ impl Document {
         let c = self
             .prog
             .cell_program(&sets, SCOPE_CELL_CAPACITY)
-            .map(|cp| ScopeCells::new(cp, Arc::clone(&sets)));
+            .map(|cp| ScopeCells::new(cp, Arc::clone(&sets)))
+            .map_err(Arc::<str>::from);
         built.push((sets, c.clone()));
         c
     }
@@ -3405,7 +3447,7 @@ impl Document {
             if built.iter().all(|(s, _)| s[..] != sets[..]) {
                 let sets: Arc<[String]> = Arc::from(sets);
                 let c = ScopeCells::new(cp, Arc::clone(&sets));
-                built.push((sets, Some(c)));
+                built.push((sets, Ok(c)));
             }
         }
     }
@@ -3515,7 +3557,10 @@ impl Document {
         }
         let several = (cells.len() > sc.sets.len()).then(|| {
             let build = || {
-                let cp = self.prog.cell_program(&sc.sets, SCOPE_CELLS_TOGETHER)?;
+                let cp = self
+                    .prog
+                    .cell_program(&sc.sets, SCOPE_CELLS_TOGETHER)
+                    .ok()?;
                 Some((cp, Mutex::default()))
             };
             sc.several.get_or_init(build).as_ref()
@@ -3608,7 +3653,8 @@ impl Document {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        crate::profile::document(&self.label, crate::profile::At::Domain, 0, || {
+        let whole = self.whole_in_group();
+        crate::profile::whole_document(&self.label, whole, || {
             let fs = self.inputs(Some(u), p, t)?;
             let mut keep = Vec::new();
             self.handed.values(false, &mut keep)?;
@@ -3660,17 +3706,17 @@ impl Document {
         };
         // A lane's evaluation in a lock-step round's first pass is only
         // collected: the evaluation counted is the second pass's.
-        if !crate::profile::enabled() || crate::lanes::round_collecting() {
+        if (scoped.is_some() && !crate::profile::enabled()) || crate::lanes::round_collecting() {
             return self.eval_with_scope_inner(u, p, t, scoped, g);
         }
-        let (at, served) = match &scoped {
-            Some((sc, cells)) => (
-                crate::profile::At::Cells,
-                cells.len() / sc.sets.len().max(1),
-            ),
-            None => (crate::profile::At::Domain, 0),
+        let Some((sc, cells)) = &scoped else {
+            let whole = self.whole_in_group();
+            return crate::profile::whole_document(&self.label, whole, || {
+                self.eval_with_scope_inner(u, p, t, None, g)
+            });
         };
-        crate::profile::document(&self.label, at, served, || {
+        let served = cells.len() / sc.sets.len().max(1);
+        crate::profile::document(&self.label, crate::profile::At::Cells, served, || {
             self.eval_with_scope_inner(u, p, t, scoped, g)
         })
     }
@@ -4263,7 +4309,7 @@ impl std::ops::Deref for ScopedEntries<'_> {
     type Target = [JacobianEntry];
     fn deref(&self) -> &[JacobianEntry] {
         match self {
-            Self::Cell(index, pos) => &index.cells[pos],
+            Self::Cell(index, pos) => index.cells.get(pos).map_or(&[], Vec::as_slice),
             Self::Cells(entries) => entries,
         }
     }
@@ -4379,8 +4425,9 @@ pub struct PlannedOperator {
     /// An algebraic operator's invariant document (spec/plan.md §6.13,
     /// D251), when the plan gives one.
     pub(crate) invariant: Option<Arc<Invariant>>,
-    /// The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
-    /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
+    /// The state product (`vjp_u`) and the second-order products (`hess_u`,
+    /// `hess_p`, `ft_vjp_u`, `ft_vjp_p`; spec/plan.md §6.6, D130) by kind,
+    /// those the plan gives.
     pub(crate) hvp: BTreeMap<String, PlannedHvp>,
     /// The forcing products by kind (`vjp_forcing`, `hess_forcing`,
     /// `ft_vjp_forcing`; spec/plan.md §6.6, D286), those the plan gives.
@@ -4786,6 +4833,26 @@ impl PlannedOperator {
         }
     }
 
+    /// [`second_order`](Self::second_order) of a product over the states,
+    /// summed in `f64` and then added into `out`.
+    fn hvp_into<T: Scalar>(
+        &self,
+        kind: &str,
+        out: &mut [T],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: Vec<(Vec<f64>, Vec<f64>)>,
+    ) {
+        let mut o = vec![0.0; out.len()];
+        self.second_order(kind, &mut o, u, p, t, pairs);
+        for (a, b) in out.iter_mut().zip(&o) {
+            if *b != 0.0 {
+                *a += T::from_f64(*b);
+            }
+        }
+    }
+
     /// Its right-hand side as an emission fragment bound to the model
     /// state (slot 0) and its held values (slot 1, [`held_offsets`]), for
     /// the whole-step XLA backend ([`crate::xla_step`]); or why it cannot be.
@@ -4879,9 +4946,7 @@ impl PlannedOperator {
         }?;
         if cells.len() == index.extents.len() {
             let pos = cell_position(&index, cells)?;
-            if index.cells.contains_key(&pos) {
-                return Some(ScopedEntries::Cell(index, pos));
-            }
+            return Some(ScopedEntries::Cell(index, pos));
         }
         entries_at_cells(all, &index, cells).map(ScopedEntries::Cells)
     }
@@ -5869,26 +5934,14 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         self.jprod(out, u, p, t, v, false)
     }
     fn hess_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
-        let mut o = vec![0.0; out.len()];
-        self.second_order("hess_u", &mut o, u, p, t, Self::pairs_f64(mu));
-        for (a, b) in out.iter_mut().zip(&o) {
-            if *b != 0.0 {
-                *a += T::from_f64(*b);
-            }
-        }
+        self.hvp_into("hess_u", out, u, p, t, Self::pairs_f64(mu));
     }
     fn hess_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
         self.second_order("hess_p", out, u, p, t, Self::pairs_f64(mu));
     }
     fn ft_vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, nu: &[T]) {
-        let mut o = vec![0.0; out.len()];
         let pairs = vec![(nu.iter().map(|v| v.to_f64()).collect(), vec![1.0])];
-        self.second_order("ft_vjp_u", &mut o, u, p, t, pairs);
-        for (a, b) in out.iter_mut().zip(&o) {
-            if *b != 0.0 {
-                *a += T::from_f64(*b);
-            }
-        }
+        self.hvp_into("ft_vjp_u", out, u, p, t, pairs);
     }
     fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
         let pairs = vec![(nu.iter().map(|v| v.to_f64()).collect(), vec![1.0])];
@@ -5984,6 +6037,24 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
         self.jprod(out, u, p, t, w, true)
+    }
+    fn state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        // A plan written before the kind existed has no document: its
+        // products go through the Jacobian (spec/plan.md §6.6).
+        let Some(base) = self.hvp.get("vjp_u") else {
+            return self.jprod(out, u, p, t, w, true);
+        };
+        let result = self.shifted_product("vjp_u", p).and_then(|shifted| {
+            let h = match shifted {
+                Some(ShiftedKind::Hvp(h)) => h,
+                _ => base,
+            };
+            h.add_state_product(out, u, p, t, w)
+        });
+        if let Err(e) = result {
+            self.record("vjp_u", e);
+            out.fill(T::from_f64(f64::NAN));
+        }
     }
     fn jac_over(
         &self,
@@ -8385,19 +8456,21 @@ fn load_plan_impl<T: Scalar>(
         op.vjp = vjp;
         op.invariant = invariants.get(name).cloned();
         let rhs_path = b.rhs_path;
-        // §6.6 (D130): the second-order products the plan gives.
-        for kind in ["hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
+        // A state product is used or refused, never passed over (§6.6).
+        let path = format!("derived/{name}.vjp_u.esm");
+        if docs.contains_key(&(name.clone(), "vjp_u".to_string())) != entry["vjp_u"].is_object() {
+            return Err(refuse(
+                name,
+                &path,
+                "the plan has one of this document and the operator's `vjp_u` entry without the other",
+            ));
+        }
+        // §6.6: the state product and the second-order products the plan gives.
+        for kind in ["vjp_u", "hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
+                let io = hvp_io(kind, &entry[kind]);
                 let h = PlannedHvp::load(
-                    &files,
-                    tspan,
-                    name,
-                    &entry[kind],
-                    &m.dofs,
-                    &m.params,
-                    &forcing,
-                    &timeline,
-                    path,
+                    &files, tspan, name, &io, &m.dofs, &m.params, &forcing, &timeline, path,
                 )?;
                 op.hvp.insert(kind.to_string(), h);
             }
@@ -8406,7 +8479,7 @@ fn load_plan_impl<T: Scalar>(
         // one has its cotangent input as the one stage pair's `μ`.
         for kind in ["vjp_forcing", "hess_forcing", "ft_vjp_forcing"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
-                let io = forcing_io(kind, &entry[kind]);
+                let io = hvp_io(kind, &entry[kind]);
                 let h = PlannedHvp::load(
                     &files, tspan, name, &io, &m.dofs, &m.params, &forcing, &timeline, path,
                 )?;
@@ -8420,6 +8493,7 @@ fn load_plan_impl<T: Scalar>(
         if let (Some(sw), Some((mine, shifts))) = (op.switching.as_mut(), product_shifts) {
             for kind in [
                 "vjp",
+                "vjp_u",
                 "hess_u",
                 "hess_p",
                 "ft_vjp_u",
@@ -8437,7 +8511,7 @@ fn load_plan_impl<T: Scalar>(
                     ShiftedProductSpec {
                         name: name.clone(),
                         kind: kind.to_string(),
-                        io: forcing_io(kind, &entry[kind]),
+                        io: hvp_io(kind, &entry[kind]),
                         dofs: m.dofs.clone(),
                         params: m.params.clone(),
                         forcing: forcing.clone(),
@@ -8772,6 +8846,7 @@ fn load_plan_impl<T: Scalar>(
         timeline.name_array_inputs(names.clone(), declared.clone());
         timeline.check_array_inputs(names)?;
     }
+    let whole_in_groups = timeline.whole_in_groups.clone();
     let plan = LoadedPlan {
         problem,
         run_config,
@@ -8779,7 +8854,7 @@ fn load_plan_impl<T: Scalar>(
         state_dofs,
         timeline,
         initial,
-        passes: files.builds.tally(),
+        passes: files.builds.tally().with_whole_in_groups(whole_in_groups),
     };
     Ok(LoadedSide { plan, crossings })
 }
@@ -8946,8 +9021,16 @@ pub(crate) struct PlannedFrozen {
     /// Per cell sets, each frozen observed's elements by cell, built once
     /// ([`PlannedFrozen::cell_elements`]).
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
+    /// Per cell sets and list of cells, the observeds' elements there
+    /// ([`PlannedFrozen::group_elements`]).
+    groups: Mutex<Vec<(Vec<String>, GroupsElements)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
+    /// The programs that evaluate the document at several columns in one call.
+    columns: columns::ColumnLanes,
+    /// Those of a document that has none of the former: what depends on a
+    /// column's inputs alone is computed for one column after another.
+    whole: wide::WholeLanes,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -8957,6 +9040,10 @@ struct CellElements {
     by_cell: HashMap<Vec<i32>, Vec<(usize, usize)>>,
     whole: Vec<usize>,
 }
+
+/// By list of cells, the observeds' elements there; `None` where an observed
+/// is not over the cells.
+type GroupsElements = HashMap<Vec<i32>, Option<Arc<crate::handed::GroupElements>>>;
 
 /// Per frozen observed, the cell of each element; `None` for one that lacks
 /// one of the sets.
@@ -9003,29 +9090,9 @@ impl PlannedFrozen {
 
         let at_cells = crate::algebraic::FrozenEval::at_cells(self);
         let at = if at_cells { cell_scope() } else { None };
-        let by = at
-            .as_ref()
-            .map(|(sets, _)| self.cell_elements(sets))
-            .filter(|by| by.whole.is_empty());
-        self.eval_by(x, p, t, |du| match (&at, &by) {
-            (Some((sets, cells)), Some(by)) => {
-                if !matches!(vals, Buffers::Cells(_)) {
-                    *vals = Buffers::Cells(Vec::new());
-                }
-                let Buffers::Cells(active) = vals else {
-                    unreachable!()
-                };
-                active.resize_with(self.fslots.len(), Vec::new);
-                for v in active.iter_mut() {
-                    v.clear();
-                }
-                for cell in cells.chunks_exact(sets.len().max(1)) {
-                    for &(m, e) in by.by_cell.get(cell).map_or(&[][..], Vec::as_slice) {
-                        active[m].push((e, du[self.fslots[m][e]]));
-                    }
-                }
-            }
-            _ => {
+        let at = at.and_then(|(sets, cells)| self.group_elements(&sets, &cells));
+        let Some(at) = at else {
+            self.eval_by(x, p, t, |du| {
                 if !matches!(vals, Buffers::Whole(_)) {
                     *vals = Buffers::Whole(Vec::new());
                 }
@@ -9037,8 +9104,28 @@ impl PlannedFrozen {
                     v.clear();
                     v.extend(s.iter().map(|&k| du[k]));
                 }
-            }
-        })?;
+            })?;
+            return Ok(at_cells);
+        };
+        let mut values = match std::mem::take(vals) {
+            Buffers::Cells(_, values) => values,
+            Buffers::Whole(_) => Vec::new(),
+        };
+        values.clear();
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let served = cell_scope()
+            .is_some_and(|(_, cells)| wide::served_elements(doc, &cells, &at, &mut values));
+        // The group's own evaluation has the same bits ([`Document::eval_by`]
+        // checks them where the shared call's are not taken here).
+        if !served || cfg!(debug_assertions) {
+            let taken = served.then(|| std::mem::take(&mut values));
+            self.eval_by(x, p, t, |du| {
+                values.extend(at.slots.iter().map(|&k| du[k]));
+            })?;
+            let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
+            assert!(taken.is_none_or(|v| v.iter().zip(&values).all(same)));
+        }
+        *vals = Buffers::Cells(at, values);
         Ok(at_cells)
     }
 
@@ -9285,9 +9372,46 @@ impl PlannedFrozen {
             layout: lf,
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
+            groups: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            columns: Default::default(),
+            whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
+    }
+
+    /// The elements of the observeds at `cells` of `sets`, found once per
+    /// list; `None` when an observed lacks a set.
+    fn group_elements(
+        &self,
+        sets: &[String],
+        cells: &[i32],
+    ) -> Option<Arc<crate::handed::GroupElements>> {
+        let mut found = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        let of = match found.iter().position(|(s, _)| s[..] == *sets) {
+            Some(k) => &mut found[k].1,
+            None => {
+                found.push((sets.to_vec(), HashMap::new()));
+                &mut found.last_mut().expect("just pushed").1
+            }
+        };
+        if let Some(at) = of.get(cells) {
+            return at.clone();
+        }
+        let by = self.cell_elements(sets);
+        let at = by.whole.is_empty().then(|| {
+            let mut at = crate::handed::GroupElements::default();
+            at.of.resize_with(self.fslots.len(), Vec::new);
+            for cell in cells.chunks_exact(sets.len().max(1)) {
+                for &(m, e) in by.by_cell.get(cell).into_iter().flatten() {
+                    at.of[m].push((e, at.slots.len()));
+                    at.slots.push(self.fslots[m][e]);
+                }
+            }
+            Arc::new(at)
+        });
+        of.insert(cells.to_vec(), at.clone());
+        at
     }
 
     /// Each frozen observed's elements by cell of `sets`, built once.
@@ -9556,6 +9680,7 @@ const RELAX_CELL_CAPACITY: usize = 16;
 
 #[cfg(test)]
 thread_local! {
+    static HANDED_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RELAX_CELL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -9571,9 +9696,81 @@ struct DocCells {
     /// (D252), built on first use and shared with the other groups' solves
     /// (the source document's slot); `None` inside when it has none.
     lanes: LaneSlot,
+    /// Per list of cells, where each cell's request takes the values of the
+    /// handed and invariant states from ([`DocCells::handed_at`]).
+    handed_at: Mutex<HashMap<Vec<i32>, HandedAt>>,
 }
 
+/// Where the requests of some cells take their handed values from.
+struct HandedAt {
+    /// Per source state of the document, the layout of its values.
+    of: Vec<Arc<crate::handed::GroupElements>>,
+    at: Arc<CellPlaces>,
+}
+
+/// Per cell and handed state, `(position in the column, place of the value)`.
+type CellPlaces = Vec<Vec<Vec<(usize, usize)>>>;
+
 impl DocCells {
+    /// Per cell of `cells` and handed state, the positions in the column of
+    /// the elements it holds and the places of their values in `keep`, found
+    /// once; `None` where the values are not a group's or lack one.
+    fn handed_at(
+        &self,
+        lanes: &crate::lanes::CellLanes,
+        cells: &[i32],
+        keep: &[Arc<crate::handed::Values>],
+    ) -> Option<Arc<CellPlaces>> {
+        use crate::handed::Buffers;
+
+        let of = |v: &Arc<crate::handed::Values>| match &v.vals {
+            Buffers::Cells(at, _) => Some(Arc::clone(at)),
+            Buffers::Whole(_) => None,
+        };
+        let mut found = self.handed_at.lock().expect("handed places");
+        if let Some(h) = found.get(cells) {
+            let same = |(a, v): (&_, &Arc<crate::handed::Values>)| matches!(&v.vals, Buffers::Cells(b, _) if Arc::ptr_eq(a, b));
+            if h.of.iter().zip(keep).all(same) {
+                return Some(Arc::clone(&h.at));
+            }
+        }
+        let of: Vec<_> = keep.iter().map(of).collect::<Option<_>>()?;
+        let maps: Vec<_> = self
+            .doc
+            .handed
+            .slots
+            .iter()
+            .zip(&of)
+            .map(|(&(_, m, off, len), of)| {
+                #[cfg(test)]
+                HANDED_MAP_BUILDS.set(HANDED_MAP_BUILDS.get() + 1);
+                let places: HashMap<usize, usize> = of.of[m].iter().copied().collect();
+                (off, len, places)
+            })
+            .collect();
+        let mut at = Vec::new();
+        for cell in cells.chunks_exact(self.sets.len()) {
+            let (held, _) = lanes.positions(cell);
+            let mut states = Vec::new();
+            for &(off, len, ref places) in &maps {
+                let in_state = held.iter().filter(|(s, _)| (off..off + len).contains(s));
+                let mut places: Vec<(usize, usize)> = in_state
+                    .map(|(s, &k)| Some((k, *places.get(&(s - off))?)))
+                    .collect::<Option<_>>()?;
+                places.sort_unstable();
+                states.push(places);
+            }
+            at.push(states);
+        }
+        let at = Arc::new(at);
+        let h = HandedAt {
+            of,
+            at: Arc::clone(&at),
+        };
+        found.insert(cells.to_vec(), h);
+        Some(at)
+    }
+
     /// The document's lane programs over the cell sets (D252), built on
     /// first use, when every cell of `cells` lies in their range.
     fn lane_programs(&self, cells: &[i32]) -> Option<Arc<crate::lanes::CellLanes>> {
@@ -9606,8 +9803,18 @@ impl DocCells {
         let extra = d.handed.extra(&[], &keep);
         let popped = self.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
-        d.handed.fill_cells(&keep, &mut s);
-        let mut out = Vec::new();
+        // The handed values go straight into the requests where their places
+        // are known, and by the document's whole state elsewhere.
+        let handed = if keep.is_empty() {
+            None
+        } else {
+            let at = self.handed_at(lanes, cells, &keep);
+            if at.is_none() {
+                d.handed.fill_cells(&keep, &mut s);
+            }
+            at
+        };
+        let mut out = Vec::with_capacity(cells.len() / self.sets.len());
         let r = d.prog.eval_cells_by(
             &mut s,
             read,
@@ -9626,7 +9833,17 @@ impl DocCells {
             |_| (),
         );
         self.pool.lock().expect("cell pool").push(s);
-        r.map(|()| out)
+        r?;
+        let Some(handed) = handed else { return Ok(out) };
+        for (r, states) in out.iter_mut().zip(handed.iter()) {
+            for (v, at) in keep.iter().zip(states) {
+                let crate::handed::Buffers::Cells(_, vals) = &v.vals else {
+                    unreachable!("a group's values")
+                };
+                at.iter().for_each(|&(k, place)| r.set(k, vals[place]));
+            }
+        }
+        Ok(out)
     }
 
     /// Evaluates at `cells` (`[D, n]`, 1-based), taking canonical state
@@ -9775,7 +9992,7 @@ impl Document {
             return c.clone();
         }
         let c = self.plain_copy().and_then(|doc| {
-            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY)?;
+            let cp = doc.prog.cell_program(sets, RELAX_CELL_CAPACITY).ok()?;
             #[cfg(test)]
             RELAX_CELL_BUILDS.with(|count| count.set(count.get() + 1));
             Some(Arc::new(DocCells {
@@ -9784,6 +10001,7 @@ impl Document {
                 pool: Mutex::new(Vec::new()),
                 sets: sets.to_vec(),
                 lanes: self.relax_lane_slot(sets),
+                handed_at: Mutex::default(),
             }))
         });
         built.push((sets.to_vec(), c.clone()));
@@ -10334,6 +10552,67 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         out
     }
 
+    fn values_at(
+        &self,
+        columns: &crate::algebraic::Columns<'_>,
+        t: f64,
+        to: &mut [crate::algebraic::Taken<'_>],
+    ) -> Result<(), crate::algebraic::PointFault> {
+        use crate::algebraic::PointFault;
+        let fault = match self.values_held(columns, t, to) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(fault)) => Some(fault),
+            None => None,
+        };
+        let mut points = vec![Default::default(); columns.p.len()];
+        let points: Vec<(&[f64], &[f64])> = (points.iter_mut().enumerate())
+            .map(|(k, buf)| columns.at(k, buf))
+            .collect();
+        let params: Vec<_> = points
+            .iter()
+            .map(|x| ParamCache::new(x.1, columns.arrays, 1))
+            .collect();
+        let _scope = ParamScope::enter_columns(params.iter());
+        let one = |k: usize| {
+            let (x, p) = points[k];
+            (self.values(x, p, t)).map_err(|e| PointFault::alone(k, e))
+        };
+        let label = &self.observeds.as_ref().unwrap_or(&self.resid).label;
+        // A column is evaluated alone for its own message only: values alone
+        // are never a result, but the fault that the two ways of evaluating
+        // it disagree.
+        let disagrees = |place: usize, text: &str| PointFault {
+            place,
+            text: crate::lanes::shared_columns_fault(label, text),
+            disagrees: true,
+        };
+        if let Some(fault) = fault {
+            for k in fault.place.map_or(0..points.len(), |k| k..k + 1) {
+                one(k)?;
+            }
+            return Err(disagrees(fault.place.unwrap_or(0), &fault.text));
+        }
+        match self.values_together(&points, t) {
+            Some(together) => {
+                for (k, found) in together.into_iter().enumerate() {
+                    match found {
+                        Ok(values) => columns.put(k, &values, to),
+                        Err(text) => {
+                            one(k)?;
+                            return Err(disagrees(k, &text));
+                        }
+                    }
+                }
+            }
+            None => {
+                for k in 0..points.len() {
+                    columns.put(k, &one(k)?, to);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn gives_residual(&self) -> bool {
         self.gslots.is_some()
     }
@@ -10509,19 +10788,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         t: f64,
         points: &[(usize, usize, usize)],
     ) -> Result<crate::algebraic::Entries, String> {
-        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
-        let held_dofs: HashMap<_, _> = held
-            .elements
-            .iter()
-            .zip(&self.fdofs)
-            .zip(frozen)
-            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
-            .collect();
-        let read = |j| match self.fromf[j] {
-            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
-            i => x(i),
-        };
-        jac.eval_by(read, self.nf, &self.scratch, p, t, |du| {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| {
             let mut a = crate::algebraic::Entries::new();
             for &(s, r, c) in points {
                 *a.entry((r, c)).or_insert(0.0) += du[s];
@@ -10542,6 +10809,85 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<crate::algebraic::Entries, String> {
+        self.eval_jacobian_at(x, frozen, p, t, |du| {
+            let mut a = crate::algebraic::Entries::new();
+            for &(s, r, c) in &self.points {
+                *a.entry((r, c)).or_insert(0.0) += du[s];
+            }
+            a
+        })
+    }
+
+    fn jacobian_into(
+        &self,
+        at: crate::algebraic::FrozenJacobian<'_>,
+        p: &[f64],
+        t: f64,
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        use crate::algebraic::FrozenJacobian;
+        let FrozenJacobian::Full(x, frozen) = at else {
+            return Err("the frozen Jacobian has no evaluation at the group's elements".into());
+        };
+        let values;
+        let o = match frozen {
+            Some(o) => o,
+            None => {
+                values = self.values(x, p, t)?;
+                &values
+            }
+        };
+        self.eval_jacobian_at(x, o, p, t, |du| out.points(&self.points, du))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn jacobian_selected_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        points: &[(usize, usize, usize)],
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| out.points(points, du))
+    }
+}
+
+impl PlannedFrozen {
+    fn eval_jacobian_selected<R>(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
+        let held_dofs: HashMap<_, _> = held
+            .elements
+            .iter()
+            .zip(&self.fdofs)
+            .zip(frozen)
+            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
+            .collect();
+        let read = |j| match self.fromf[j] {
+            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
+            i => x(i),
+        };
+        jac.eval_by(read, self.nf, &self.scratch, p, t, emit)
+    }
+
+    fn eval_jacobian_at<R>(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
         let mut uf = self.state(x);
         for (ds, v) in self.fdofs.iter().zip(frozen.iter().cloned()) {
@@ -10549,13 +10895,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
                 uf[d] = y;
             }
         }
-        jac.eval(&uf, p, t, |du| {
-            let mut a = crate::algebraic::Entries::new();
-            for &(s, r, c) in &self.points {
-                *a.entry((r, c)).or_insert(0.0) += du[s];
-            }
-            a
-        })
+        jac.eval(&uf, p, t, emit)
     }
 }
 
@@ -10564,6 +10904,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
 pub(crate) struct PlannedHvp {
     doc: Document,
     n: usize,
+    state_input: Mutex<Vec<f64>>,
     /// Each model DOF's DOF in the product's layout.
     src: Vec<usize>,
     /// Per stage pair: each model DOF's `μ` input DOF, when it has one.
@@ -10599,11 +10940,11 @@ struct ShiftedProductSpec {
     shifts: Vec<(String, usize, usize)>,
 }
 
-/// A product's plan-entry io as [`PlannedHvp`] reads it: a `vjp_forcing`
-/// product (spec/plan.md §6.6, D286) has its cotangent input as the one
-/// stage pair's `μ`; any other product's io as it is.
-fn forcing_io(kind: &str, io: &Value) -> Value {
-    if kind == "vjp_forcing" {
+/// A product's plan-entry io as [`PlannedHvp`] reads it: a first-order
+/// product (`vjp_u`, `vjp_forcing`; spec/plan.md §6.6) has its cotangent
+/// input as the one stage pair's `μ`; any other product's io as it is.
+fn hvp_io(kind: &str, io: &Value) -> Value {
+    if kind == "vjp_forcing" || kind == "vjp_u" {
         serde_json::json!({"mu": [io["lam"]], "w": [{}], "hvp": io["vjp"], "boxes": io["boxes"]})
     } else {
         io.clone()
@@ -10756,10 +11097,13 @@ impl PlannedHvp {
             }
         };
         let mut src = vec![0usize; dofs.n];
-        for (st, (start, _)) in &dofs.states {
+        for (st, (start, shape)) in &dofs.states {
             let r = lv
                 .dofs_of(st)
                 .ok_or_else(|| refuse(name, path, format!("it does not declare the state {st}")))?;
+            if r.len() != shape.iter().product::<usize>() {
+                return Err(refuse(name, path, format!("wrong length for state {st}")));
+            }
             for (k, j) in r.enumerate() {
                 src[start + k] = j;
             }
@@ -10781,6 +11125,13 @@ impl PlannedHvp {
                         format!("an input for {s}, which is not a state"),
                     ));
                 };
+                if sr.len() != r.len() {
+                    return Err(refuse(
+                        name,
+                        path,
+                        format!("wrong length for input {x} of {s}"),
+                    ));
+                }
                 for (a, b) in sr.zip(r) {
                     idx[a] = Some(b);
                 }
@@ -10804,6 +11155,13 @@ impl PlannedHvp {
                 .block_range(&x)
                 .ok_or_else(|| refuse(name, path, format!("no block {x}")))?;
             if let Some(r) = dofs.dofs_of(c) {
+                if r.len() != len {
+                    return Err(refuse(
+                        name,
+                        path,
+                        format!("wrong length for output {x} of {c}"),
+                    ));
+                }
                 for (e, d) in r.enumerate() {
                     out.push((d, off + e));
                 }
@@ -10826,6 +11184,7 @@ impl PlannedHvp {
         Ok(PlannedHvp {
             doc,
             n: lv.n,
+            state_input: Mutex::default(),
             src,
             mu,
             w,
@@ -10833,6 +11192,38 @@ impl PlannedHvp {
             out,
             fout,
         })
+    }
+
+    /// A state product always overwrites the same inputs. Unmapped slots
+    /// stay zero across calls. Return the buffer after evaluation so concurrent
+    /// calls can evaluate independently.
+    fn add_state_product<T: Scalar>(
+        &self,
+        out: &mut [T],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        w: &[T],
+    ) -> Result<(), String> {
+        let mut input = std::mem::take(&mut *self.state_input.lock().unwrap());
+        input.resize(self.n, 0.0);
+        for (&j, v) in self.src.iter().zip(u) {
+            input[j] = v.to_f64();
+        }
+        for (&slot, v) in self.mu[0].iter().zip(w) {
+            if let Some(j) = slot {
+                input[j] = v.to_f64();
+            }
+        }
+        let result = self.doc.eval(&input, p, t, |du| {
+            for &(k, j) in &self.out {
+                if du[j] != 0.0 {
+                    out[k] += T::from_f64(du[j]);
+                }
+            }
+        });
+        *self.state_input.lock().unwrap() = input;
+        result
     }
 
     /// `out += ∇ Σᵢ μᵢᵀ J wᵢ` (on a time pair `∇ Σᵢ wᵢ μᵢᵀ f_t`, `wᵢ` the
@@ -11628,15 +12019,18 @@ mod tests {
         assert_eq!(full[0].len(), 2);
         let expected = full[0][1].to_bits();
         // Reuse a buffer from a different cell, as successive lanes do.
-        let mut active = Buffers::Cells(vec![vec![(0, f64::NAN)]]);
+        let spare = vec![f64::NAN];
+        let ptr = spare.as_ptr();
+        let mut active = Buffers::Cells(Default::default(), spare);
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
         assert!(values(&mut active), "cell-scoped values");
-        let Buffers::Cells(active) = active else {
+        let Buffers::Cells(at, active) = active else {
             panic!("expected compact cell buffers");
         };
+        assert_eq!(active.as_ptr(), ptr);
+        assert_eq!(at.of, [[(1, 0)]]);
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].len(), 1);
-        assert_eq!((active[0][0].0, active[0][0].1.to_bits()), (1, expected));
+        assert_eq!(active[0].to_bits(), expected);
     }
 
     #[cfg(target_os = "linux")]
@@ -11731,6 +12125,15 @@ mod tests {
 
     thread_local! {
         pub(super) static SCANNED_SCOPED_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn single_cell_without_a_bucket_has_no_entries() {
+        let index = Arc::new(crate::operator::CellEntries {
+            extents: vec![2],
+            cells: HashMap::from([(0, vec![(0, 0, 0)])]),
+        });
+        assert!(ScopedEntries::Cell(index, 1).is_empty());
     }
 
     #[test]
@@ -11995,9 +12398,7 @@ mod tests {
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 
-    #[test]
-    fn grouped_relax_cells_share_frozen_layout_map() {
-        use crate::algebraic::RelaxCells;
+    fn grouped_relax_fixture() -> (PlannedOperator, PlannedFrozen) {
         use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
         let state = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
@@ -12070,6 +12471,91 @@ mod tests {
         )
         .unwrap();
 
+        (op, frozen)
+    }
+
+    #[test]
+    fn requests_build_one_map_per_handed_state_and_none_without_inputs() {
+        use crate::handed::{Buffers, GroupElements, Store, StoreScope, Values};
+
+        let (op, _) = grouped_relax_fixture();
+        let sets = ["cell".into()];
+        let cells = [1, 2, 3, 4];
+        let request = |doc: &Document| {
+            let cp = doc.relax_cell_program(&sets).unwrap();
+            let lanes = cp.lane_programs(&cells).unwrap();
+            cp.requests(&lanes, |_| 0.0, &[], 0.0, &cells).unwrap();
+            cp
+        };
+        assert!(request(&op.rhs).handed_at.lock().unwrap().is_empty());
+
+        let mut doc = op.rhs.plain_copy().unwrap();
+        doc.bind_handed(&[(0, 0, "Z.x".into())]).unwrap();
+        let mut store = Store::default();
+        let _scope = StoreScope::enter(&mut store);
+        let layout = GroupElements {
+            of: vec![(0..4).map(|i| (i, i)).collect()],
+            slots: (0..4).collect(),
+            ..Default::default()
+        };
+        crate::handed::open(
+            0,
+            Values {
+                vals: Buffers::Cells(Arc::new(layout), vec![1.0; 4]),
+                at_cells: true,
+            },
+            false,
+        );
+        HANDED_MAP_BUILDS.set(0);
+        request(&doc);
+        assert_eq!(HANDED_MAP_BUILDS.get(), 1);
+    }
+
+    #[test]
+    fn wide_resolves_each_handed_source_once() {
+        use crate::handed::{Buffers, Store, StoreScope, Values};
+
+        let (_, mut frozen) = grouped_relax_fixture();
+        frozen.resid.bind_handed(&[(0, 0, "Z.x".into())]).unwrap();
+        let mut store = Store::default();
+        {
+            let _scope = StoreScope::enter(&mut store);
+            crate::handed::open(
+                0,
+                Values {
+                    vals: Buffers::Whole(vec![vec![1.0; 4]]),
+                    at_cells: false,
+                },
+                false,
+            );
+        }
+        let point = wide::WidePoint {
+            column: 0,
+            group: 0,
+            u: wide::WideState::Whole(&[0.0; 4]),
+            cell: &[1],
+            p: &[],
+            t: 0.0,
+            store: &store,
+            invariants: None,
+            own: &[],
+            step: None,
+        };
+        for _ in 0..2 {
+            wide::VALUE_LOOKUPS.set(0);
+            let result = frozen
+                .wide()
+                .evaluate(&["cell".into()], std::slice::from_ref(&point), None, None)
+                .unwrap();
+            assert_eq!(result.failure(0), None);
+            assert_eq!(wide::VALUE_LOOKUPS.get(), 1);
+        }
+    }
+
+    #[test]
+    fn grouped_relax_cells_share_frozen_layout_map() {
+        use crate::algebraic::RelaxCells;
+        let (op, frozen) = grouped_relax_fixture();
         // Cold cache, singleton batches. Doubling the groups must not
         // expand the full document's read blocks a second time.
         let store = crate::handed::Store::default();
@@ -12095,6 +12581,40 @@ mod tests {
                 wide::SOURCE_VISITS.get(),
                 frozen.resid.prog.read_slots().count()
             );
+        }
+
+        // A whole-column fallback spans a full batch and a singleton tail.
+        use crate::algebraic::{Columns, FrozenEval, Taken};
+        let params = [[1.0]; 65];
+        let columns = Columns {
+            of: params.len(),
+            first: 0,
+            u: (0..params.len())
+                .map(|i| vec![i as f64; 4].into())
+                .collect(),
+            p: params.iter().map(|p| &p[..]).collect(),
+            given_u: &[],
+            given_p: &[],
+            own_p: &[],
+            arrays: false,
+            capacity: 1, // Decline the held program.
+        };
+        let mut values = vec![f64::NAN; 4 * columns.of];
+        let mut to = [Taken {
+            observed: 0,
+            to: &mut values,
+        }];
+        crate::lanes::take_max_cells_together();
+        frozen
+            .values_at(&columns, 0.0, &mut to)
+            .map_err(|e| e.text)
+            .unwrap();
+        assert_eq!(crate::lanes::take_max_cells_together(), 64);
+        for (i, p) in params.iter().enumerate() {
+            assert!(!ParamScope::has_binding_buffers(p));
+            for row in values.chunks_exact(columns.of) {
+                assert_eq!(row[i], i as f64);
+            }
         }
 
         for dofs in [[0, 1], [2, 3]] {
@@ -12919,7 +13439,7 @@ mod tests {
         }
         // If a shifted document cannot use a cell program, it may still
         // read shifts at other cells, so keep monitoring every surface.
-        shifted.at_cells.lock().unwrap()[0].1 = None;
+        shifted.at_cells.lock().unwrap()[0].1 = Err("none here".into());
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
         assert!(sw.scoped_cells().is_none());
     }
@@ -13147,7 +13667,7 @@ mod tests {
         assert!(matches!(jac.held, Some((_, HeldBinding::State(_)))));
         let cells = {
             let built = jac.at_cells.lock().unwrap();
-            let [(sets, Some(cells))] = built.as_slice() else {
+            let [(sets, Ok(cells))] = built.as_slice() else {
                 panic!("expected a prebuilt Jacobian cell program");
             };
             assert_eq!(sets.as_ref(), ["x"]);
