@@ -126,6 +126,20 @@ fn run_case_by(
     on: Option<bool>,
     rounds: NodeRounds,
 ) -> (Value, ForwardRun<f64>, usize) {
+    try_case(name, model, config, data, op, on, rounds)
+        .unwrap_or_else(|e| panic!("{name}: forward: {e}"))
+}
+
+/// [`run_case_by`], or the error the run ends with.
+fn try_case(
+    name: &str,
+    model: &Value,
+    config: &Value,
+    data: &DataOptions,
+    op: &str,
+    on: Option<bool>,
+    rounds: NodeRounds,
+) -> Result<(Value, ForwardRun<f64>, usize), String> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("solve_invariants_runtime")
         .join(format!("{name}_{on:?}"));
@@ -157,9 +171,9 @@ fn run_case_by(
     spec.set_node_rounds(rounds);
     let run = spec
         .forward_with_history(&spec.u0(), &spec.problem.p)
-        .unwrap_or_else(|e| panic!("{name}: forward: {e}"));
+        .map_err(|e| e.to_string())?;
     let n = invariant_evaluations(&spec.problem.operators);
-    (pj["operators"][op].clone(), run, n)
+    Ok((pj["operators"][op].clone(), run, n))
 }
 
 fn recover_of(run: &ForwardRun<f64>) -> Vec<Vec<String>> {
@@ -601,6 +615,82 @@ fn relax_at_cells_reads_invariant_observeds() {
         assert!(runs[0].2 > 0, "{name}");
         assert_eq!(runs[0].1.outputs, runs[1].1.outputs, "{name}");
         assert_eq!(runs[0].1.final_state(), runs[1].1.final_state(), "{name}");
+    }
+}
+
+/// An invariant observed that is not a number in one cell, and one that reads
+/// past its table there, end the run as they do without the pass: each cell's
+/// solve is a group of its own, evaluated by itself or as a lane of shared
+/// calls, and the values the others are handed are not that cell's.
+#[test]
+fn a_fault_of_an_invariant_observed_is_the_run_s_without_the_pass() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/plans/fixtures/box_relax");
+    let mut m: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("model.esm")).unwrap()).unwrap();
+    let salt = &mut m["models"]["Salt"];
+    salt["variables"]["Kt"] = json!({"type": "unknown", "shape": ["cell"]});
+    salt["equations"][1]["rhs"]["expr"]["args"][1] = ix("Kt");
+    let mut rc: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("relax.run.json")).unwrap()).unwrap();
+    rc.as_object_mut().unwrap().remove("description");
+    let solve = rc["schedule"].take();
+    rc["schedule"] = json!({"subcycle": solve, "group": ["cell"], "limits": [{"max": 1.0}]});
+    m["solver"]["time_span"]["end"] = json!(2);
+    // Sound in the first step, and in cells 1 and 3 in the second.
+    let w = json!({"op": "ifelse", "args": [{"op": ">", "args": ["t", 0.5]}, ix("w"), 1.0]});
+    let table = json!({"op": "const", "args": [], "value": [1.0, 1.0, 1.0]});
+    for (name, factor, w) in [
+        ("nan", json!({"op": "sqrt", "args": [w]}), [1.0, -1.0, 1.0]),
+        (
+            "table",
+            json!({"op": "index", "args": [table, w]}),
+            [1.0, 9.0, 1.0],
+        ),
+    ] {
+        let mut m = m.clone();
+        let salt = &mut m["models"]["Salt"];
+        salt["equations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"lhs": "Kt", "rhs": {
+            "op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "*", "args": [ix("K"), factor,
+                {"op": "+", "args": [1.0, {"op": "*", "args": [0.001, "t"]}]}]}}}));
+        for rounds in [NodeRounds::Off, NodeRounds::Direct] {
+            let run = |w: [f64; 3], on: bool| {
+                let mut m = m.clone();
+                m["models"]["Salt"]["variables"]["w"] =
+                    json!({"type": "parameter", "shape": ["cell"], "default": w});
+                let data = DataOptions::default();
+                try_case(
+                    &format!("fault_{name}"),
+                    &m,
+                    &rc,
+                    &data,
+                    "salt",
+                    Some(on),
+                    rounds,
+                )
+            };
+            assert_eq!(
+                run([1.0; 3], true).unwrap().0["invariant"],
+                json!(["Salt.Kt"])
+            );
+            // The document named before the code is the one that holds the
+            // observed: the invariant one with the pass, the solve's without.
+            let fault = |on: bool| {
+                let Err(e) = run(w, on) else {
+                    panic!("{name}: the run ended without a fault")
+                };
+                e.find("E_TREEWALK")
+                    .map_or(e.clone(), |at| e[at..].to_string())
+            };
+            let with = fault(true);
+            let code = ["SolveFailure", "E_TREEWALK_CONSTARRAY_OOB"][usize::from(name == "table")];
+            assert!(with.contains(code), "{name} {rounds:?}: {with}");
+            assert_eq!(with, fault(false), "{name} {rounds:?}");
+        }
     }
 }
 
