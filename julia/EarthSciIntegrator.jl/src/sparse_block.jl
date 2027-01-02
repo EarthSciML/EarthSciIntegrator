@@ -85,14 +85,29 @@ end
 
 function SparseBlockJacobian{T}(s::S, n, cache = nothing) where {T, S}
     tracked = _tracked_pattern(cache, s, n)
-    vs = T[]
-    tracked === nothing || sizehint!(vs, length(tracked.is))
+    vs = _take_entries!(cache, :entries, T, tracked === nothing ? 0 : length(tracked.is))
     return SparseBlockJacobian{T, S}(s, n, cache, Int[], Int[], vs, tracked, nothing, T[])
 end
 
 """A sealed matrix of the entries `nz` over `pattern`."""
 _sealed(pattern::SparseBlockPattern{S}, nz::Vector{T}, cache) where {S, T} =
     SparseBlockJacobian{T, S}(pattern.structure, length(pattern.colptr) - 1, cache, Int[], Int[], T[], nothing, pattern, nz)
+
+# Spare arrays (`SpareArrays`, linsolve.jl) serve Float64 matrices alone. What
+# is taken may be longer than asked, so a step kept for its adjoint, which is
+# charged for its arrays (kept_steps.jl), takes none.
+_take!(spare::Vector, lk) = lock(() -> isempty(spare) ? nothing : pop!(spare), lk)
+_give!(spare::Vector, x, lk) = (lock(() -> push!(spare, x), lk); nothing)
+
+"""An empty vector for about `n` entries."""
+_take_entries!(cache, of::Symbol, ::Type{T}, n) where {T} = sizehint!(T[], n)
+function _take_entries!(cache::SparseBlockOrderCache, of::Symbol, ::Type{Float64}, n)
+    v = _take!(getfield(cache.spare, of)::Vector{Vector{Float64}}, cache.lock)
+    return v === nothing ? sizehint!(Float64[], n) : empty!(v)
+end
+_give_entries!(cache, of::Symbol, v) = nothing
+_give_entries!(cache::SparseBlockOrderCache, of::Symbol, v::Vector{Float64}) =
+    _give!(getfield(cache.spare, of)::Vector{Vector{Float64}}, v, cache.lock)
 
 _same_block(s, i, j) = _block_of(s, i) == _block_of(s, j)
 
@@ -123,16 +138,20 @@ end
     return J
 end
 
-# More entries after the matrix was read: its stored ones come first.
+# More entries after the matrix was read: its stored ones come first, copied,
+# since matrices share them.
 @noinline function _reopen!(J::SparseBlockJacobian{T, S}) where {T, S}
     p = J.pattern::SparseBlockPattern{S}
-    J.is, J.vs, J.tracked, J.pattern = copy(p.rowval), J.nz, nothing, nothing
+    J.is, J.vs, J.tracked, J.pattern = copy(p.rowval), copy(J.nz), nothing, nothing
     J.js = Int[j for j in 1:J.n for _ in p.colptr[j]:(p.colptr[j + 1] - 1)]
     J.nz = T[]
     return J
 end
 
-"""The pattern of `J`, its entries summed in the order they were added."""
+"""
+The pattern of `J`, its entries summed in the order they were added. `nz` is
+not written again after this, so copies of the matrix share it.
+"""
 function seal!(J::SparseBlockJacobian{T, S}) where {T, S}
     J.pattern === nothing || return J.pattern::SparseBlockPattern{S}
     p = J.tracked
@@ -146,7 +165,8 @@ function seal!(J::SparseBlockJacobian{T, S}) where {T, S}
     @inbounds for k in eachindex(slot, vs)
         nz[slot[k]] += vs[k]
     end
-    J.nz, J.pattern = nz, p
+    J.nz, J.pattern, J.vs = nz, p, T[]
+    _give_entries!(J.cache, :entries, vs)
     return p
 end
 
@@ -194,17 +214,19 @@ function _entry(J::SparseBlockJacobian{T}, i, j) where {T}
 end
 _eltype(::SparseBlockJacobian{T}) where {T} = T
 
-_jac_snapshot(J::SparseBlockJacobian) = (p = seal!(J); _sealed(p, copy(J.nz), J.cache))
+_jac_snapshot(J::SparseBlockJacobian) = (p = seal!(J); _sealed(p, J.nz, J.cache))
 function _jac_copy!(J::SparseBlockJacobian, S::SparseBlockJacobian)
     p = seal!(S)
+    J.pattern === nothing && _give_entries!(J.cache, :entries, J.vs)
     J.is, J.js, J.vs, J.tracked = Int[], Int[], eltype(J.vs)[], nothing
-    J.pattern, J.nz = p, copy(S.nz)
+    J.pattern, J.nz = p, S.nz
     return J
 end
 
 function form_W(J::SparseBlockJacobian{T}, α, mass = nothing; order_cache = nothing) where {T}
     p = seal!(J)
-    W = Vector{promote_type(T, typeof(α))}(undef, length(J.nz))
+    TW = promote_type(T, typeof(α))
+    W = resize!(_take_entries!(kept_room() === nothing ? order_cache : nothing, :matrices, TW, length(J.nz)), length(J.nz))
     nz = J.nz
     @inbounds for j in 1:J.n, q in p.colptr[j]:(p.colptr[j + 1] - 1)
         W[q] = p.rowval[q] == j && (mass === nothing || !mass[j]) ? α - nz[q] : -nz[q]
@@ -248,14 +270,49 @@ function _block_work(::Type{Float64}, n)
     return A
 end
 
+# The arrays of a factorization of `n` rows, as it starts from them.
+function _take_factors!(cache, ::Type{T}, ::Type{R}, n, entries) where {T, R}
+    a = _spare_factors(cache, T, R)
+    if a === nothing
+        a = FactorArrays{T, R}()
+        foreach(v -> sizehint!(v, entries), (a.lidx, a.uidx, a.lval, a.uval))
+    end
+    fill!(resize!(a.rs, n), one(R))
+    fill!(resize!(a.perm, n), 0)
+    resize!(a.diag, n)
+    foreach(v -> fill!(resize!(v, n + 1), 1), (a.lptr, a.uptr))
+    foreach(empty!, (a.lidx, a.uidx))
+    foreach(empty!, (a.lval, a.uval))
+    return a
+end
+_spare_factors(cache, T, R) = nothing
+_spare_factors(cache::SparseBlockOrderCache, ::Type{Float64}, ::Type{Float64}) = _take!(cache.spare.factors, cache.lock)
+
+_take_scratch!(::Nothing) = FactorScratch()
+_take_scratch!(cache::SparseBlockOrderCache) = @something(_take!(cache.spare.scratch, cache.lock), FactorScratch())
+_give_scratch!(::Nothing, work) = nothing
+_give_scratch!(cache::SparseBlockOrderCache, work) = _give!(cache.spare.scratch, work, cache.lock)
+
+"""Give back the arrays of the factors `F`, which nothing reads any more."""
+release_factors!(ls, F) = nothing
+function release_factors!(ls::LinsolveSpec, F::SparseBlockLU{Float64, Float64})
+    cache = ls.sparse_order
+    cache === nothing && return nothing
+    F.original === nothing || _give_entries!(cache, :matrices, first(F.original).nz)
+    arrays = FactorArrays{Float64, Float64}(F.rs, F.perm, F.diag, F.lptr, F.lidx, F.lval, F.uptr, F.uidx, F.uval)
+    return _give!(cache.spare.factors, arrays, cache.lock)
+end
+
 function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = true) where {T}
     p = seal!(W)
     n, nz, rowval = W.n, W.nz, p.rowval
     # Row equilibration (D194, linsolve.jl).
     R = _scale_float(T)
-    rs = ones(R, n)
+    (; rs, perm, diag, lptr, lidx, lval, uptr, uidx, uval) =
+        _take_factors!(kept_room() === nothing ? W.cache : nothing, T, R, n, length(nz))
+    work = _take_scratch!(W.cache)
     if equilibrate
-        amax = fill(_NOROW, n)
+        amax = fill!(resize!(work.ranges, n), _NOROW)
         @inbounds for q in eachindex(rowval, nz)
             amax[rowval[q]] = _keeprange(amax[rowval[q]], nz[q])
         end
@@ -263,11 +320,8 @@ function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = tr
     end
     # The factorization leaves W as it is, so a retry can start from it.
     original = all(isone, rs) ? nothing : (W, pivot_rows)
-    perm, diag = zeros(Int, n), Vector{T}(undef, n)
-    lptr, uptr = ones(Int, n + 1), ones(Int, n + 1)
-    lidx, uidx, lval, uval = Int[], Int[], T[], T[]
-    foreach(v -> sizehint!(v, length(nz)), (lidx, uidx, lval, uval))
-    ok = _factor_blocks!(p, nz, rs, original !== nothing, perm, diag, lptr, lidx, lval, uptr, uidx, uval)
+    ok = _factor_blocks!(p, nz, rs, original !== nothing, perm, diag, lptr, lidx, lval, uptr, uidx, uval, work)
+    _give_scratch!(W.cache, work)
     # Julia 1.10 does not expose backing storage to the replay budget.
     if !isdefined(Core, :Memory) && kept_room() !== nothing
         lidx, uidx, lval, uval = copy(lidx), copy(uidx), copy(lval), copy(uval)
@@ -277,12 +331,12 @@ function lu_factor(W::SparseBlockJacobian{T}, pivot_rows::Bool; equilibrate = tr
     )
 end
 
-function _factor_blocks!(p::SparseBlockPattern, nz::Vector{T}, rs, scaled::Bool, perm, diag, lptr, lidx, lval, uptr, uidx, uval) where {T}
+function _factor_blocks!(p::SparseBlockPattern, nz::Vector{T}, rs, scaled::Bool, perm, diag, lptr, lidx, lval, uptr, uidx, uval, work) where {T}
     seq, bptr, loc, colptr, rowval, byleaf = p.seq, p.bptr, p.loc, p.colptr, p.rowval, p.byleaf
     widest = maximum(diff(bptr); init = 0)
     A = _block_work(T, widest^2)
-    rowat = Vector{Int}(undef, widest)      # by position in the order of elimination: the row there
-    rows, cols = Vector{Int}(undef, widest), Vector{Int}(undef, widest)
+    rowat = resize!(work.rowat, widest)     # by position in the order of elimination: the row there
+    rows, cols = resize!(work.rows, widest), resize!(work.cols, widest)
     @inbounds for b in 1:(length(bptr) - 1)
         first_, m = bptr[b] - 1, bptr[b + 1] - bptr[b]
         fill!(view(A, 1:(m * m)), zero(T))
@@ -364,7 +418,10 @@ function _factor_blocks!(p::SparseBlockPattern, nz::Vector{T}, rs, scaled::Bool,
 end
 
 function _solve_scaled(F::SparseBlockLU{T}, b::AbstractVector) where {T}
-    x = Vector{promote_type(T, eltype(b))}(b[F.perm])
+    x = Vector{promote_type(T, eltype(b))}(undef, length(F.perm))
+    @inbounds for (k, i) in enumerate(F.perm)
+        x[k] = b[i]
+    end
     exact = _scale_rows!(x, F.rs; perm = F.perm)
     seq = F.seq
     @inbounds for e in eachindex(seq)
@@ -412,5 +469,10 @@ lu_solve(F::SparseBlockLU, b::AbstractVector) = _solve_with_retry(_solve_scaled,
 lu_solve_transpose(F::SparseBlockLU, b::AbstractVector) = _solve_with_retry(_solve_transpose_scaled, F, b)
 
 issuccess_lu(F::SparseBlockLU) = F.ok
-factor_W(J::SparseBlockJacobian, α, ls::LinsolveSpec; mass = nothing) =
-    lu_factor(form_W(J, α, mass; order_cache = ls.sparse_order), ls.pivot)
+function factor_W(J::SparseBlockJacobian, α, ls::LinsolveSpec; mass = nothing)
+    W = form_W(J, α, mass; order_cache = ls.sparse_order)
+    F = lu_factor(W, ls.pivot)
+    # Only factors that may be formed again from W keep it.
+    F.original === nothing && kept_room() === nothing && _give_entries!(ls.sparse_order, :matrices, W.nz)
+    return F
+end

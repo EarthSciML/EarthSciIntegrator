@@ -1,8 +1,10 @@
 """Derivatives with respect to data, one for each record that a source delivered to the run
 (spec/adjoint.md §6.3)."""
 
+from collections import defaultdict
 from collections.abc import Container, Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 
@@ -32,17 +34,24 @@ class DataGradient:
         self._values = spec.epochs.values
         self._stores: GradientStores | None = None
         self._records: dict[str, dict[float, np.ndarray]] = {}
-        self._first: dict[str, dict[float, int]] = {}
-        """The first epoch that has each record."""
+        self._times: dict[int, dict[int, tuple[float, ...]]] = {}
+        self._pending: dict[str, list[tuple[int, float]]] = {}
         for window in windows:
             buffer = self._buffers[window.buffer]
             shape = window.declared if buffer.records_per_sample == 1 else window.declared[1:]
+            self._records[window.name] = defaultdict(partial(np.zeros, shape))
+            times = self._times.setdefault(window.buffer, {})
             first: dict[float, int] = {}
             for epoch, number in enumerate(self._values[:, window.buffer].tolist()):
-                for time in buffer.record_times(number):
+                if number not in times:
+                    times[number] = buffer.record_times(number)
+                for time in times[number]:
                     first.setdefault(time, epoch)
-            self._first[window.name] = first
-            self._records[window.name] = {time: np.zeros(shape) for time in sorted(first)}
+            # Insertion order is already in order of first epoch (spec/adjoint.md §6.3).
+            self._pending[window.name] = [(epoch, time) for time, epoch in first.items()]
+
+    def _ordered_times(self, name: str) -> tuple[float, ...]:
+        return tuple(sorted(time for _, time in self._pending[name]))
 
     def write_to(self, output: GradientOutput, names: Container[str]) -> None:
         """Have the derivatives by the named parameters written to stores, and not kept."""
@@ -51,7 +60,7 @@ class DataGradient:
                 window=window,
                 records_per_sample=self._buffers[window.buffer].records_per_sample,
                 units=self._buffers[window.buffer].units,
-                times=tuple(self._records[window.name]),
+                times=self._ordered_times(window.name),
             )
             for window in self._windows
             if window.name in names
@@ -70,8 +79,7 @@ class DataGradient:
             own, start = values[start : start + window.size], start + window.size
             if not own.any():
                 continue
-            buffer = self._buffers[window.buffer]
-            times = buffer.record_times(int(self._values[epoch, window.buffer]))
+            times = self._times[window.buffer][int(self._values[epoch, window.buffer])]
             whole = window.whole(own)
             records, found = self._records[window.name], whole if len(times) == 2 else whole[None]
             for time, record in zip(times, found, strict=True):
@@ -82,12 +90,13 @@ class DataGradient:
         added, if there are stores for them."""
         if self._stores is None:
             return
-        for name, first in self._first.items():
+        for name, pending in self._pending.items():
             records = self._records[name]
-            for time in sorted((t for t in records if first[t] >= epoch), reverse=True):
-                values = records.pop(time)
+            while pending and pending[-1][0] >= epoch:
+                _, time = pending.pop()
                 if self._stores.has(name):
-                    self._stores.write(name, time, values)
+                    self._stores.write(name, time, records[time])
+                records.pop(time, None)
         if epoch == 0:
             self._stores.close()
 
@@ -95,8 +104,8 @@ class DataGradient:
         """Return the derivatives by each data-fed parameter, in the order of the records' times."""
         return {
             name: tuple(
-                RecordGradient(time=np.nan if np.isinf(time) else time, values=values)
-                for time, values in records.items()
+                RecordGradient(time=np.nan if np.isinf(time) else time, values=records[time])
+                for time in self._ordered_times(name)
             )
             for name, records in self._records.items()
             if self._stores is None

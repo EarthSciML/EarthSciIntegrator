@@ -7,6 +7,7 @@ complex step: it has no difference of nearby numbers, so they are exact to round
 import json
 import shutil
 from dataclasses import replace
+from types import SimpleNamespace
 
 import jax
 import numpy as np
@@ -21,9 +22,11 @@ from earthsci_integrator import (
     gradient,
     load_plan,
 )
+from earthsci_integrator.adjoint.data import DataGradient
 from earthsci_integrator.adjoint.stores import GradientStores, StoredData
 from earthsci_integrator.conformance.adjoint_checks import dot_product_mismatch
 from earthsci_integrator.forcing import DataBuffer
+from earthsci_integrator.host.forcing import DeviceForcing
 from earthsci_integrator.operators.interface import DataWindow
 from earthsci_integrator.program.segment import compiler_options
 from earthsci_integrator.schedule import GradientOutput, MapNode, SequenceNode
@@ -310,7 +313,18 @@ def test_windows_of_the_data(name, rtol):
     assert_identity(plan, made)
 
 
-def test_the_records_do_not_depend_on_the_checkpoints():
+def test_the_records_do_not_depend_on_the_checkpoints(monkeypatch):
+    class Boundaries(np.ndarray):
+        def __contains__(self, row):
+            pytest.fail("a span scanned the forcing boundaries")
+
+    initialize = DeviceForcing.__init__
+
+    def checked(self, *args, **kwargs):
+        initialize(self, *args, **kwargs)
+        self.rows = self.rows.view(Boundaries)
+
+    monkeypatch.setattr(DeviceForcing, "__init__", checked)
     first, second = (
         gradient(golden("forcing_box/imex_linearized", every=every)) for every in (1, 3)
     )
@@ -376,8 +390,56 @@ def stored(name, times, length):
     return StoredData(window=window, records_per_sample=1, units="1", times=times)
 
 
+def test_streaming_keeps_only_active_records(tmp_path):
+    reads = []
+
+    def times(number):
+        reads.append(number)
+        return float(number), float(number + 1)
+
+    count = 64
+    buffer = DataBuffer(
+        name="a",
+        times=np.arange(count, dtype=float),
+        shape=(2,),
+        read=lambda i: np.ones(2),
+        records_per_sample=2,
+        read_record_times=times,
+    )
+    window = DataWindow(name="a", buffer=0, declared=(2,), offset=(0,), shape=(2,), axes=("t",))
+    numbers = np.repeat(np.arange(count), 2)[:, None]
+    spec = SimpleNamespace(
+        problem=SimpleNamespace(forcing=[buffer]), epochs=SimpleNamespace(values=numbers)
+    )
+    data = DataGradient(spec, [window])
+    assert not data._records["a"]
+    output = GradientOutput(path=str(tmp_path), time_units="seconds", stores={"S.zarr": ("a",)})
+    data.write_to(output, {"a"})
+
+    class Stack(list):
+        def __iter__(self):
+            pytest.fail("completion scanned the remaining records")
+
+    data._pending["a"] = Stack(data._pending["a"])
+    for epoch in reversed(range(len(numbers))):
+        data.add(epoch, np.ones(2) if epoch >= 2 else np.zeros(2))
+        data.add(epoch + 1, np.zeros(2))
+        data.complete(epoch + 1 if epoch else 0)
+        assert len(data._records["a"]) <= 2
+    assert not data._records["a"]
+    assert reads == list(range(count))
+    found = zarr.open_group(str(tmp_path / "S.zarr"), mode="r")
+    np.testing.assert_array_equal(found["a"][:], [0, 2, *([4] * (count - 2)), 2])
+
+
 def test_a_record_waits_for_every_parameter_that_was_given_it(tmp_path):
-    store = store_of(tmp_path, a=stored("a", (0.0, 1.0), 2), b=stored("b", (0.0, 1.0, 2.0), 2))
+    class Times(tuple):
+        def __contains__(self, time):
+            pytest.fail("writing a record scanned the time axis")
+
+    store = store_of(
+        tmp_path, a=stored("a", Times((0.0, 1.0)), 2), b=stored("b", Times((0.0, 1.0, 2.0)), 2)
+    )
     for time in (2.0, 1.0, 0.0):
         store.write("b", time, np.full(2, 10 + time))
     found = zarr.open_group(str(tmp_path / "S.zarr"), mode="r")

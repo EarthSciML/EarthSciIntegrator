@@ -6,6 +6,7 @@ their places in the order in which the reverse sweep completes them, the last fi
 """
 
 import os
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,7 +82,9 @@ class _Store:
     def __init__(self, path: Path, data: Mapping[str, StoredData], time_units: str) -> None:
         self._path, self._data = path, data
         self._changing = [name for name, each in data.items() if not each.is_constant]
-        self._times = sorted({time for name in self._changing for time in data[name].times})
+        self._expected = Counter(time for name in self._changing for time in data[name].times)
+        self._times = sorted(self._expected)
+        self._index = {time: i for i, time in enumerate(self._times)}
         self._waiting: dict[float, dict[str, np.ndarray]] = {}
         schema = self._schema(time_units)
         with _reported(path):
@@ -136,14 +139,16 @@ class _Store:
             return
         waiting = self._waiting.setdefault(time, {})
         waiting[name] = values
-        if any(time in self._data[each].times and each not in waiting for each in self._changing):
+        if len(waiting) < self._expected[time]:
             return
         arrays = {
-            node_name(each): waiting.get(each, np.full(self._data[each].shape, np.nan))
+            node_name(each): waiting[each]
+            if each in waiting
+            else np.full(self._data[each].shape, np.nan)
             for each in self._changing
         }
         with _reported(self._path):
-            self._writer.write_record_at(self._handle, self._times.index(time), time, arrays)
+            self._writer.write_record_at(self._handle, self._index[time], time, arrays)
             self._writer.write_flush(self._handle)
         del self._waiting[time]
 

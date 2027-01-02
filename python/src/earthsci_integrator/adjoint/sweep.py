@@ -279,8 +279,10 @@ class Sweep:
                 carry = self.take_back(carry, replayed)
                 if replayed.span.first == 0 and initial_state is not None:
                     carry = self._through(initial_state, carry, replayed)
-                if self.wanted.windows and replayed.span.first in self._forcing.rows:
-                    carry = self._data_taken(carry, self.epoch_of(replayed.span), of_data)
+                if self.wanted.windows:
+                    epoch = self.epoch_of(replayed.span)
+                    if replayed.span.first == self._forcing.rows[epoch]:
+                        carry = self._data_taken(carry, epoch, of_data)
         finally:
             self._forcing.close()
         return self.on_host(carry), of_data
