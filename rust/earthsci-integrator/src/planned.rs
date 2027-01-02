@@ -12380,7 +12380,7 @@ mod tests {
                     p: batch.iter().map(|p| &p[..]).collect(),
                     given_u: &[],
                     given_p: &[],
-                    own_p: &[0..1],
+                    own_p: std::slice::from_ref(&(0..1)),
                     arrays: false,
                     capacity: 16,
                 };
