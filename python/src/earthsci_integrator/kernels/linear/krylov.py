@@ -1,5 +1,10 @@
 """Restarted GMRES with right preconditioning (spec/methods.md §15.3), and as the linear solver of
-a leaf (§4.5)."""
+a leaf (§4.5).
+
+The sums over the unknowns, which are the dot products, the norms and the rows of a product with
+the matrix, are balanced trees of adjacent pairs (`numerics.total`), the fixed order that
+spec/device.md §6.1 leaves to the runtime. It takes the place of the left-to-right sums of §15.3.
+"""
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -10,10 +15,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from ...numerics import total
 from ...operators.interface import SparseBlockLayout
 from ...schedule import LinsolveSpec
 from .incomplete import IncompleteLU
-from .rows import BlockLayout, ordered_product, product_transposed
+from .rows import BlockLayout, product, product_transposed
 
 type _Map = Callable[[jax.Array], jax.Array]
 type _Three = tuple[jax.Array, jax.Array, jax.Array]
@@ -198,11 +204,11 @@ def _combination(cycle: _Cycle) -> jax.Array:
 
 
 def _dot(x: jax.Array, y: jax.Array) -> jax.Array:
-    return lax.scan(lambda total, term: (total + term, None), jnp.zeros((), x.dtype), x * y)[0]
+    return total(x * y)
 
 
 def two_norm(x: jax.Array) -> jax.Array:
-    """Euclidean norm with a left-to-right sum (§15.3)."""
+    """Return the Euclidean norm, whose squares `total` adds up."""
     return jnp.sqrt(_dot(x, x))
 
 
@@ -310,7 +316,7 @@ class GMRES:
 
         The transposed system has the transposed preconditioner, also applied on the right.
         """
-        multiply = product_transposed if transposed else ordered_product
+        multiply = product_transposed if transposed else product
         own = self.preconditioner
         precondition = own.solve_transposed if transposed else own.solve
         return gmres(
