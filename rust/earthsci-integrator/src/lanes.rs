@@ -797,6 +797,17 @@ enum Target {
     },
 }
 
+impl Drop for Request {
+    fn drop(&mut self) {
+        if let Target::Cells { lanes, cell } = &mut self.target {
+            let col = (std::mem::take(&mut self.u), std::mem::take(cell));
+            if let Ok(mut spare) = lanes.spare.lock() {
+                spare.push(col);
+            }
+        }
+    }
+}
+
 impl Target {
     /// Whether two requests evaluate the same document (and may share a
     /// call when their forcing sets and parameters agree too).
@@ -1165,6 +1176,32 @@ pub static MAX_GROUP_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::
 /// §3.1 rule 5); the same lanes in smaller calls, or alone, succeed.
 #[doc(hidden)]
 pub static TEST_REFUSE_CELL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+thread_local! {
+    static MAX_CELLS_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOLDING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Largest whole-column call on this thread since the previous check.
+#[doc(hidden)]
+pub fn take_max_cells_together() -> usize {
+    MAX_CELLS_TOGETHER.with(|n| n.take())
+}
+
+pub(crate) fn count_cells_together(width: usize) {
+    MAX_CELLS_TOGETHER.with(|n| n.set(n.get().max(width)));
+}
+
+/// How many calls on this thread have evaluated whole columns whose inputs
+/// the program's lanes hold: how the tests see that they do.
+#[doc(hidden)]
+pub fn holding_calls() -> usize {
+    HOLDING_CALLS.with(|n| n.get())
+}
+
+pub(crate) fn count_holding_call() {
+    HOLDING_CALLS.with(|n| n.set(n.get() + 1));
+}
 
 /// How many lane-program calls at a grouped subcycle's cells were served,
 /// and over how many lanes in all, over the process.
@@ -1560,6 +1597,9 @@ pub(crate) struct CellLanes {
     /// Per lane block, the whole-domain stride and storage origin of each
     /// lane set's axis.
     axes: Vec<Vec<(usize, i64)>>,
+    /// The columns and cells of the requests that have ended, which later ones
+    /// fill again.
+    spare: Mutex<Vec<(Vec<f64>, Vec<i32>)>>,
     /// The cell's index range on each lane set.
     extents: Vec<(i64, i64)>,
     /// Set once a program has refused lanes at different times.
@@ -1655,6 +1695,31 @@ pub(crate) fn shared_call_fault(what: &str, text: &str) -> String {
     format!(
         "{what} failed in a call shared with other groups ({text}) and succeeded alone: the shared call does not have the bits of the group alone"
     )
+}
+
+/// [`shared_call_fault`] of the document `label` at one of several columns.
+pub(crate) fn shared_columns_fault(label: &str, text: &str) -> String {
+    format!(
+        "the document {label} failed in a call shared with other columns ({text}) and succeeded alone: the two ways of evaluating it disagree"
+    )
+}
+
+thread_local! {
+    static FAIL_TOGETHER: std::cell::Cell<Option<(&'static str, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: makes the shared calls of whole columns on this thread, of the
+/// documents whose names start so, report a failure for the column at this
+/// place in the call.
+#[doc(hidden)]
+pub fn test_fail_together(at: Option<(&'static str, usize)>) {
+    FAIL_TOGETHER.with(|c| c.set(at));
+}
+
+pub(crate) fn fails_together(label: &str, place: usize) -> bool {
+    let at = FAIL_TOGETHER.with(|c| c.get());
+    at.is_some_and(|(name, k)| k == place && label.starts_with(name))
 }
 
 /// Why a lane-program call gave no values.
@@ -2149,6 +2214,7 @@ impl CellLanes {
             gather,
             scatter,
             axes,
+            spare: Mutex::default(),
             extents,
             one_time: std::sync::atomic::AtomicBool::new(false),
             columns: Mutex::default(),
@@ -2181,6 +2247,7 @@ impl CellLanes {
                 gather: self.gather.clone(),
                 scatter: self.scatter.clone(),
                 axes: self.axes.clone(),
+                spare: Mutex::default(),
                 extents: self.extents.clone(),
                 one_time: std::sync::atomic::AtomicBool::new(false),
                 columns: Mutex::default(),
@@ -2279,6 +2346,29 @@ impl CellLanes {
             .sum()
     }
 
+    /// The whole-domain element of `cell` for a slot at the cell origin and its
+    /// lane block. A block's elements follow each other, so its offset is found
+    /// once.
+    fn slots<'a>(&'a self, cell: &'a [i32]) -> impl FnMut(usize, usize) -> usize + 'a {
+        let mut last = (usize::MAX, 0);
+        move |slot, k| {
+            if last.0 != k {
+                last = (k, self.offset(k, cell));
+            }
+            slot + last.1
+        }
+    }
+
+    /// An empty column and a copy of `cell`, for a request.
+    fn column(&self, cell: &[i32]) -> (Vec<f64>, Vec<i32>) {
+        let spare = self.spare.lock().expect("spare columns").pop();
+        let (mut col, mut at) = spare.unwrap_or_default();
+        col.clear();
+        at.clear();
+        at.extend_from_slice(cell);
+        (col, at)
+    }
+
     /// Whether `cell` lies inside every lane set's range.
     pub(crate) fn holds(&self, cell: &[i32]) -> bool {
         cell.len() == self.extents.len()
@@ -2310,16 +2400,13 @@ impl CellLanes {
         t: f64,
         cell: &[i32],
     ) -> Request {
-        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
-        let col: Vec<f64> = self
-            .gather
-            .iter()
-            .map(|&(slot, k)| u[slot + offs[k]])
-            .collect();
+        let mut at = self.slots(cell);
+        let (mut col, cell) = self.column(cell);
+        col.extend(self.gather.iter().map(|&(slot, k)| u[at(slot, k)]));
         Request {
             target: Target::Cells {
                 lanes: Arc::clone(self),
-                cell: cell.to_vec(),
+                cell,
             },
             u: col,
             aux: Vec::new(),
@@ -2334,9 +2421,9 @@ impl CellLanes {
     /// (whole-domain layout): the cell's rows of every written state;
     /// every other element of `du` is left as it was.
     fn scatter(&self, out: &[f64], cell: &[i32], du: &mut [f64]) {
-        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        let mut at = self.slots(cell);
         for &(o, slot, k) in &self.scatter {
-            du[slot + offs[k]] = out[o];
+            du[at(slot, k)] = out[o];
         }
     }
 
@@ -2365,12 +2452,14 @@ impl CellLanes {
 
     /// A request at `cell` whose column is zero.
     pub(crate) fn empty_request(self: &Arc<Self>, inputs: &Arc<Inputs>, cell: &[i32]) -> Request {
+        let (mut col, cell) = self.column(cell);
+        col.resize(self.gather.len(), 0.0);
         Request {
             target: Target::Cells {
                 lanes: Arc::clone(self),
-                cell: cell.to_vec(),
+                cell,
             },
-            u: vec![0.0; self.gather.len()],
+            u: col,
             aux: Vec::new(),
             t: 0.0,
             inputs: Arc::clone(inputs),
@@ -2395,9 +2484,9 @@ impl CellLanes {
     /// Writes `values` ([`Self::scattered`]) of the evaluation at `cell` into
     /// `du` (whole-domain layout).
     pub(crate) fn scatter_values(&self, values: &[f64], cell: &[i32], du: &mut [f64]) {
-        let offs: Vec<usize> = (0..self.axes.len()).map(|k| self.offset(k, cell)).collect();
+        let mut at = self.slots(cell);
         for (&v, &(_, slot, k)) in values.iter().zip(&self.scatter) {
-            du[slot + offs[k]] = v;
+            du[at(slot, k)] = v;
         }
     }
 
@@ -2551,6 +2640,9 @@ impl CellLanes {
                 };
                 at += n;
                 let served = (lanes.iter().enumerate()).filter_map(|(l, e)| Some((l, (*e)?)));
+                if d == 0 {
+                    count_cells_together(n);
+                }
                 match &done {
                     Ok(()) => {
                         served.for_each(|(l, e)| sink(e, Ok((&s.du, doc.lanes.capacity(), l))))

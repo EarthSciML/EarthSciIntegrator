@@ -184,7 +184,7 @@ def first_watch(context: BuildContext) -> Watch | None:
     """Return `Carry.watch` for the start of a sweep's replay."""
     root = context.config.schedule
     surfaces = Switching.of(root, context) if isinstance(root, StepOptions) else None
-    return None if surfaces is None else Watch.unset(surfaces, None)
+    return None if surfaces is None else Watch.unset(surfaces)
 
 
 def plan_spans(
