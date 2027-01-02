@@ -270,6 +270,9 @@ class Locating:
         carry, passed = self.doubling.staged.lead(carry, local, t, inputs)
         carry, regimes = self._regimes(carry, t, inputs)
         live = tuple(jnp.ones(each.shape, bool) for each in regimes)
+        if (frame := self.context.problem.frame) is not None:
+            group = frame.group(inputs.buffers[-1])
+            live = tuple(jnp.asarray(each)[group] for each in self.context.problem.compared)
         return carry, Begin(passed, regimes, live, jnp.bool_(False), regimes, regimes)
 
     def _regimes(self, carry: Carry, t: jax.Array, inputs: SegmentInputs) -> tuple[Carry, Regimes]:

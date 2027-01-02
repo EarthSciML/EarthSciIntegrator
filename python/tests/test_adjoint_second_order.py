@@ -9,8 +9,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import toy_problem
-from earthsci_integrator.adjoint.equations import AdjointEquations
+from earthsci_integrator.adjoint.equations import AdjointEquations, Wanted
 from earthsci_integrator.program.forcing import ForcingEpochs
 from exact_operators import cell_problem
 from plain_adjoint import with_products
@@ -20,7 +21,7 @@ ROUNDING = 1e-12
 """Two ways to sum the same few terms, relative to the largest element."""
 
 
-def equations(names, wants_p=True):
+def equations(names, by_parameters=True):
     """Return the equations of a leaf with these operators of the problem `cells`.
 
     `advection` writes the first half of the states, and `forced` depends on time.
@@ -45,7 +46,7 @@ def equations(names, wants_p=True):
         model=jnp.zeros(2 * CELLS),
         p=jnp.asarray(problem.p),
         forcing=ForcingEpochs(()),
-        wants_p=wants_p,
+        wanted=Wanted(problem.p.size, by_parameters),
     )
     return leaf, problem.u0[states]
 
@@ -81,7 +82,7 @@ def test_the_products_of_a_leaf(names):
     made = leaf.vjp(u, T, w)
     assert_is_gradient(made, lambda u, p: w @ slope(leaf, u, p, T), u, leaf.p)
     alone = leaf.vjp(u, T, w, of_state=False)
-    np.testing.assert_array_equal(alone.p, made.p)
+    assert_agree(alone.p, made.p)
     assert not np.any(alone.u)
     assert_is_gradient(leaf.of_jacobian(u, T, mu, v), of_jacobian(leaf, mu, v), u, leaf.p)
     if "advection" in names:
@@ -104,7 +105,7 @@ def test_some_of_the_operators():
 
 
 def test_no_product_of_the_parameters_unless_asked_for():
-    leaf, u = equations(("reaction",), wants_p=False)
+    leaf, u = equations(("reaction",), by_parameters=False)
     del leaf.operators[0].hess_p, leaf.operators[0].vjp_p
     w = np.ones((1, u.size))
     assert not np.any(leaf.of_jacobian(u, T, w, w).p)

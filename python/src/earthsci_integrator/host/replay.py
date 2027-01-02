@@ -49,10 +49,11 @@ def replay(
     """Repeat a run with the steps its tape records in place of the controllers' choices.
 
     `u0` and `p` are those the recorded run was given. A `solve` node takes its
-    solution from the tape and solves nothing. On the same device the states are those of the
-    recorded run, bit for bit. No attempt is rejected, so `rejected` is 0 and
-    `rhs_calls` counts the accepted steps alone. A tape that does not fit the schedule raises
-    `ReplayMismatchError`, which names the record.
+    solution from the tape and solves nothing. A replay is another program than the run, so its
+    states are those of the run to the tolerance of spec/device.md §15, and bit for bit on the
+    CPU if `RunOptions.rounding` is `"reproducible"` for both. It attempts only the accepted
+    steps, so `rhs_calls` counts those alone, and `rejected` is the tape's. A tape that does
+    not fit the schedule raises `ReplayMismatchError`, which names the record.
     """
     spans = Spans(plan, tape)
     return spans.run(spans.start(u0, p))
@@ -62,8 +63,8 @@ class Spans:
     """Runs parts of a run again, each from a checkpoint.
 
     With the run's `tape` its steps are taken as recorded, and without it the controllers
-    choose them again from what the checkpoint holds of them. Either way the states are those
-    of the run, bit for bit. All spans use one compiled program.
+    choose them again from what the checkpoint holds of them, in the program of the run itself,
+    whose states they then give bit for bit. All spans use one compiled program.
     """
 
     def __init__(self, plan: LoadedPlan | RunSpec, tape: Tape | None = None) -> None:
@@ -74,15 +75,20 @@ class Spans:
         self._tape = tape
         self._places: dict[str, int] = {}
         if tape is not None:
+            replayed = build_context(spec, replayed=True)  # refuses what has no replay
             clock = _clock_with(spec, tape, clock, context)
             self._places = {record.path: i for i, record in enumerate(tape.records)}
-            context = build_context(spec, replayed=True)
+            context = replayed
         self._spec, self._context = spec, context
         self._stepper = Stepper(spec, context, clock)
 
     def start(self, u0: np.ndarray | None = None, p: np.ndarray | None = None) -> Checkpoint:
         """Return the start of the run, from the problem's state and parameters by default."""
         return first_checkpoint(self._spec, self._context, u0, p)
+
+    def read_data_again(self) -> None:
+        """Have the next run read its data anew, for data that is not what it was."""
+        self._stepper.forget_data()
 
     def run(self, checkpoint: Checkpoint, macro_steps: int | None = None) -> ForwardRun:
         """Run from `checkpoint` over some macro steps, by default to the end of the run.
@@ -101,20 +107,23 @@ class Spans:
         for now, then in zip(made, own, strict=True):
             if isinstance(now, MapRecord) and isinstance(then, MapRecord) and now.mask != then.mask:
                 raise _mismatch(then, "the map takes other decisions now")
-        return replace(result, tape=Tape(own))
+        rejected = sum(record.rejected for record in own if isinstance(record, LeafRecord))
+        return replace(result, tape=Tape(own), rejected=rejected)
 
 
 def clock_of_run(spec: RunSpec, tape: Tape | None) -> RunClock:
-    """Return the times of a run with the steps of every leaf, those that it chose included.
+    """Return the times of a run with what its replay takes from the tape.
 
-    `tape` is the run's, and is read only if a leaf chose its steps.
+    `tape` is the run's, and is read only if it has something that the host cannot compute.
     """
     context = build_context(spec)
     clock = build_clock(spec, context)
-    if not (context.recorded_leaves or context.chosen_subcycles or context.has_limited_steps):
+    chooses = context.recorded_leaves or context.chosen_subcycles or context.has_limited_steps
+    # The states that steps clipped and the solutions of solves are on the tape alone.
+    if not (chooses or context.clip_bytes or context.solves):
         return clock
     if tape is None:
-        raise ConfigError("the run kept no tape, which has the steps that it chose")
+        raise ConfigError("the run kept no tape, which has what it chose and solved")
     return _clock_with(spec, tape, clock, context)
 
 
@@ -217,7 +226,9 @@ def recorded_clock(spec: RunSpec, clock: RunClock, context: BuildContext, tape: 
                     raise _mismatch(record, f"the reason is not {record.reason!r}")
             case SubcycleRecord() if isinstance(node, SubcycleNode):
                 n = len(expected.substeps)
-                if (record.n, record.groups) != (n, None):
+                # Tapes written before had no `groups` without `group`.
+                fits = record.groups is None or record.groups == expected.groups
+                if record.n != n or not fits:
                     raise _mismatch(record, f"the node takes {n} substeps, not {record.n}")
             case EveryRecord() if isinstance(node, EveryNode):
                 if (record.fired, record.interval) != (
@@ -272,24 +283,49 @@ def recorded_clock(spec: RunSpec, clock: RunClock, context: BuildContext, tape: 
         clock,
         leaves=tuple(leaves[node_id] for node_id in numbered),
         subcycles=tuple(subcycles),
-        solutions=tuple(
-            _solutions_of(of_node[node_id], *width) for node_id, width in widths.items()
-        ),
+        solutions=tuple(_solutions_of(node, context, of_node[node.id]) for node in context.solves),
     )
 
 
 def _solutions_of(
-    made: list[tuple[Planned, TapeRecord]], unknowns: int, elements: int
+    node: SolveNode, context: BuildContext, made: list[tuple[Planned, TapeRecord]]
 ) -> RecordedSolutions:
-    """Return the solutions of a node on a tape, of the given widths."""
+    """Return the solutions of a node on a tape."""
     records = [record for _, record in made if isinstance(record, SolveRecord)]
+    unknowns, elements = context.solve_widths[context.solve_numbers[node.id]]
+    active = np.zeros((len(records), 2, unknowns), bool)
+    for own, record in zip(active, records, strict=True):
+        _mark_active(own, node, context, record)
     return RecordedSolutions(
         macro=np.array([planned.macro for planned, _ in made], int),
         z=np.array([record.z for record in records]).reshape(len(records), unknowns),
         last_pass=np.array([record.last_pass for record in records]).reshape(
             len(records), elements
         ),
+        actions=np.array([len(record.recover) for record in records], int),
+        active=np.packbits(active, axis=2),
     )
+
+
+def _mark_active(
+    active: np.ndarray, node: SolveNode, context: BuildContext, record: SolveRecord
+) -> None:
+    """Set the elements of the unknowns that a record has at their lower and upper bounds."""
+    bounds = context.problem.algebraic[node.operator].bounds
+    states, first = {}, 0
+    for state in context.states(node):
+        states[state.name] = slice(first, first + state.size)
+        first += state.size
+    for name, sets in record.active.items():
+        for own, bound, elements in zip(
+            active, bounds.get(name, (None, None)), (sets.lower, sets.upper), strict=True
+        ):
+            if not elements:
+                continue
+            size = own[states[name]].size if name in states else 0
+            if bound is None or not 0 <= min(elements) <= max(elements) < size:
+                raise _mismatch(record, f"{name!r} has no bound at elements {list(elements)}")
+            own[states[name]][list(elements)] = True
 
 
 def _recorded_macro_steps(clock: RunClock, context: BuildContext, tape: Tape) -> MacroSteps:

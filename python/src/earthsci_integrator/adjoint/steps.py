@@ -23,42 +23,52 @@ from ..program.method import (
     SdirkMethod,
     step_method,
 )
+from ..program.switching import Switching
 from ..schedule import StepOptions, walk
-from .equations import AdjointMethod
+from .equations import AdjointMethod, Wanted
 from .explicit import ExplicitAdjoint
 from .implicit import LinearizedAdjoint, OneStageAdjoint, SdirkAdjoint
 from .rosenbrock import RosenbrockAdjoint
+from .switching import AdjointInMode
 
 
 def adjoint_method(
-    node: StepOptions, context: BuildContext, positions: np.ndarray, wants_p: bool
+    node: StepOptions, context: BuildContext, positions: np.ndarray, wanted: Wanted
 ) -> AdjointMethod:
     """Return the adjoint of a leaf's method. `positions` are those of the leaf's states.
 
     Raises `UnsupportedError` for a method whose adjoint is not implemented, and for an operator
     that lacks a product the adjoint needs.
     """
+    method = _of_method(node, context, positions, wanted)
+    surfaces = Switching.of(node, context)
+    return method if surfaces is None else AdjointInMode(method, surfaces)
+
+
+def _of_method(
+    node: StepOptions, context: BuildContext, positions: np.ndarray, wanted: Wanted
+) -> AdjointMethod:
     method = step_method(node, context, positions, tolerances_of(node.control, positions, context))
     everything = (True,) * len(node.operators)
     none = (False,) * len(node.operators)
     match method:
         case ExplicitMethod(settings=settings):
-            _require_products(node, context, wants_p, none)
+            _require_products(node, context, wanted, none)
             return ExplicitAdjoint(settings.table, settings.stage_loop)
         case RosenbrockMethod(settings=settings):
             weights = settings.table.d
             in_time = any(weights) if isinstance(weights, tuple) else True
-            _require_products(node, context, wants_p, everything, in_time=in_time)
+            _require_products(node, context, wanted, everything, in_time=in_time)
             return RosenbrockAdjoint(settings.table, method.linearization, settings.stage_loop)
         case SdirkMethod(settings=settings):
-            _require_products(node, context, wants_p, none)
+            _require_products(node, context, wanted, none)
             return SdirkAdjoint(settings.table, method.linearization, settings.stage_loop)
         case OneStageMethod(linearized=True) if node.alg != "Theta":
-            _require_products(node, context, wants_p, method.implicit or everything)
+            _require_products(node, context, wanted, method.implicit or everything)
             assert method.linearization is not None  # only `theta` 0 has none
             return LinearizedAdjoint(method.linearization, method.implicit)
         case OneStageMethod(linearized=False):
-            _require_products(node, context, wants_p, none)
+            _require_products(node, context, wanted, none)
             return OneStageAdjoint(method.linearization, method.theta, method.implicit)
     # The specification does not define the adjoint of a linearized theta step.
     form = "a linearized step of " if node.implicit_solve == "linearized" else ""
@@ -68,7 +78,7 @@ def adjoint_method(
 def _require_products(
     node: StepOptions,
     context: BuildContext,
-    wants_p: bool,
+    wanted: Wanted,
     linearized: tuple[bool, ...],
     *,
     in_time: bool = False,
@@ -88,7 +98,10 @@ def _require_products(
         if in_time and operator.depends_on_t:
             by_state += ["ft_vjp_u"]
             by_parameters += ["ft_vjp_p"]
-        for product in [*by_state, *(by_parameters if wants_p else ())]:
+        products = [*by_state, *(by_parameters if wanted.parameters else ())]
+        if wanted.read_by(operator):
+            products += [name.replace("_p", "_forcing") for name in by_parameters]
+        for product in products:
             if not hasattr(operator, product):
                 raise UnsupportedError(
                     f"the adjoint of operator {name!r}, which has no {product}", node.id
@@ -101,6 +114,7 @@ def require_parameters(spec: RunSpec, chosen: np.ndarray) -> None:
     `chosen` marks the parameters that `adjoint.wrt` names.
     """
     names = {spec.problem.param_names[i] for i in np.flatnonzero(chosen).tolist()}
+    names |= {name for name, (start, _) in spec.problem.fields.items() if chosen[start]}
     for node in walk(spec.config.schedule):
         for name in node.operators if isinstance(node, StepOptions) else ():
             operator = spec.problem.operators[name]

@@ -4,7 +4,8 @@ Automatic differentiation is used here only, to check the hand-written adjoint. 
 computed with it.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import jax
@@ -12,15 +13,16 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from ..adjoint import Gradient, prepare
-from ..adjoint.equations import Cotangents
-from ..adjoint.objective import adjoint_of, differentiated, functional_value
+from ..adjoint import Gradient, prepare, starts_as_planned
+from ..adjoint.objective import Asked, differentiated, functional_value
+from ..forcing import DataBuffer
 from ..host.replay import Spans, clock_of_run
-from ..host.results import ForwardRun
+from ..host.results import Checkpoint
 from ..kernels.explicit import RightHandSide
 from ..kernels.linear import (
     BlockLU,
     DecoupledSolver,
+    DenseLU,
     LeafGMRES,
     LinearSolver,
     Refined,
@@ -31,9 +33,18 @@ from ..kernels.linear.krylov import LEAF_ITERATIONS, LEAF_RESTART
 from ..kernels.linear.rows import BlockLayout, product
 from ..kernels.linearized import Linearized
 from ..kernels.newton import Stage
-from ..operators.interface import DecoupledLayout
+from ..operators.interface import (
+    DataWindow,
+    DecoupledLayout,
+    DenseLayout,
+    Evaluation,
+    Forcing,
+    InitialState,
+    no_document_fault,
+)
 from ..problem import RunSpec
 from ..program.carry import Carry, SegmentInputs
+from ..program.switching import Watch
 
 _NEWTON_STEPS = 4
 """Enough to go from any error that a leaf's tolerances leave to rounding."""
@@ -48,6 +59,72 @@ class Mismatch:
     leaf that is the whole schedule is one macro step here."""
     whole_run: float
     macro_steps: int
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class _Direction:
+    """A change of everything that a run is differentiated with respect to."""
+
+    u: np.ndarray
+    p: np.ndarray
+    data: Mapping[str, Mapping[float, np.ndarray]]
+    """For each data-fed parameter, that of each of its records, by the record's time."""
+
+    def of_buffer(self, spec: RunSpec, window: DataWindow, number: int) -> np.ndarray:
+        """Return the change of the value with this number of a data-fed parameter."""
+        buffer = spec.problem.forcing[window.buffer]
+        if window.name not in self.data:
+            return np.zeros(buffer.shape)
+        records = [self.data[window.name][time] for time in buffer.record_times(number)]
+        change = records[0] if len(records) == 1 else np.stack(records)
+        return change if change.shape == buffer.shape else change.ravel(order="F")
+
+    def of_epoch(self, spec: RunSpec, epoch: int) -> tuple[jax.Array, ...]:
+        """Return the change of every buffer in an epoch, and zeros after the last."""
+        changes = [np.zeros(buffer.shape) for buffer in spec.problem.forcing]
+        for window in spec.problem.windows if epoch < len(spec.epochs.values) else ():
+            number = int(spec.epochs.values[epoch, window.buffer])
+            changes[window.buffer] = self.of_buffer(spec, window, number)
+        return tuple(map(jnp.asarray, changes))
+
+    def of_windows(self, spec: RunSpec, epoch: int) -> np.ndarray:
+        """Return the change of the windows' data in an epoch and in the next one."""
+        parts = [np.zeros(0)]
+        for each in (epoch, epoch + 1):
+            changes = self.of_epoch(spec, each)
+            for window in spec.problem.windows:
+                whole = np.asarray(changes[window.buffer]).reshape(window.declared, order="F")
+                box = zip(window.offset, window.shape, strict=True)
+                parts.append(whole[tuple(slice(o, o + n) for o, n in box)].ravel(order="F"))
+        return np.concatenate(parts)
+
+
+def _random_data(gradient: Gradient, random: np.random.Generator) -> dict:
+    """Return a change of each record that the run was differentiated with respect to.
+
+    It has the scale of what it changes, and covers the elements that no operator reads.
+    """
+    return {
+        name: {
+            -np.inf if np.isnan(record.time) else record.time: random.normal(
+                size=record.values.shape
+            )
+            for record in records
+        }
+        for name, records in gradient.forcing.items()
+    }
+
+
+def _scaled_to(spec: RunSpec, data: Mapping[str, Mapping[float, np.ndarray]]) -> dict:
+    """Return changes of data times the largest magnitude of what each of them changes."""
+    result = {}
+    for window in spec.problem.windows:
+        if window.name in data:
+            buffer = spec.problem.forcing[window.buffer]
+            largest = max(float(np.max(np.abs(buffer.value(i)))) for i in (0, -1)) or 1.0
+            changes = data[window.name].items()
+            result[window.name] = {time: largest * change for time, change in changes}
+    return result
 
 
 def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
@@ -66,55 +143,106 @@ def dot_product_mismatch(spec: RunSpec, gradient: Gradient) -> Mismatch:
         correct_stages=_with_exact_tangent,
         correct_solves=_with_exact_tangent_of_solve,
     )
-    spec, sweep, wants_state, parameters = prepare(replace(spec, options=single))
-    problem, random = spec.problem, np.random.default_rng(7)
-    p = forward.checkpoints[0].p
+    first = forward.checkpoints[0]
+    planned = starts_as_planned(spec.problem, first.u, first.p)
+    made = prepare(replace(spec, options=single), planned_start=planned)
+    spec, sweep, asked = made.spec, made.sweep, made.asked
+    random, p = np.random.default_rng(7), first.p
 
     def of_parameters() -> np.ndarray:
-        return np.where(parameters, random.normal(size=p.size) * _sizes(p), 0.0)
+        return np.where(asked.parameters, random.normal(size=p.size) * _sizes(p), 0.0)
+
+    type _Data = tuple[Forcing, tuple[jax.Array | None, ...]]
 
     @jax.jit
     def tangent(
-        carry: Carry, inputs: SegmentInputs, u: jax.Array, du: jax.Array, dp: jax.Array
+        carry: Carry,
+        inputs: SegmentInputs,
+        u: jax.Array,
+        du: jax.Array,
+        dp: jax.Array,
+        of_data: _Data,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Return the state after a macro step, its change and the change of the integral."""
+        data = inputs.forcing.current, inputs.forcing.following
 
-        def end(u: jax.Array, p: jax.Array) -> tuple[jax.Array, jax.Array]:
-            after = sweep.replay(carry._replace(u=u, p=p), inputs)
+        def end(u: jax.Array, p: jax.Array, data: _Data) -> tuple[jax.Array, jax.Array]:
+            forcing = inputs.forcing._replace(current=data[0], following=data[1])
+            after = sweep.replay(carry._replace(u=u, p=p), inputs._replace(forcing=forcing))
             return after.u, jnp.sum(after.integrals)
 
-        (after, _), (change, of_integral) = jax.jvp(end, (u, carry.p), (du, dp))
+        (after, _), (change, of_integral) = jax.jvp(end, (u, carry.p, data), (du, dp, of_data))
         return after, change, of_integral
 
+    def data_tangent(direction: _Direction, epoch: int, inputs: SegmentInputs) -> _Data:
+        now, following = (direction.of_epoch(spec, each) for each in (epoch, epoch + 1))
+        held = inputs.forcing.following
+        return now, tuple(
+            None if value is None else change
+            for value, change in zip(held, following if held else (), strict=True)
+        )
+
+    whole = _Direction(
+        u=random.normal(size=first.u.size) * _sizes(first.u) * asked.state,
+        p=of_parameters(),
+        data=_scaled_to(spec, _random_data(gradient, random)),
+    )
     sweep.begin(clock_of_run(spec, forward.tape), forward.checkpoints)
     worst = 0.0
-    inputs: dict[int, SegmentInputs] = {}
+    starts: dict[int, tuple[Watch | None, SegmentInputs]] = {}
     for replayed in sweep.backwards():
-        start = replayed.start.u
-        inputs[replayed.span.first] = jax.device_get(replayed.inputs)
-        du, dp = random.normal(size=start.size) * _sizes(start), of_parameters()
+        start, epoch = replayed.start.u, sweep.epoch_of(replayed.span)
+        carry = replayed.carry._replace(watch=jax.device_put(replayed.watch))
+        starts[replayed.span.first] = replayed.watch, jax.device_get(replayed.inputs)
+        du = random.normal(size=start.size) * _sizes(start)
+        own = replace(whole, u=du, p=of_parameters())
+        of_data = data_tangent(own, epoch, replayed.inputs)
         _, change, of_integral = jax.device_get(
-            tangent(replayed.carry, replayed.inputs, start, du, dp)
+            tangent(carry, replayed.inputs, start, du, own.p, of_data)
         )
         w = random.normal(size=start.size) / _sizes(change)
         before = sweep.on_host(sweep.take_back(sweep.cotangents(w), replayed, with_outputs=False))
-        carry = replayed.carry
-        worst = max(worst, _mismatch([*(w * change), of_integral], _products(before, du, dp)))
+        of_inputs = own.p
+        if asked.windows:
+            of_inputs = np.append(own.p, own.of_windows(spec, epoch))
+        right = [_times(np.asarray(before.u), du), _times(np.asarray(before.p), of_inputs)]
+        worst = max(worst, _mismatch([*(w * change), of_integral], right))
 
-    du, dp = np.zeros(problem.u0.size), of_parameters()
-    if wants_state:
-        first = forward.checkpoints[0].u
-        du = random.normal(size=first.size) * _sizes(first)
-    right = _products(gradient, du, dp)
-    u, change, total = jnp.asarray(forward.checkpoints[0].u), jnp.asarray(du), 0.0
+    right = _products(gradient, whole)
+    change, total = jnp.asarray(whole.u), 0.0
+    if made.initial_state is not None:
+        change = change + _tangent_of_start(spec, made.initial_state, first, whole)
+    u = jnp.asarray(first.u)
     for span in sweep.spans:
-        u, change, of_integral = tangent(carry, inputs[span.first], u, change, jnp.asarray(dp))
+        watch, inputs = starts[span.first]
+        carry = carry._replace(watch=jax.device_put(watch))
+        of_data = data_tangent(whole, sweep.epoch_of(span), inputs)
+        u, change, of_integral = tangent(carry, inputs, u, change, jnp.asarray(whole.p), of_data)
         total += float(of_integral)
         if (count := sweep.outputs(span)[0]) and sweep.output_gradient is not None:
             total += count * float(sweep.output_gradient @ np.asarray(change))
     return Mismatch(
         macro_step=worst, whole_run=_mismatch([total], right), macro_steps=len(sweep.spans)
     )
+
+
+def _tangent_of_start(
+    spec: RunSpec, initial_state: InitialState, start: Checkpoint, direction: _Direction
+) -> jax.Array:
+    """Return the change of the initial state with what its equations read."""
+    t, data = jnp.float64(start.t), _data_at_start(spec)
+
+    def value(p: jax.Array, forcing: Forcing) -> jax.Array:
+        return initial_state.value(jnp.asarray(start.u), p, t, forcing).value
+
+    changes = jnp.asarray(direction.p), direction.of_epoch(spec, 0)
+    return jax.jvp(value, (jnp.asarray(start.p), data), changes)[1]
+
+
+def _data_at_start(spec: RunSpec) -> Forcing:
+    numbers = spec.epochs.values[0].tolist()
+    buffers = zip(spec.problem.forcing, numbers, strict=True)
+    return tuple(jnp.asarray(buffer.value(number)) for buffer, number in buffers)
 
 
 def _correction(
@@ -132,10 +260,21 @@ def _correction(
     return z - linear.solve(factors, stage.sigma * residual)
 
 
+def _linearized(f: RightHandSide, size: int) -> Linearized:
+    """Return the dense derivative of the equations 0 = f(z), for a caller that has none."""
+
+    def jac(z: jax.Array, t: jax.Array) -> Evaluation:
+        return Evaluation(jax.jacfwd(lambda z: f(z, t).value)(z), no_document_fault())
+
+    layout = DenseLayout(np.arange(size))
+    return Linearized(jac, None, layout, DenseLU(), algebraic=np.ones(size, dtype=bool))
+
+
 def _with_exact_tangent(
-    f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array
+    f: RightHandSide, linear: Linearized | None, stage: Stage, z: jax.Array
 ) -> jax.Array:
     """Differentiate the stage equation at z, ignoring the iteration that led to z."""
+    linear = linear or _linearized(f, z.size)
     return _correction(f, linear, stage, lax.stop_gradient(z), tangent=True)
 
 
@@ -192,10 +331,11 @@ def _with_exact_tangent_of_solve(
 
 
 def _solved_to_rounding(
-    f: RightHandSide, linear: Linearized, stage: Stage, z: jax.Array
+    f: RightHandSide, linear: Linearized | None, stage: Stage, z: jax.Array
 ) -> jax.Array:
     """Refine the stage solution with a fresh Jacobian at each Newton step."""
 
+    linear = linear or _linearized(f, z.size)
     linear = replace(linear, solver=_accurate(linear.solver))
 
     def improved(_: int, z: jax.Array) -> jax.Array:
@@ -204,11 +344,17 @@ def _solved_to_rounding(
     return lax.fori_loop(0, _NEWTON_STEPS, improved, z)
 
 
-def _products(made: Gradient | Cotangents, du: np.ndarray, dp: np.ndarray) -> list[np.ndarray]:
+def _products(made: Gradient, direction: _Direction) -> list[np.ndarray]:
     """Return the terms of the derivative in a direction."""
-    of_state = made.u0 if isinstance(made, Gradient) else np.asarray(made.u)
-    of_parameters = None if made.p is None else np.asarray(made.p)
-    return [_times(of_state, du), _times(of_parameters, dp)]
+    of_data = [
+        np.ravel(
+            record.values * direction.data[name][-np.inf if np.isnan(record.time) else record.time]
+        )
+        for name, records in made.forcing.items()
+        if name in direction.data
+        for record in records
+    ]
+    return [_times(made.u0, direction.u), _times(made.p, direction.p), *of_data]
 
 
 def _times(gradient: np.ndarray | None, change: np.ndarray) -> np.ndarray:
@@ -260,32 +406,40 @@ def finite_difference_error(
     The runs solve the equation of each implicit stage to rounding, because the error that a
     leaf's tolerances leave does not vary smoothly with the inputs.
 
-    The directions are a random one in all inputs, the same in the initial state alone, and each
-    parameter alone. Every error is relative to its own derivative, or to a thousandth of the
-    largest if that is more.
+    The directions are a random one in all inputs, the same in the initial state alone, in each
+    parameter alone, in each field and in the records of each data-fed parameter. Every error is
+    relative to its own derivative, or to a thousandth of the largest if that is more.
     """
     forward = gradient.run
     assert forward.tape is not None  # a gradient's run has one
-    exactly = replace(spec, options=replace(spec.options, correct_stages=_solved_to_rounding))
+    options = replace(spec.options, correct_stages=_solved_to_rounding)
+    exactly, nudge = _with_nudged_data(replace(spec, options=options))
     spans, start = Spans(exactly, forward.tape), forward.checkpoints[0]
-    random = np.random.default_rng(11)
+    problem, asked = spec.problem, differentiated(spec)
+    initial = problem.initial_state if starts_as_planned(problem, start.u, start.p) else None
 
-    def value(u: np.ndarray, p: np.ndarray) -> float:
+    def value(direction: _Direction, size: float) -> float:
+        nudge.direction, nudge.size = direction, size
+        u, p = start.u + size * direction.u, start.p + size * direction.p
+        if initial is not None:
+            u = u + _initial_values(exactly, initial, start, p)
+            nudge.size = 0.0
+            u = u - _initial_values(exactly, initial, start, start.p)
+            nudge.size = size
+        spans.read_data_again()
         return functional_value(spec, spans.run(spans.start(u, p)))
 
-    _, parameters = differentiated(adjoint_of(spec), spec.problem)
-    chosen = {spec.problem.param_names[i]: i for i in np.flatnonzero(parameters).tolist()}
-    directions = _directions(gradient, forward, chosen, random.uniform)
+    directions = _directions(spec, gradient, asked, np.random.default_rng(11))
     exact = {
-        name: float(sum(np.sum(terms) for terms in _products(gradient, du, dp)))
-        for name, (du, dp) in directions.items()
+        name: float(sum(np.sum(terms) for terms in _products(gradient, direction)))
+        for name, direction in directions.items()
     }
     floor = max(1e-3 * max(map(abs, exact.values())), np.finfo(float).tiny)
     results = []
-    for name, (du, dp) in directions.items():
+    for name, direction in directions.items():
         errors = []
         for size in epsilons:
-            ends = [value(start.u + s * du, start.p + s * dp) for s in (size, -size)]
+            ends = [value(direction, s) for s in (size, -size)]
             difference = (ends[0] - ends[1]) / (2.0 * size)
             errors.append(abs(difference - exact[name]) / max(abs(exact[name]), floor))
         results.append(
@@ -294,28 +448,73 @@ def finite_difference_error(
     return max(results, key=lambda result: result.smallest)
 
 
+@dataclass(eq=False)
+class _Nudge:
+    """How much of a direction is added to the data that is read."""
+
+    direction: _Direction
+    size: float = 0.0
+
+
+def _with_nudged_data(spec: RunSpec) -> tuple[RunSpec, _Nudge]:
+    """Return a run whose data has a part of a direction added to it, and that part."""
+    problem = spec.problem
+    nudge = _Nudge(_Direction(u=problem.u0, p=problem.p, data={}))
+    buffers = list(problem.forcing)
+
+    def nudged(window: DataWindow, buffer: DataBuffer) -> DataBuffer:
+        def read(number: int) -> np.ndarray:
+            change = nudge.direction.of_buffer(spec, window, number)
+            return np.asarray(buffer.read(number)) + nudge.size * change
+
+        return replace(buffer, read=read)
+
+    for window in problem.windows:
+        buffers[window.buffer] = nudged(window, buffers[window.buffer])
+    return replace(spec, problem=replace(problem, forcing=tuple(buffers))), nudge
+
+
+def _initial_values(
+    spec: RunSpec, initial_state: InitialState, start: Checkpoint, p: np.ndarray
+) -> np.ndarray:
+    made = initial_state.value(
+        jnp.asarray(start.u), jnp.asarray(p), jnp.float64(start.t), _data_at_start(spec)
+    )
+    return np.asarray(made.value)
+
+
 def _directions(
-    gradient: Gradient,
-    forward: ForwardRun,
-    parameters: Mapping[str, int],
-    uniform: Callable[..., np.ndarray],
-) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Return changes of the initial state and the parameters, by name.
+    spec: RunSpec, gradient: Gradient, asked: Asked, random: np.random.Generator
+) -> dict[str, _Direction]:
+    """Return changes of the inputs, by name.
 
     A state that starts at zero changes on the scale of its largest magnitude in the run.
     """
+    forward, problem = gradient.run, spec.problem
     start = forward.checkpoints[0]
     seen = np.array([*(np.abs(c.u) for c in forward.checkpoints), *np.abs(forward.states)])
     largest = seen.max(axis=0)
-    du, dp = np.zeros(start.u.size), np.zeros(start.p.size)
-    result = {}
-    if gradient.u0 is not None:
+    nothing = _Direction(u=np.zeros(start.u.size), p=np.zeros(start.p.size), data={})
+    result, whole = {}, nothing
+    if asked.state:
         scale = np.where(start.u == 0.0, np.where(largest > 0.0, largest, 1.0), np.abs(start.u))
-        du = uniform(-1.0, 1.0, du.size) * scale
-        result["u0"] = du, np.zeros(dp.size)
-    for name, i in parameters.items():
-        alone = np.zeros(dp.size)
-        alone[i] = _sizes(start.p)[i]
-        dp[i] = uniform(-1.0, 1.0) * alone[i]
-        result[f"parameter {name!r}"] = np.zeros(du.size), alone
-    return {"all inputs": (du, dp), **result}
+        whole = replace(whole, u=random.uniform(-1.0, 1.0, start.u.size) * scale)
+        result["u0"] = replace(nothing, u=whole.u)
+    dp, of_fields = np.zeros(start.p.size), {}
+    for name, (first, shape) in problem.fields.items():
+        of_fields.update(dict.fromkeys(range(first, first + math.prod(shape)), name))
+    for i in np.flatnonzero(asked.parameters).tolist():
+        step = _sizes(start.p)[i]
+        dp[i] = random.uniform(-1.0, 1.0) * step
+        if i in of_fields:
+            name = f"field {of_fields[i]!r}"
+            alone = result[name].p.copy() if name in result else np.zeros(dp.size)
+            alone[i] = dp[i]
+        else:
+            name, alone = f"parameter {problem.param_names[i]!r}", np.zeros(dp.size)
+            alone[i] = step
+        result[name] = replace(nothing, p=alone)
+    data = _scaled_to(spec, _random_data(gradient, random))
+    for name, records in data.items():
+        result[f"data {name!r}"] = replace(nothing, data={name: records})
+    return {"all inputs": replace(whole, p=dp, data=data), **result}

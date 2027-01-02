@@ -12,10 +12,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from algebraic_problem import METHODS, algebraic_problem, by_cell
 from algebraic_problem import coupled as node_of
 from earthsci_integrator import RunError, UnsupportedError, gradient, run
-from earthsci_integrator.adjoint import nodes, prepare
+from earthsci_integrator.adjoint import algebraic, prepare
 from earthsci_integrator.conformance import adjoint_checks
 from earthsci_integrator.conformance.adjoint_checks import (
     dot_product_mismatch,
@@ -104,10 +105,10 @@ def test_a_node_that_a_subcycle_repeats(alg):
 
 
 def test_checkpoints_farther_apart_change_nothing():
-    """The steps are replayed again bit for bit."""
+    """The spans are longer, so the programs that replay the steps and go back are others."""
     first, second = (gradient(differentiated(coupled("TRBDF2"), every=n)) for n in (1, 3))
-    np.testing.assert_array_equal(first.u0, second.u0)
-    np.testing.assert_array_equal(first.p, second.p)
+    assert_agree(first.u0, second.u0)
+    assert_agree(first.p, second.p)
 
 
 def refused(match, node, **options):
@@ -153,19 +154,19 @@ def test_a_transposed_system_without_a_solution_names_its_node_and_place(whole, 
 
 @pytest.mark.parametrize("restart,maxiter", [(None, None), (5, 17)])
 def test_reverse_initialization_keeps_gmres(monkeypatch, restart, maxiter):
-    original = nodes.transposed_solver
+    original = algebraic.transposed_solver
     seen = []
 
-    def checked(linearization, *args):
+    def checked(linearization, *args, **options):
         assert isinstance(linearization.solver, LeafGMRES)
         assert isinstance(linearization.layout, SparseBlockLayout)
         (solver,) = linearization.solver.solvers
         assert solver.restart == (restart or 30)
         assert solver.maxiter == (maxiter or 300)
         seen.append(linearization.layout.shape)
-        return original(linearization, *args)
+        return original(linearization, *args, **options)
 
-    monkeypatch.setattr(nodes, "transposed_solver", checked)
+    monkeypatch.setattr(algebraic, "transposed_solver", checked)
     node = coupled("Rodas4")
     spec = LinsolveSpec(kind="gmres", precond="none", restart=restart, maxiter=maxiter)
     method = replace(node.initialize, linsolve=spec)

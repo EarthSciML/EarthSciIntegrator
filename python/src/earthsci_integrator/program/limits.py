@@ -134,12 +134,17 @@ class StepLimits:
         inputs: SegmentInputs,
         handed: "HandedToLimits",
     ) -> tuple[Carry, jax.Array]:
-        """Return the end of the interval from `t`, which is recorded, and at most `stop`."""
+        """Return the end of the interval from `t`, at most `stop`.
+
+        A run that keeps its history records the interval.
+        """
         carry, least, reason = self.smallest(carry, t, inputs, handed)
         limited = least <= stop - t
         _, lands = stop_rule(jnp, t, jnp.where(limited, least, stop - t), stop)
         carry = self.fault(carry, t, ~lands & (t + least <= t), ReturnCode.DtLessThanMin)
         end = jnp.where(lands, stop, t + least)
+        if not self.context.options.history:
+            return carry, end
         row = IntervalRecords(
             node=jnp.int32(self.number),
             t=t,

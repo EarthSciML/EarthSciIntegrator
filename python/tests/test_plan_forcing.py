@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import (
     ConfigError,
     RunOptions,
@@ -231,7 +232,7 @@ def test_data_of_files_and_the_same_by_hand(origin, t0, dt, tmp_path):
     assert made.compilations == 1
     np.testing.assert_array_equal(made.states, again.states)
     assert made.tape == again.tape
-    np.testing.assert_array_equal(replay(spec, made.tape).states, made.states)
+    assert_agree(replay(spec, made.tape).states, made.states)
 
     # An independent integration in small steps. It is good to 1e-9, and the runs' error is
     # below 1e-7. A record in the wrong place changes the result by 1e-3.
@@ -676,7 +677,7 @@ def test_a_step_limit_that_reads_data(nodes, tmp_path):
         expected.append((t, h))
         t = stop if h >= stop - t - 1e-6 else t + h
     np.testing.assert_allclose([(r.t, r.dt) for r in macro], expected, rtol=1e-12)
-    np.testing.assert_array_equal(replay(plan, result.tape).states, result.states)
+    assert_agree(replay(plan, result.tape).states, result.states)
 
 
 def test_a_cadence_that_is_not_that_of_the_source(tmp_path):
@@ -718,12 +719,6 @@ def test_the_gradient_of_a_run_whose_data_changes(alg, over, tmp_path):
     assert max(mismatch.macro_step, mismatch.whole_run) <= 1e-12
     error = finite_difference_error(spec, made, (1e-3, 1e-4, 1e-5))
     assert error.smallest <= 1e-6, error
-
-
-def test_the_gradient_by_data_is_refused(tmp_path):
-    wanted = {"functional": {"sum": "M.u", "over": "final"}, "wrt": ["forcing:M.G"]}
-    with pytest.raises(UnsupportedError, match=r"with respect to 'forcing:M\.G'"):
-        gradient(loaded(tmp_path, (0.0, HOUR), adjoint=wanted))
 
 
 def test_the_gradient_of_a_plan_that_was_made_without_one_is_refused(tmp_path):

@@ -19,14 +19,22 @@ from earthsci_integrator.conformance.adjoint_checks import (
     dot_product_mismatch,
     finite_difference_error,
 )
-from earthsci_integrator.host.tape import LeafRecord, MacroRecord, MapRecord
+from earthsci_integrator.host.tape import LeafRecord, MacroRecord, MapRecord, SolveRecord
 from earthsci_integrator.operators.interface import (
     MapEvaluation,
     MapProducts,
     no_document_fault,
     ok,
 )
-from earthsci_integrator.schedule import Adjoint, CheckpointOptions, Functional, LeafNode, walk
+from earthsci_integrator.schedule import (
+    Adjoint,
+    CheckpointOptions,
+    Functional,
+    LeafNode,
+    ScaleParameter,
+    SubcycleNode,
+    walk,
+)
 from earthsci_integrator.tableau import tableau
 from hand_built import plain_step
 from plain_transposable import ImplicitSteps, Solutions
@@ -66,6 +74,13 @@ def with_products(operator):
     operator.ft_vjp_u, operator.ft_vjp_p = transposed(of_time, 0), transposed(of_time, 1)
     operator.hess_u, operator.hess_p = of_jacobian(0), of_jacobian(1)
     operator.reads = operator.writes
+    if not hasattr(operator, "jac"):
+        writes = np.asarray(operator.writes)
+
+        def jac(u, p, t, forcing):
+            return ok(jax.jacfwd(lambda u: rhs(u, p, t, forcing))(u)[:, writes])
+
+        operator.jac, operator.ft = jac, lambda *arguments: ok(of_time(*arguments))
     return operator
 
 
@@ -123,6 +138,74 @@ def plain_functional(spec, tape):
     return value
 
 
+def _with_sizes(problem, node, p, sizes):
+    """Return the parameters with those that the node binds to a step or an interval."""
+    for name, kind in node.bind_dt.items():
+        p = jnp.asarray(p).at[problem.param_names.index(name)].set(sizes[kind])
+    return p
+
+
+def _solution(problem, node, record, u, p):
+    """Return the unknowns of a recorded solve as a function of the state and the parameters.
+
+    It is one Newton step from the recorded solution, with the elements that it has at a bound
+    set to that bound, so its derivative is that of the exact solution.
+    """
+    operator, equations = (each[node.operator] for each in (problem.operators, problem.algebraic))
+    for action in node.method.recover:
+        if isinstance(action, ScaleParameter):
+            taken = min(action.max, record.recover.count("scale_param"))
+            p = p.at[problem.param_names.index(action.name)].multiply(action.by**taken)
+    places = operator.writes
+    z = jnp.asarray(record.z)
+    held, bounds = np.zeros(places.size, bool), jnp.zeros(places.size)
+    observeds = {} if equations.observeds is None else equations.observeds.values(u, p)
+
+    def value(source):
+        if not isinstance(source, str):
+            return source
+        if source in problem.param_names:
+            return p[problem.param_names.index(source)]
+        return observeds[source]
+
+    for name, active in record.active.items():
+        own = np.searchsorted(places, problem.layout.positions(name))
+        for elements, source in zip(
+            (active.lower, active.upper), equations.bounds[name], strict=True
+        ):
+            chosen = own[list(elements)]
+            if chosen.size:
+                held[chosen] = True
+                whole = jnp.broadcast_to(value(source), own.shape)
+                bounds = bounds.at[chosen].set(whole[np.array(elements)])
+
+    def residual(z, u, p):
+        g = operator.rhs(u.at[places].set(z), p, 0.0, ()).value
+        return jnp.where(held, z - bounds, g)
+
+    fixed = jax.lax.stop_gradient((u, p))
+    matrix = jax.jacfwd(lambda z: operator.rhs(fixed[0].at[places].set(z), fixed[1], 0.0, ()).value)
+    matrix = jnp.where(held[:, None], jnp.eye(places.size), matrix(z))
+    return z - jnp.linalg.solve(matrix, residual(z, u, p))
+
+
+def _before_limits(config):
+    """Return the ids of the nodes that run before the size of their interval is known.
+
+    Those are the children of a `sequence` up to the one that `after` names, and they run over
+    an interval of no length.
+    """
+    found = set()
+    for node, after in (
+        (config.schedule, config.step.after),
+        *((n.child, n.after) for n in walk(config.schedule) if isinstance(n, SubcycleNode)),
+    ):
+        if after is not None:
+            ids = [child.id for child in node.children]
+            found.update(ids[: ids.index(after) + 1])
+    return found
+
+
 def _functional_on(spec, tape, solutions):
     problem, functional = spec.problem, spec.config.adjoint.functional
     nodes = {node.id: node for node in walk(spec.config.schedule)}
@@ -136,12 +219,21 @@ def _functional_on(spec, tape, solutions):
         if isinstance(node, LeafNode) and tableau(node.alg).family != "explicit_rk"
     }
 
+    lengths = {
+        record.path.split("/")[0]: record.dt
+        for record in tape.records
+        if isinstance(record, MacroRecord)
+    }
+
+    early = _before_limits(spec.config)
+
     def value(u, p):
+        run_p = p
         stages = solutions.of_a_run()
         y, total = jnp.append(u, 0.0), 0.0  # the last element is the integral
         pending = list(spec.output_times)
 
-        def right_hand_side(leaf):
+        def right_hand_side(leaf, p):
             def f(y, t):
                 slope = jnp.zeros_like(y)
                 for name in leaf.operators:
@@ -162,18 +254,26 @@ def _functional_on(spec, tape, solutions):
                 total += reached(record.t + record.dt)
                 continue
             node = nodes[record.path.partition("/")[2].partition("#")[0]]
-            if isinstance(record, MapRecord):
+            sizes = {"node": record.dt, "macro": lengths[record.path.split("/")[0]]}
+            if not isinstance(record, LeafRecord) and hasattr(node, "bind_dt"):
+                p = _with_sizes(problem, node, run_p, sizes)
+            if isinstance(record, SolveRecord):
+                new = _solution(problem, node, record, y[:-1], jnp.asarray(p))
+                y = y.at[problem.operators[node.operator].writes].set(new)
+            elif isinstance(record, MapRecord):
                 operator = problem.maps[node.operator]
-                new = operator.frozen(y[:-1], p, record.dt, np.array(record.mask))
+                dt = 0.0 if node.id in early else record.dt
+                new = operator.frozen(y[:-1], p, dt, np.array(record.mask))
                 y = y.at[operator.writes].set(new)
             elif isinstance(record, LeafRecord):
                 clips = dict(record.clips)
                 own = np.unique([problem.operators[name].writes for name in node.operators])
                 for k, (t, h) in enumerate(record.steps):
+                    p = _with_sizes(problem, node, run_p, {**sizes, "leaf": h})
                     if node.id in steps:
                         y = steps[node.id].take(y, p, t, h, stages)
                     else:
-                        y = plain_step(tableau(node.alg), right_hand_side(node), y, t, h)[0]
+                        y = plain_step(tableau(node.alg), right_hand_side(node, p), y, t, h)[0]
                     if k in clips:
                         y = y.at[own[list(clips[k])]].set(0.0)
                     if node is spec.config.schedule:
@@ -204,7 +304,8 @@ def assert_gradient_is_right(spec, tolerance=1e-12):
     exact, (by_u, by_p) = jax.value_and_grad(value, (0, 1))(start.u, start.p)
     assert abs(made.functional - exact) <= tolerance * abs(exact)
     assert differs(made.u0, by_u) <= tolerance
-    assert differs(made.p, by_p) <= tolerance
+    asked = np.isfinite(made.p)
+    assert differs(made.p[asked], by_p[asked]) <= tolerance
     mismatch = dot_product_mismatch(spec, made)
     assert mismatch.macro_step <= 1e-12
     assert mismatch.whole_run <= 1e-12

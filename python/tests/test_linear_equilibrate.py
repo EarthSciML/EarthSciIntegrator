@@ -75,11 +75,20 @@ P = 2.0
 RETRIES = {
     # Elimination of the scaled rows cancels to a number below the normal range.
     "pivot": ([[P**1022, 1 - P**-53], [P**1022, 1.0]], [P**1022, P**1022], [1.0, 0.0], False),
-    # The multiplier of the second row falls below the normal range.
-    "multiplier": (
+    # The multiplier of the second row falls below the normal range. A device that keeps such
+    # a number needs no retry, and both answers are right.
+    "subnormal multiplier": (
         [[1.5, 0.0], [P**-1021, 2.0]],
         [1.5 * P**100, 0.0],
         [P**100, -(P**-922)],
+        False,
+    ),
+    # Without exchanges the second pivot is 2**100, and the multiplier of the third row falls
+    # below every number.
+    "multiplier": (
+        [[P**-100, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, P**-800, P**200]],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, -(P**-1000)],
         False,
     ),
     "right-hand side overflows": (
@@ -123,7 +132,9 @@ def test_what_scaling_takes_out_of_range_is_solved_without_it(name, solver):
     np.testing.assert_allclose(x, expected, rtol=1e-15)
     # Only a failure of the factorization itself discards the scaled factors.
     kept = np.any(np.asarray(factors.scales) != 1)
-    assert kept == (name not in ("pivot", "multiplier"))
+    if name != "subnormal multiplier":
+        exchanges = getattr(solver, "pivot", True)
+        assert kept == (name != "pivot" and (name != "multiplier" or exchanges))
 
 
 def test_scaling_that_changes_nothing(rng):

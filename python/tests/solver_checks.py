@@ -4,6 +4,7 @@
 puts it into the solver's storage. A right-hand side is indexed (row, cell).
 """
 
+import math
 import time
 
 import jax
@@ -90,3 +91,40 @@ def seconds(solver, matrix, b):
         jax.block_until_ready(program(solver, matrix, b))
         times.append(time.perf_counter() - start)
     return min(times)
+
+
+def elements(solver, shape, size):
+    """Return how many array elements a factorization and two solves compute.
+
+    A device loop counts its body once for each pass. One whose number of passes the program
+    decides is a retry (`kernels.linear.equilibrate`), which makes one at most.
+    """
+    matrix, b = (jax.ShapeDtypeStruct(s, np.float64) for s in (shape, (size,)))
+    return _computed(jax.make_jaxpr(solve_both, static_argnums=0)(solver, matrix, b).jaxpr)
+
+
+def _computed(program):
+    total = 0
+    for equation in program.eqns:
+        values = jax.tree.leaves(equation.params, is_leaf=lambda x: hasattr(x, "jaxpr"))
+        parts = [getattr(x, "jaxpr", x) for x in values if hasattr(getattr(x, "jaxpr", x), "eqns")]
+        if parts:
+            passes = equation.params["length"] if equation.primitive.name == "scan" else 1
+            total += passes * sum(_computed(part) for part in parts)
+        elif equation.primitive.name == "dynamic_update_slice":
+            # It writes the update into the array it is given.
+            total += math.prod(equation.invars[1].aval.shape)
+        elif equation.primitive.name.startswith("scatter"):
+            total += math.prod(equation.invars[2].aval.shape)
+        else:
+            total += sum(math.prod(made.aval.shape) for made in equation.outvars)
+    return total
+
+
+def grows_in_proportion(count, size):
+    """Whether equal additions to a size add equal amounts to `count(size)`.
+
+    A count with a part that grows faster than the size adds more each time.
+    """
+    first, second, third, last = (count(k * size) for k in (1, 2, 3, 16))
+    return 0 < second - first == third - second and last - first == 15 * (second - first)

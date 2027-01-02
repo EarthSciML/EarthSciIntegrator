@@ -4,9 +4,9 @@
 tolerance for the first of them.
 """
 
-import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import UnsupportedError, gradient
 from implicit_gradients import (
     BLOCK_SOLVERS,
@@ -55,7 +55,7 @@ def test_the_products_that_are_needed():
     }
     for wrt, products in needed.items():
         object.__setattr__(spec.config.adjoint, "wrt", wrt)
-        np.testing.assert_array_equal(gradient(spec).u0, expected.u0)
+        assert_agree(gradient(spec).u0, expected.u0)
         for product in products:
             delattr(operator, product)
             with pytest.raises(UnsupportedError, match=f"'quadratic', which has no {product}"):

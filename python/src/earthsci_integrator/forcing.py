@@ -30,6 +30,11 @@ class DataBuffer:
     records_per_sample: Literal[1, 2] = 1
     source: str = "memory"
     """What messages call the place the values come from."""
+    units: str = ""
+    """Those the model declares, for what is written about the data."""
+    read_record_times: Callable[[int], tuple[float, ...]] | None = None
+    """Returns the model times of the records that a value holds, given the value's number, along
+    the records' axis. `None`: each value is one record, from the time it is in effect."""
 
     @classmethod
     def constant(cls, name: str, value: np.ndarray, source: str = "memory") -> "DataBuffer":
@@ -62,6 +67,23 @@ class DataBuffer:
     def __post_init__(self) -> None:
         if self.times.size == 0 or np.any(np.diff(self.times) <= 0):
             raise ConfigError(f"the times of the data {self.name!r} do not increase")
+
+    def record_times(self, number: int) -> tuple[float, ...]:
+        """Return the model times of the records that a value holds, which name the records.
+
+        That of the only record of data that never changes is minus infinity. Raises
+        `ConfigError` for values of two records that nothing tells the times of.
+        """
+        if self.read_record_times is not None:
+            times = self.read_record_times(number)
+        else:
+            times = (float(self.times[number]),)
+        if len(times) != self.records_per_sample:
+            raise ConfigError(
+                f"the data {self.name!r} from {self.source} has {self.records_per_sample} records "
+                f"in each value, and the times of {len(times)} are known"
+            )
+        return times
 
     def value(self, number: int) -> np.ndarray:
         """Read one value. Raises `ForcingReadError` when that fails."""

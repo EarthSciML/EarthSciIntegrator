@@ -5,7 +5,7 @@ states and parameters a document has, the order they are in, and its checks.
 """
 
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from math import prod
@@ -52,6 +52,8 @@ class CompiledDocument:
     """The name of each dimension of its arrays, where the document names them."""
     initial_names: frozenset[str] = frozenset()
     """What its `ic` equations read, directly or through observeds."""
+    fields: Mapping[str, np.ndarray] = field(default_factory=dict)
+    """The value of each of its array parameters that is an input of the program."""
 
     @property
     def shapes(self) -> dict[str, tuple[int, ...]]:
@@ -79,11 +81,13 @@ def compile_document(
     content: bytes,
     tspan: tuple[float, float],
     data: Mapping[str, np.ndarray] | None = None,
+    fields: Collection[str] = (),
 ) -> CompiledDocument:
     """Compile a derived document.
 
     `data` holds the arrays of data-fed parameters at the start of the run, which initial
-    values can depend on. An unknown that has no initial value starts as NaN.
+    values can depend on. An unknown that has no initial value starts as NaN. The array
+    parameters in `fields` are inputs of the program, and others are part of it.
 
     Raises `UnsupportedError` for a document that the compiler refuses.
     """
@@ -95,17 +99,29 @@ def compile_document(
     from earthsci_ast.errors import MissingInitialValueError
 
     document = json.loads(content)
+    own_fields = sorted(array_parameters(document) & set(fields))
+    initial_names = _initial_names(document)
+    unset: list[str] = []
 
     def build(u0: dict[str, float] | None) -> Any:
         return earthsci_ast.esm_problem(
-            document, tspan, compiler="jax", u0=u0, const_arrays=dict(data) if data else None
+            document,
+            tspan,
+            compiler="jax",
+            u0=u0,
+            const_arrays=dict(data) if data else None,
+            runtime_array_parameters=own_fields,
         )
 
     try:
         try:
             problem = build(None)
         except MissingInitialValueError as error:
-            problem = build(dict.fromkeys(error.names, float("nan")))
+            if initial_names & set(error.names):
+                raise
+            # The compiler takes NaN for no value, so the program is built with another number.
+            unset = error.names
+            problem = build(dict.fromkeys(unset, 0.0))
         program = earthsci_ast.rhs_program(problem)
     except earthsci_ast.CompilerRefusedRuleError as error:
         raise UnsupportedError(f"a rule of {path} ({error})") from error
@@ -114,7 +130,26 @@ def compile_document(
     parts = np.split(state, np.cumsum(sizes)[:-1])
     names = [block.name for block in program.state_layout]
     start = dict(zip(names, parts, strict=False))
-    return CompiledDocument(path, program, start, _index_sets(document), _initial_names(document))
+    start |= {name: np.full_like(start[name], np.nan) for name in unset}
+    held = zip(program.forcing_slots, program.source.default_forcing.buffers, strict=True)
+    return CompiledDocument(
+        path,
+        program,
+        start,
+        _index_sets(document),
+        initial_names,
+        {slot.name: np.asarray(values) for slot, values in held if slot.name in own_fields},
+    )
+
+
+def array_parameters(document: Mapping[str, Any]) -> set[str]:
+    """Return the array parameters of a document that no data feeds."""
+    return {
+        f"{component}.{name}"
+        for component, model in document.get("models", {}).items()
+        for name, variable in model.get("variables", {}).items()
+        if variable["type"] == "parameter" and variable.get("shape") and "update" not in variable
+    }
 
 
 def _index_sets(document: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
@@ -197,10 +232,13 @@ class BoundDocument:
     """The position in the model's parameters of each of its own. `None`: the same ones."""
     model_parameters: int
     """The number of the model's parameters. What follows them is not for this document."""
-    forcing: tuple[int, ...]
-    """The position in the model's forcing buffers of each of its own."""
+    forcing: tuple[int | slice, ...]
+    """The position in the model's forcing buffers of each of its own, or, for a field, the
+    positions of its elements in the model's parameters."""
     blocks: Mapping[str, Block] = field(repr=False)
     """Where the derivative of each state is in what it computes."""
+    index_sets: Mapping[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
+    """`CompiledDocument.index_sets`."""
 
     @classmethod
     def bind(
@@ -212,12 +250,14 @@ class BoundDocument:
         forcing: Sequence[str],
         observeds: Sequence[str] = (),
         component: str | None = None,
+        fields: Mapping[str, tuple[int, tuple[int, ...]]] | None = None,
     ) -> "BoundDocument":
         """Return what computes the derivatives of a document's states.
 
         With `component` these are only the states of that component, which are the outputs of
         the document and not states of the model. It takes the model's states, parameters and
         forcing buffers, and the values of those of `observeds` that the document has as states.
+        `fields` is `Problem.fields`.
         """
         import earthsci_ast
 
@@ -256,7 +296,7 @@ class BoundDocument:
         for state in program.state_layout:
             blocks[state.name] = (offset, prod(state.shape))
             offset += prod(state.shape)
-        names = list(parameters)
+        places = {name: place for place, name in enumerate(parameters)}
         index = []
         for name, default in document.defaults.items():
             if name not in parameters:
@@ -266,10 +306,13 @@ class BoundDocument:
                     f"{document.path} gives the parameter {name!r} the value {default}, and "
                     f"another document {parameters[name]}"
                 )
-            index.append(names.index(name))
-        same = index == list(range(len(names)))
+            index.append(places[name])
+        same = index == list(range(len(places)))
+        numbers: dict[str, int | slice] = {name: number for number, name in enumerate(forcing)}
+        for name, (start, shape) in (fields or {}).items():
+            numbers[name] = slice(start, start + prod(shape))
         slots = [slot.name for slot in document.program.forcing_slots]
-        if unknown := sorted(set(slots) - set(forcing)):
+        if unknown := sorted(set(slots) - numbers.keys()):
             raise ConfigError(f"{document.path} reads data the plan does not list: {unknown}")
         return cls(
             path=document.path,
@@ -278,10 +321,16 @@ class BoundDocument:
             written=parts(program.state_layout),
             read=parts(program.aux_layout),
             parameters=None if same else np.array(index, dtype=np.int64),
-            model_parameters=len(names),
-            forcing=tuple(list(forcing).index(name) for name in slots),
+            model_parameters=len(places),
+            forcing=tuple(numbers[name] for name in slots),
             blocks=blocks,
+            index_sets=document.index_sets,
         )
+
+    @property
+    def buffers(self) -> frozenset[int]:
+        """The model's forcing buffers that it reads."""
+        return frozenset(place for place in self.forcing if isinstance(place, int))
 
     @property
     def observeds(self) -> tuple[str, ...]:
@@ -290,8 +339,7 @@ class BoundDocument:
 
     def describe(self, check: int, details: Sequence[int]) -> str:
         """Return the code and the message of a check that failed."""
-        failed = self.program.program.checks[check]
-        return f"{failed.code}: {failed.template.format(*details)} in {failed.rule}"
+        return describe_check(self.program, check, details)
 
     def __call__(
         self,
@@ -310,31 +358,50 @@ class BoundDocument:
             made = [_elements(part, u, values or {}) for part in parts]
             return made[0] if len(made) == 1 else jnp.concatenate([u[:0], *made])
 
-        own = p if p.size == self.model_parameters else p[: self.model_parameters]
-        own = own if self.parameters is None else own[self.parameters]
         result, record = self.program.fragment(
-            vector(self.written),
-            vector(self.read),
-            own,
-            t,
-            tuple(forcing[i] for i in self.forcing),
+            vector(self.written), vector(self.read), *self.arguments(p, t, forcing)
         )
-        if not self.program.program.checks:
-            return Evaluation(result, no_document_fault())
-        number = jnp.where(record.index >= 0, jnp.int32(self.number), jnp.int32(-1))
-        return Evaluation(
-            result, DocumentFault(number, record.index, record.element, record.details)
+        return Evaluation(result, fault_of(self.program, self.number, record))
+
+    def arguments(
+        self, p: jax.Array, t: jax.Array, forcing: Forcing
+    ) -> tuple[jax.Array, jax.Array, Forcing]:
+        """Return its own parameters, the time and its own buffers, from the model's."""
+        own = p if p.size == self.model_parameters else p[: self.model_parameters]
+        return (
+            own if self.parameters is None else own[self.parameters],
+            t,
+            tuple(p[i] if isinstance(i, slice) else forcing[i] for i in self.forcing),
         )
 
     def take(self, values: jax.Array, names: Sequence[str]) -> jax.Array:
         """Return the elements of some states, one state after another."""
-        parts: list[Part] = []
-        for name in names:
-            parts = _joined(parts, self.blocks[name])
-        if parts == [(0, values.size)]:
-            return values
-        slices = [_elements(part, values, {}) for part in parts]
-        return slices[0] if len(slices) == 1 else jnp.concatenate([values[:0], *slices])
+        return take_blocks(self.blocks, values, names)
+
+
+def fault_of(program: Any, number: int, record: Any) -> DocumentFault:
+    """Return the failed check of an evaluation of the document with this number, if any."""
+    if not program.program.checks:
+        return no_document_fault()
+    document = jnp.where(record.index >= 0, jnp.int32(number), jnp.int32(-1))
+    return DocumentFault(document, record.index, record.element, record.details)
+
+
+def describe_check(program: Any, check: int, details: Sequence[int]) -> str:
+    """Return the code and the message of a check of a program that failed."""
+    failed = program.program.checks[check]
+    return f"{failed.code}: {failed.template.format(*details)} in {failed.rule}"
+
+
+def take_blocks(blocks: Mapping[str, Block], values: jax.Array, names: Sequence[str]) -> jax.Array:
+    """Return the blocks of some states from what a document computes, one after another."""
+    parts: list[Part] = []
+    for name in names:
+        parts = _joined(parts, blocks[name])
+    if parts == [(0, values.size)]:
+        return values
+    slices = [_elements(part, values, {}) for part in parts]
+    return slices[0] if len(slices) == 1 else jnp.concatenate([values[:0], *slices])
 
 
 def is_local_to(program: Any, sets: Sequence[str]) -> bool:

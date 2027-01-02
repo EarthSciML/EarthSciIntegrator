@@ -1,7 +1,7 @@
 """Replay: the states of a run again, from its tape.
 
-A replay is the same arithmetic on the same device, so its states are compared bit for bit.
-A tape of another implementation is replayed to that implementation's result, at the
+A replay is another program than the run, so its states are compared at the tolerance of
+spec/device.md §15. What it takes from the tape is compared exactly. A tape of another implementation is replayed to that implementation's result, at the
 tolerance of its conformance case.
 """
 
@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from agree import assert_agree, assert_checkpoints_agree
 from earthsci_integrator import ReplayMismatchError, UnsupportedError, replay, run
 from earthsci_integrator.conformance.cases import Suite, build_case, load_cases
 from earthsci_integrator.host.tape import (
@@ -38,22 +39,19 @@ def test_a_replay_repeats_the_run(name, tmp_path):
     tape = read_tape(tmp_path / "run.tape.jsonl")
     assert tape == forward.tape
     again = replay(spec, tape)
-    np.testing.assert_array_equal(again.states, forward.states)
+    assert_agree(again.states, forward.states)
     np.testing.assert_array_equal(again.times, forward.times)
     assert again.tape == tape
-    assert (again.accepted, again.rejected) == (forward.accepted, 0)
-    assert len(again.checkpoints) == len(forward.checkpoints)
-    for a, b in zip(again.checkpoints, forward.checkpoints, strict=True):
-        assert (a.macro_index, a.t) == (b.macro_index, b.t)
-        np.testing.assert_array_equal(a.u, b.u)
-        np.testing.assert_array_equal(a.p, b.p)
+    # The attempts that the run rejected are on the tape, and the replay does not make them.
+    assert (again.accepted, again.rejected) == (forward.accepted, forward.rejected)
+    assert_checkpoints_agree(again.checkpoints, forward.checkpoints)
 
 
 @pytest.mark.parametrize("compile_size", ["unrolled", "loop"])
 def test_either_form_of_the_program_repeats_its_own_run(compile_size):
     spec = recorded_spec("strang, subcycle and map", compile_size=compile_size)
     forward = run(spec)
-    np.testing.assert_array_equal(replay(spec, forward.tape).states, forward.states)
+    assert_agree(replay(spec, forward.tape).states, forward.states)
 
 
 def test_a_replay_from_other_values():
@@ -61,7 +59,7 @@ def test_a_replay_from_other_values():
     spec = recorded_spec("explicit, chosen")
     u0, p = 1.25 * spec.problem.u0, 0.5 * spec.problem.p
     forward = run(spec, u0=u0, p=p)
-    np.testing.assert_array_equal(replay(spec, forward.tape, u0=u0, p=p).states, forward.states)
+    assert_agree(replay(spec, forward.tape, u0=u0, p=p).states, forward.states)
     # The recorded steps are taken whatever the state is.
     other = replay(spec, forward.tape)
     assert other.tape == forward.tape

@@ -17,7 +17,7 @@ from ..kernels.controllers import Controller, ControllerState
 from ..kernels.linearized import Work
 from ..kernels.location import LocationCounts
 from ..operators.interface import Forcing
-from ..schedule import StepOptions, walk
+from ..schedule import SolveNode, StepOptions, walk
 from ..tableau import tableau
 from .context import BuildContext
 from .forcing import ForcingEpochs
@@ -40,7 +40,8 @@ class MacroClock(NamedTuple):
 class LeafCarry(NamedTuple):
     """What an adaptive leaf keeps between invocations.
 
-    Under a `dt_scope` of `cell` or `shard`, every array has a leading axis of units.
+    Under a `dt_scope` of `cell` or `shard`, every array has a leading axis of units. That of a
+    leaf in the groups of a `subcycle` node has a leading axis of groups.
     """
 
     dt: jax.Array
@@ -134,15 +135,15 @@ class Carry(NamedTuple):
     """Indexed by `adaptive_numbers`."""
     held: tuple[jax.Array, ...]
     """The held tendency of each frozen operator with a period, indexed by `held_numbers`. It
-    is NaN before the first."""
+    is NaN before the first. In groups it has a leading axis of them, as `leaves` and `warm`."""
     trial: TrialHolds
     """No trial goes beyond a macro step, so a checkpoint has none of it."""
     fired: jax.Array
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
     """f64: the model's initial value of the unknowns of each `solve` node, indexed by
-    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with `warm_start: "initial"` starts from them, and so does a
-    recovery that reverts to them."""
+    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with
+    `warm_start: "initial"` starts from them, and so does a recovery that reverts to them."""
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
     cursors: jax.Array
@@ -155,6 +156,9 @@ class Carry(NamedTuple):
     counts: Counts
     records: Records
     status: Status
+    watch: Any = None
+    """A `Watch`: the mode in which the leaf that is the whole schedule goes on, in a replay for an adjoint of
+    one that locates switching surfaces. Each of its steps is then an invocation of its own."""
     paused: Paused | None = None
     """`None` unless `BuildContext.in_parts` holds. It is read only in the middle of a macro
     step, so a checkpoint does not need it."""
@@ -223,6 +227,11 @@ class SolutionTable(NamedTuple):
     """f64[I, unknowns]."""
     last_pass: jax.Array
     """f64[I, elements]: the values of the states that `last_pass` sets."""
+    actions: jax.Array
+    """int32[I]: the recovery actions that were taken."""
+    active: jax.Array
+    """uint8[I, 2, bytes]: the unknowns at their lower and at their upper bounds, one bit each,
+    as `jnp.packbits` stores them."""
 
 
 class MacroParts(NamedTuple):
@@ -361,28 +370,45 @@ def initial_carry(
     # Copies, because a program may reuse the memory of the carry it is given.
     u = jnp.array(u0, copy=True)
     leaves = len(context.leaf_numbers)
+
+    def per_group[T](node_id: str, start: T) -> T:
+        """Return what a node starts with, for each group of a node in groups."""
+        if (group := context.group_of(node_id)) is None:
+            return start
+        count = group.frame.count
+        return jax.tree.map(lambda x: jnp.tile(x, (count, *(1 for _ in x.shape))), start)
+
+    def warm(node: SolveNode) -> jax.Array:
+        positions = context.positions(node)
+        if (group := context.group_of(node.id)) is not None:
+            frame, own = group.frame, group.context.positions(node)
+            positions = np.stack([frame.positions(each)[own] for each in range(frame.count)])
+        return jnp.asarray(context.problem.u0[positions], jnp.float64)
+
     carry = Carry(
         u=u,
         p=jnp.array(p, jnp.float64, copy=True),
         clock=MacroClock(jnp.int64(0), jnp.float64(t0), jnp.int32(0)),
         leaves=tuple(
-            LeafCarry(jnp.float64(jnp.nan), _controller(node).initial_state())
+            per_group(node.id, LeafCarry(jnp.float64(jnp.nan), _controller(node).initial_state()))
             for node in walk(context.config.schedule)
             if node.id in context.adaptive_numbers and isinstance(node, StepOptions)
         ),
         held=tuple(
-            jnp.full(context.problem.operators[operator].writes.size, jnp.nan, u.dtype)
-            for _, operator in context.held_numbers
+            per_group(
+                node_id,
+                jnp.full(
+                    context.owner(node_id).problem.operators[operator].writes.size, jnp.nan, u.dtype
+                ),
+            )
+            for node_id, operator in context.held_numbers
         ),
         trial=TrialHolds(
             tuple(jnp.zeros(each.shape, each.dtype) for each in context.trial_observeds.values()),
             tuple(jnp.bool_(False) for _ in context.trial_observeds),
         ),
         fired=jnp.full(len(context.every_numbers), t0, jnp.float64),
-        warm=tuple(
-            jnp.asarray(context.problem.u0[context.positions(node)], jnp.float64)
-            for node in (*context.solves, *context.initializations)
-        ),
+        warm=tuple(map(warm, (*context.solves, *context.initializations))),
         integrals=jnp.zeros(0 if context.integrand is None else 1, jnp.float64),
         cursors=initial_cursors(context),
         invocations=jnp.zeros(leaves, jnp.int32),
@@ -432,6 +458,7 @@ def record_buffers(
     masks: tuple[int, ...] | None = None,
     solutions: tuple[int, ...] | None = None,
     checkpoints: int = 0,
+    states: int = 0,
 ) -> Records:
     """Return empty record buffers for a run, with the given number of rows in each.
 
@@ -447,6 +474,7 @@ def record_buffers(
         dtype=carry.u.dtype,
         clips=(clips, context.clip_bytes),
         intervals=intervals,
+        states=states,
         masks=tuple(zip(masks or [0] * len(widths), widths, strict=True)),
         solutions=tuple(
             (rows, *of_node)
@@ -457,6 +485,7 @@ def record_buffers(
         checkpoints=jax.tree.map(
             lambda x: jnp.zeros((checkpoints, *x.shape), x.dtype), Boundary.of(carry)
         ),
+        grouped=bool(context.groups),
     )
 
 

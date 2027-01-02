@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
-STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS, MASKS = range(6)
+STEPS, RECOVERIES, SAMPLES, CLIPS, INTERVALS, STATES, MASKS = range(7)
 """The position of each buffer's count in `Records.fill`. The buffers of map decisions have
 the positions from `MASKS` on, and those of solutions follow them."""
 
@@ -102,15 +102,15 @@ class Kept(NamedTuple):
     """`StepResult.kept` of every row of each leaf's table, indexed by
     `BuildContext.table_numbers`. Every array has a leading axis of rows."""
     states: tuple[jax.Array, ...]
-    """[invocations, degrees of freedom]: the model state before each invocation of each map, or
-    after each initialization of a `coupled` node, indexed by `BuildContext.map_numbers`."""
+    """[invocations, degrees of freedom]: the model state before each invocation of each map or
+    `solve` node, or after each initialization of a `coupled` node, indexed by `BuildContext.map_numbers`."""
 
     def with_step(self, table: int, row: jax.Array, step: Any) -> "Kept":
         """Return this with what a step of a leaf keeps."""
         return self._replace(steps=_with_row(self.steps, table, row, step))
 
     def with_state(self, number: int, row: jax.Array, u: jax.Array) -> "Kept":
-        """Return this with the model state of an invocation of a map or an initialization."""
+        """Return this with the model state of an invocation of a node."""
         return self._replace(states=_with_row(self.states, number, row, u))
 
 
@@ -138,6 +138,9 @@ class Records(NamedTuple):
     never asks for more of them than there are slots."""
     samples: jax.Array
     """[slots, degrees of freedom]: the model state at output times inside a macro step."""
+    states: jax.Array
+    """[S, degrees of freedom]: the model state after each accepted step of each leaf, in
+    execution order. Without rows unless `BuildContext.keeps_states` holds."""
     fill: jax.Array
     """int32[MASKS + maps + solves]: the rows in use, indexed by `STEPS` and the constants
     beside it."""
@@ -148,6 +151,11 @@ class Records(NamedTuple):
     """bool: whether a record did not fit."""
     kept: Kept | None = None
     """`None` except in the replay that an adjoint needs."""
+    groups: tuple[jax.Array, ...] | None = None
+    """int32[rows, 2] for each buffer, indexed as `fill`: of a row that a group of a `subcycle` node
+    made, the first row of the node's invocation and the group. Both are -1 for any other row.
+    The groups of an invocation make their rows at the same time, and the host puts them in
+    order. `None` in a run without groups."""
 
 
 def empty_records(
@@ -162,13 +170,17 @@ def empty_records(
     masks: tuple[tuple[int, int], ...] = (),
     solutions: tuple[tuple[int, int, int], ...] = (),
     checkpoints: Any = (),
+    states: int = 0,
+    grouped: bool = False,
 ) -> Records:
     """Return empty buffers of the given lengths, any of which may be 0.
 
-    `clips` and each entry of `masks` give the rows and the bytes of a row. Each entry of
+    `grouped` says whether the run has groups. `clips` and each entry of `masks` give the rows and the bytes of a row. Each entry of
     `solutions` gives the rows, the unknowns and the elements of `last_pass`.
     """
     buffers = MASKS + len(masks) + len(solutions)
+    rows = [steps, recoveries, 0, clips[0], intervals, states]
+    rows += [*(mask[0] for mask in masks), *(solution[0] for solution in solutions)]
     return Records(
         steps=StepRecords(
             leaf=jnp.zeros(steps, jnp.int32),
@@ -208,9 +220,11 @@ def empty_records(
         ),
         checkpoints=checkpoints,
         samples=jnp.zeros((samples, state_size), dtype),
+        states=jnp.zeros((states, state_size), dtype),
         fill=jnp.zeros(buffers, jnp.int32),
         needed=jnp.zeros(buffers, jnp.int32),
         full=jnp.bool_(False),
+        groups=tuple(jnp.full((each, 2), -1, jnp.int32) for each in rows) if grouped else None,
     )
 
 
@@ -244,6 +258,12 @@ def append_clip(records: Records, leaf: int, step: jax.Array, clipped: jax.Array
     return _appended(records._replace(clips=clips), CLIPS, states.shape[0])
 
 
+def append_state(records: Records, u: jax.Array) -> Records:
+    """Return `records` with the model state after an accepted step added."""
+    states = _set_row(records.states, records.fill[STATES], u)
+    return _appended(records._replace(states=states), STATES, states.shape[0])
+
+
 def append_interval(records: Records, row: IntervalRecords) -> Records:
     """Return `records` with one macro step or substep added. `row` holds scalars."""
     intervals = _write_row(records.intervals, row, records.fill[INTERVALS])
@@ -265,6 +285,83 @@ def append_solution(records: Records, number: int, row: SolutionRecords) -> Reco
     solutions[number] = _write_row(solutions[number], row, records.fill[position])
     capacity = solutions[number].z.shape[0]
     return _appended(records._replace(solutions=tuple(solutions)), position, capacity)
+
+
+def append_lanes(
+    records: Records,
+    lanes: Records,
+    group: jax.Array,
+    *,
+    first: jax.Array,
+    share: int,
+    masks: int,
+    solutions: int,
+) -> Records:
+    """Return `records` with the rows that some groups have made, each in the buffers of a lane.
+
+    Every array of `lanes` has a leading axis of lanes, and `group` is int32[lanes]. `first` is
+    the `fill` of the records when the node's invocation began. The buffers of `records` have `share`
+    times the rows of a lane's. `masks` and `solutions` say which are the first of those buffers
+    that the groups fill.
+    """
+    fill, needed, full = records.fill, records.needed, records.full | jnp.any(lanes.full)
+    assert records.groups is not None  # a run with groups has them
+    tags = list(records.groups)
+
+    def add[T](position: int, own: int, buffers: T, rows: T) -> T:
+        nonlocal fill, needed, full
+        size = jax.tree.leaves(buffers)[0].shape[0]
+        each = jax.tree.leaves(rows)[0].shape[1]
+        asked, made = lanes.needed[:, own], lanes.fill[:, own]
+        # A lane's buffer that is too small grows with that of the run.
+        least = jnp.where(jnp.any(asked > each), jnp.max(asked) * share, 0)
+        end = fill[position] + jnp.sum(made, dtype=jnp.int32)
+        needed = needed.at[position].set(
+            jnp.maximum(needed[position] + jnp.sum(asked, dtype=jnp.int32), least)
+        )
+        full |= end > size
+        if size and each:
+            row = jnp.arange(each)
+            starts = fill[position] + jnp.cumsum(made, dtype=jnp.int32) - made
+            places = jnp.where(row < made[:, None], starts[:, None] + row, size).ravel()
+            tag = jnp.stack([jnp.broadcast_to(first[position], group.shape), group], axis=1)
+            tags[position] = (
+                tags[position].at[places].set(jnp.repeat(tag, each, axis=0), mode="drop")
+            )
+            buffers = jax.tree.map(
+                lambda x, y: x.at[places].set(y.reshape(places.size, *y.shape[2:]), mode="drop"),
+                buffers,
+                rows,
+            )
+        fill = fill.at[position].set(jnp.minimum(end, size))
+        return buffers
+
+    made = lanes.fill[:, STEPS]
+    before = fill[STEPS] + jnp.cumsum(made, dtype=jnp.int32) - made
+    clips = lanes.clips._replace(step=lanes.clips.step + before[:, None])
+    all_masks, all_solutions = list(records.masks), list(records.solutions)
+    for k, mask in enumerate(lanes.masks):
+        all_masks[masks + k] = add(MASKS + masks + k, MASKS + k, all_masks[masks + k], mask)
+    for k, solution in enumerate(lanes.solutions):
+        all_solutions[solutions + k] = add(
+            MASKS + len(all_masks) + solutions + k,
+            MASKS + len(lanes.masks) + k,
+            all_solutions[solutions + k],
+            solution,
+        )
+    return records._replace(
+        steps=add(STEPS, STEPS, records.steps, lanes.steps),
+        recoveries=add(RECOVERIES, RECOVERIES, records.recoveries, lanes.recoveries),
+        clips=add(CLIPS, CLIPS, records.clips, clips),
+        intervals=add(INTERVALS, INTERVALS, records.intervals, lanes.intervals),
+        states=add(STATES, STATES, records.states, lanes.states),
+        masks=tuple(all_masks),
+        solutions=tuple(all_solutions),
+        groups=tuple(tags),
+        fill=fill,
+        needed=needed,
+        full=full,
+    )
 
 
 def write_checkpoint(records: Records, slot: jax.Array, boundary: Any) -> Records:

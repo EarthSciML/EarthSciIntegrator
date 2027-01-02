@@ -1,7 +1,8 @@
 """Restart files and output streams of `coupled` nodes with algebraic operators.
 
-A resumed run has the bits of the uninterrupted one (spec/device.md §15), so these comparisons have
-no tolerance.
+A resumed run has the bits of the uninterrupted one (spec/device.md §15), so those comparisons have
+no tolerance. A run with a record inside a macro step, or with other operators, is another program,
+and agrees at the tolerance of that section.
 """
 
 import json
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 
 import algebraic_problem as system
+from agree import assert_agree, assert_checkpoints_agree, assert_same_choices
 from algebraic_problem import METHODS, algebraic_problem, by_cell, coupled, root_of
 from earthsci_integrator import RunOptions, gradient, load_plan, run
 from earthsci_integrator.host.restart import files_in
@@ -33,7 +35,6 @@ from hand_built import Formula, failing, leaf, with_operators
 from plain_adjoint import differentiating
 from plain_run import spec_of
 from planner import PLANNER, needs_compiler, needs_planner
-from recorded_runs import assert_same_checkpoints
 from run_files import (
     needs_writer,
     read_stream,
@@ -183,14 +184,13 @@ def test_a_record_inside_a_macro_step_changes_nothing(tmp_path, alg, step):
     silent, writing = run(spec), run(streamed(spec, own))
     assert silent.succeeded
     assert silent.solves.attempts == 2
-    assert repr(writing.tape.records) == repr(silent.tape.records)
+    assert_same_choices(writing, silent)
     for name in ("accepted", "rejected", "rhs_calls", "jacobians", "factorizations", "solves"):
         assert getattr(writing, name) == getattr(silent, name), name
-    np.testing.assert_array_equal(writing.states, silent.states)
-    assert_same_checkpoints(writing.checkpoints, silent.checkpoints)
+    assert_checkpoints_agree(writing.checkpoints, silent.checkpoints)
     times, rows = read_stream(problem, own)
     np.testing.assert_array_equal(times, [0.0, 0.2, 0.7, 1.0])
-    np.testing.assert_array_equal(rows, silent.states[[0, 1, 3, 4]])
+    np.testing.assert_array_equal(rows, writing.states[[0, 1, 3, 4]])
 
 
 @pytest.mark.parametrize("alg", ["Rodas4", "TRBDF2"])
@@ -203,8 +203,8 @@ def test_the_gradient_of_a_run_with_a_record_inside_a_macro_step(tmp_path, alg):
     spec = differentiating(spec, "y", "final", wrt=("u0", "params:numeric"))
     own = sink(problem, tmp_path / "out", (0.2, 0.7))
     silent, writing = gradient(spec), gradient(streamed(spec, own))
-    np.testing.assert_array_equal(writing.u0, silent.u0)
-    np.testing.assert_array_equal(writing.p, silent.p)
+    assert_agree(writing.u0, silent.u0)
+    assert_agree(writing.p, silent.p)
     np.testing.assert_array_equal(read_stream(problem, own)[0], [0.0, 0.2, 0.7])
 
 
@@ -235,16 +235,18 @@ def test_a_first_solve_that_fails_keeps_what_the_run_reached(tmp_path):
     assert (failed.retcode, failed.failure.node) == ("InitialFailure", "own")
     assert (failed.failure.macro_step, failed.failure.time, failed.final_time) == (2, 0.5, 0.5)
     np.testing.assert_array_equal(failed.times, [0.0, 0.25, 0.5])
-    np.testing.assert_array_equal(failed.states, whole.states[:3])
-    np.testing.assert_array_equal(failed.final_state, whole.states[2])
+    assert_agree(failed.states, whole.states[:3])
+    np.testing.assert_array_equal(failed.final_state, failed.states[2])
     np.testing.assert_array_equal(read_stream(hard, own)[1], failed.states)
     assert len(files_in(tmp_path / "split" / "files")) == 2
 
     rest, own = job("split", easy, "latest")
-    np.testing.assert_array_equal(rest.states[1:], whole.states[3:])
+    # The file has the bits of the program with the other kick.
+    assert_agree(rest.states[1:], whole.states[3:])
     assert rest.solves == whole.solves
-    for found, wanted in zip(read_stream(easy, own), read_stream(easy, expected), strict=True):
-        np.testing.assert_array_equal(found, wanted)
+    (found, rows), (wanted, others) = read_stream(easy, own), read_stream(easy, expected)
+    np.testing.assert_array_equal(found, wanted)
+    assert_agree(rows, others)
 
 
 @pytest.mark.parametrize("step", STEPS)
@@ -267,12 +269,13 @@ def test_a_step_that_fails_after_a_record_inside_its_macro_step(tmp_path, alg, s
     assert (result.failure.node, result.failure.macro_step) == ("root", 1)
     assert 0.7 < result.failure.time <= 0.9
     np.testing.assert_array_equal(result.times, [0.0, 0.2, 0.5, 0.7])
-    np.testing.assert_array_equal(result.states, whole.states[:4])
+    assert_agree(result.states, whole.states[:4])
     found, rows = read_stream(problem, own)
     np.testing.assert_array_equal(found, result.times)
     np.testing.assert_array_equal(rows, result.states)
     assert (result.final_time, len(result.checkpoints)) == (0.5, 2)
-    np.testing.assert_array_equal(result.final_state, whole.checkpoints[1].u)
+    np.testing.assert_array_equal(result.final_state, result.checkpoints[1].u)
+    assert_agree(result.final_state, whole.checkpoints[1].u)
 
 
 # A plan

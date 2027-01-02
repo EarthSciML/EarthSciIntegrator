@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import (
     ConfigError,
     RunError,
@@ -111,7 +112,7 @@ def test_a_step_that_was_not_computed():
     computed = steps.computed.copy()
     computed[4] = False
     clock = replace(clock, leaves=(replace(steps, computed=computed),))
-    result = sweep.run(clock, made.run.checkpoints)
+    result, _ = sweep.run(clock, made.run.checkpoints)
 
     records, row = [], 0
     for record in made.run.tape.records:
@@ -178,13 +179,14 @@ def test_what_wrt_asks_for(wrt, state, parameters):
     adjoint_ = replace(spec.config.adjoint, wrt=wrt)
     made = gradient(replace(spec, config=replace(spec.config, adjoint=adjoint_)))
     if state:
-        np.testing.assert_array_equal(made.u0, whole.u0)
+        assert_agree(made.u0, whole.u0)
     else:
         assert made.u0 is None
     if parameters is None:
         assert made.p is None
     else:
-        np.testing.assert_array_equal(made.p, np.where(parameters, whole.p, np.nan))
+        assert np.isnan(made.p).tolist() == [not wanted for wanted in parameters]
+        assert_agree(made.p[parameters], whole.p[parameters])
 
 
 def test_a_state_gradient_needs_no_product_of_the_parameters():
@@ -195,7 +197,7 @@ def test_a_state_gradient_needs_no_product_of_the_parameters():
         gradient(spec)
     adjoint_ = replace(spec.config.adjoint, wrt=("u0",))
     made = gradient(replace(spec, config=replace(spec.config, adjoint=adjoint_)))
-    np.testing.assert_array_equal(made.u0, expected)
+    assert_agree(made.u0, expected)
 
 
 def test_without_compiling():
@@ -219,7 +221,6 @@ def in_sequence(*children):
 QUADRATIC = leaf("child", "quadratic")
 REFUSED = {
     "the adjoint of the every node": EveryNode(id="part", child=QUADRATIC, period=0.5),
-    "the adjoint of the option bind_dt": leaf("part", "quadratic", bind_dt={"p0": "leaf"}),
     "the adjoint of a map that sets parameters": MapNode(id="part", operator="swap"),
 }
 
@@ -261,7 +262,7 @@ def test_configurations_that_are_refused(nothing_runs):
     with pytest.raises(ConfigError, match="'params:q' matches no parameter"):
         gradient(with_adjoint(wrt=("params:q",)))
     for entry in ("fields:x", "forcing:x"):
-        with pytest.raises(UnsupportedError, match=entry):
+        with pytest.raises(ConfigError, match=f"{entry}' matches no"):
             gradient(with_adjoint(wrt=(entry,)))
     with pytest.raises(ConfigError, match="no state 'z'"):
         functional = replace(spec.config.adjoint.functional, variable="z")

@@ -6,7 +6,7 @@ starts with none and gives up all of them at its end, so nothing is left of them
 macro step.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
 
@@ -29,6 +29,10 @@ class KeptJacobians:
         """A replay has none, because its solves take their solutions from the tape."""
         solves = [] if context.replayed else _keeping(node.child)
         return cls({solve.id: Invocation.of(solve, context) for solve in solves})
+
+    def shared(self, context: BuildContext) -> BuildContext:
+        """Return the context in which the solves are built, which use the same invocations."""
+        return replace(context, kept_solves=self.solves) if self.solves else context
 
     def enter(self, carry: Carry) -> Carry:
         """Return the carry at the start of an invocation."""

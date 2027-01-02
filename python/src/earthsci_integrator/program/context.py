@@ -6,7 +6,7 @@ is built, and every part of the runtime takes them from here.
 
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, cast
 
@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..errors import ConfigError
+from ..errors import ConfigError, UnsupportedError
 from ..operators.interface import MapOperator, ReadingMap, SamplingOperator
 from ..problem import Problem, RunOptions, RunSpec, StateVariable
 from ..schedule import (
@@ -38,6 +38,7 @@ from .integrands import Integrand
 from .storage import unique_indices
 
 if TYPE_CHECKING:
+    from ..operators.groups import GroupFrame
     from .solve_attempts import Invocation
 
 
@@ -104,9 +105,27 @@ class BuildContext:
     kept_solves: Mapping[str, "Invocation"] = field(default_factory=dict)
     """The solves that keep Jacobians in the enclosing subcycle, by node id."""
     map_numbers: Mapping[str, int] = field(default_factory=dict)
-    """`map` nodes, and `coupled` nodes with algebraic unknowns, in a replay for an adjoint only.
+    """`map` and `solve` nodes, and `coupled` nodes with algebraic unknowns, in a replay for an adjoint only.
     It keeps a model state for each of their invocations, which their cursors count. These
     follow those of the tables."""
+
+    @cached_property
+    def groups(self) -> Mapping[str, "GroupContext"]:
+        """For each `subcycle` node with `group`, by its id, the run of one of its groups."""
+        nodes = [node for node in walk(self.config.schedule) if isinstance(node, SubcycleNode)]
+        return {node.id: GroupContext.of(node, self) for node in nodes if node.group}
+
+    def group_of(self, node_id: str) -> "GroupContext | None":
+        """Return the run of a group that has a node, if one does."""
+        for group in self.groups.values():
+            if node_id in group.context.node_numbers and node_id != group.node.id:
+                return group
+        return None
+
+    @property
+    def keeps_states(self) -> bool:
+        """Whether the program records the model state after every accepted step."""
+        return self.options.accepted_states and not self.for_adjoint
 
     @property
     def has_limited_steps(self) -> bool:
@@ -125,10 +144,11 @@ class BuildContext:
     @cached_property
     def trial_observeds(self) -> Mapping[tuple[str, str], jax.ShapeDtypeStruct]:
         """The observeds that a leaf below a `subcycle` node with `tolerance.hold` holds over each
-        trial, by the ids of the leaf and the observed: the entries of `Carry.trial`."""
+        trial, by the ids of the leaf and the observed: the entries of `Carry.trial`. Those of a
+        leaf in a group are in `groups`."""
         found = {}
-        for node in walk(self.config.schedule):
-            if not isinstance(node, SubcycleNode) or node.tolerance is None:
+        for node in walk(self.config.schedule, into_groups=False):
+            if not isinstance(node, SubcycleNode) or node.group or node.tolerance is None:
                 continue
             for leaf in walk(node.child):
                 for name in leaf.evaluated if isinstance(leaf, StepOptions) else ():
@@ -189,7 +209,12 @@ class BuildContext:
         kept = self.problem.kept
         shapes = [buffer.shape for buffer in self.problem.forcing]
         shapes += [] if kept is None else [(size,) for size in kept.sizes.values()]
-        return tuple(jax.ShapeDtypeStruct(shape, np.float64) for shape in shapes)
+        made = [jax.ShapeDtypeStruct(shape, np.float64) for shape in shapes]
+        if (frame := self.problem.frame) is not None:
+            # An operator of a group reads the state around it and its cell too.
+            made.append(jax.ShapeDtypeStruct((frame.whole.size,), self.problem.u0.dtype))
+            made.append(jax.ShapeDtypeStruct((len(frame.sets),), np.int32))
+        return tuple(made)
 
     def ready_map(self, name: str) -> MapOperator:
         """Return a map operator that can be traced to learn the shape or size of a call.
@@ -212,15 +237,20 @@ class BuildContext:
         """
         if not self.options.history:
             return {}
-        problem, t = self.problem, jax.ShapeDtypeStruct((), np.float64)
-        forcing = self.buffer_shapes
-        sizes = {
-            node.id: jax.eval_shape(
-                self.ready_map(node.operator).apply, problem.u0, problem.p, t, t, forcing
-            ).mask.size
-            for node in walk(self.config.schedule)
-            if isinstance(node, MapNode)
-        }
+        t = jax.ShapeDtypeStruct((), np.float64)
+        sizes = {}
+        for node in walk(self.config.schedule):
+            if isinstance(node, MapNode):
+                own = self.owner(node.id)
+                made = jax.eval_shape(
+                    own.ready_map(node.operator).apply,
+                    own.problem.u0,
+                    own.problem.p,
+                    t,
+                    t,
+                    own.buffer_shapes,
+                )
+                sizes[node.id] = made.mask.size
         return {node_id: size for node_id, size in sizes.items() if size > 0}
 
     @cached_property
@@ -245,17 +275,26 @@ class BuildContext:
 
     @cached_property
     def solve_widths(self) -> tuple[tuple[int, int], ...]:
-        """For each `solve` node, the unknowns and the values of its `last_pass`."""
-        return tuple(
-            (self.positions(node).size, self.last_pass_positions(node).size) for node in self.solves
-        )
+        """For each `solve` node, the unknowns and the values of its `last_pass`, in each group
+        for a node in groups."""
+
+        def widths(node: SolveNode) -> tuple[int, int]:
+            own = self.owner(node.id)
+            return own.positions(node).size, own.last_pass_positions(node).size
+
+        return tuple(map(widths, self.solves))
+
+    def owner(self, node_id: str) -> "BuildContext":
+        """Return the context of the group that a node is in, or this one for another."""
+        group = self.group_of(node_id)
+        return self if group is None else group.context
 
     @cached_property
     def clip_bytes(self) -> int:
         """The bytes of a row of `ClipRecords.states`: a bit for each state of the largest leaf
         that clips its states, or 0 for a run that records no clipping."""
         sizes = [
-            self.positions(node).size
+            self.owner(node.id).positions(node).size
             for node in walk(self.config.schedule)
             if isinstance(node, StepOptions) and node.domain.clips
         ]
@@ -272,6 +311,76 @@ class BuildContext:
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class GroupContext:
+    """The run of one group of a `subcycle` node, as if it were the whole model.
+
+    Its nodes are numbered from 0, as those of every context. Everything that the run numbers is in
+    tree order, so what is below the node has consecutive numbers in the whole run.
+    """
+
+    node: SubcycleNode
+    whole: BuildContext
+    """That of the run."""
+    context: BuildContext
+    """Its schedule is the `subcycle` node without `group`, and its states are those of a group."""
+    first_node: int
+    """The number in the whole run of the first of `BuildContext.node_numbers`."""
+    first_leaf: int
+    first_adaptive: int
+    first_solve: int
+    first_held: int
+
+    @classmethod
+    def of(cls, node: SubcycleNode, whole: BuildContext) -> "GroupContext":
+        if node.id not in whole.problem.groups:
+            raise UnsupportedError(
+                "a subcycle with group over the operators of a hand-written problem", node.id
+            )
+        root = replace(node, group=(), group_dims={})
+        below = {each.id for each in walk(root)}
+
+        def own(numbers: Mapping[str, int]) -> tuple[dict[str, int], int]:
+            found = [name for name in numbers if name in below]
+            return _number(found), numbers[found[0]] if found else 0
+
+        nodes, first_node = own(whole.node_numbers)
+        leaves, first_leaf = own(whole.leaf_numbers)
+        adaptive, first_adaptive = own(whole.adaptive_numbers)
+        solves, first_solve = own(whole.solve_numbers)
+        held = [key for key in whole.held_numbers if key[0] in below]
+        context = BuildContext(
+            problem=whole.problem.groups[node.id],
+            config=replace(whole.config, schedule=root),
+            options=whole.options,
+            node_numbers=nodes,
+            leaf_numbers=leaves,
+            table_numbers={},
+            subcycle_numbers={},
+            adaptive_numbers=adaptive,
+            solve_numbers=solves,
+            every_numbers={},
+            held_numbers=_number(held),
+            integrand=None,
+        )
+        return cls(
+            node=node,
+            whole=whole,
+            context=context,
+            first_node=first_node,
+            first_leaf=first_leaf,
+            first_adaptive=first_adaptive,
+            first_solve=first_solve,
+            first_held=whole.held_numbers[held[0]] if held else 0,
+        )
+
+    @property
+    def frame(self) -> "GroupFrame":
+        frame = self.context.problem.frame
+        assert frame is not None
+        return frame
+
+
 def build_context(
     spec: RunSpec, *, replayed: bool = False, for_adjoint: bool = False
 ) -> BuildContext:
@@ -283,6 +392,11 @@ def build_context(
     root = spec.config.schedule
     check_chord(root)
     nodes = tuple(walk(root))
+    if replayed and (grouped := [n for n in nodes if isinstance(n, SubcycleNode) and n.group]):
+        # A replay serves a gradient, and the specification has none of them.
+        raise UnsupportedError(
+            "unsupported_subcycle_adjoint: the replay of a subcycle with group", grouped[0].id
+        )
     leaves = [node for node in nodes if isinstance(node, StepOptions)]
     timed = _with_host_times(root, spec.config.step.dt is not None)
     output = spec.config.output
@@ -328,7 +442,7 @@ def build_context(
             for node in nodes
             if for_adjoint
             and (
-                isinstance(node, MapNode)
+                isinstance(node, MapNode | SolveNode)
                 or (isinstance(node, CoupledNode) and node.initialization is not None)
             )
         ),

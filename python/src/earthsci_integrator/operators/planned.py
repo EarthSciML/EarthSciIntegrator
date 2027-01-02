@@ -44,7 +44,7 @@ class Sampler:
     @property
     def buffers(self) -> frozenset[int]:
         """The numbers of the forcing buffers it reads."""
-        return frozenset(self.document.forcing)
+        return self.document.buffers
 
     def __call__(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Samples:
         """Return the values of all of them. The document must read no observeds itself."""
@@ -146,7 +146,7 @@ class PlannedOperator:
         documents = [*own, *(sampler.document for sampler in self.samplers)]
         if self.switches is not None:
             documents += [self.switches.functions, *self.switches.shifted.values()]
-        return frozenset(i for document in documents if document for i in document.forcing)
+        return frozenset(i for document in documents if document for i in document.buffers)
 
     @property
     def held(self) -> tuple[str, ...]:
@@ -179,13 +179,16 @@ class PlannedOperator:
         self, document: BoundDocument, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing
     ) -> Evaluation:
         """Evaluate a document with the observeds that this operator is given."""
-        values = self.values
-        if self.switches is not None and p.size > document.model_parameters:
-            shifts = p[document.model_parameters :]
-            own = {name: shifts[places] for name, places in self.switches.shifts.items()}
-            values = {**values, **own}
+        values = {**self.values, **self._shifts(document, p)}
         self._require_values(document, values)
         return document(u, p, t, forcing, values)
+
+    def _shifts(self, document: BoundDocument, p: jax.Array) -> dict[str, jax.Array]:
+        """Return the shifts that follow the parameters, by the states of a document for them."""
+        if self.switches is None or p.size == document.model_parameters:
+            return {}
+        shifts = p[document.model_parameters :]
+        return {name: shifts[places] for name, places in self.switches.shifts.items()}
 
     def _require_values(self, document: BoundDocument, values: Mapping[str, jax.Array]) -> None:
         for name in document.observeds:
@@ -218,9 +221,17 @@ class PlannedOperator:
     def reads(self) -> np.ndarray:
         states = {variable.name: variable for variable in self.model.variables}
         # One band at a time: an operator can have thousands, each as large as its states.
-        bands = (read_band(raw, self.model) for raw in self.structure["bands"])
+        bands = (
+            self._band(number)
+            for number, raw in enumerate(self.structure["bands"])
+            if raw["col"] in states
+        )
         parts = [states[band.column].offset + np.unique(band.columns) for band in bands]
         return np.unique(np.concatenate([np.empty(0, np.int64), *parts]))
+
+    def _band(self, number: int) -> Band:
+        """Return the entries of a band of the plan between states of the model."""
+        return read_band(self.structure["bands"][number], self.model)
 
     @property
     def depends_on_t(self) -> bool:
@@ -301,7 +312,7 @@ class PlannedOperator:
         """The bands between coupled states, by their number in the plan, counted from 0."""
         coupled = {variable.name for variable in self._coupled}
         return {
-            number: read_band(raw, self.model)
+            number: self._band(number)
             for number, raw in enumerate(self.structure["bands"])
             if raw["col"] in coupled
         }
@@ -326,9 +337,6 @@ class PlannedOperator:
                 f"{self.jacobian.path} has no derivatives by "
                 f"{sorted(set(coupled) - own)}, which a leaf of operator {self.name!r} advances"
             )
-        # The document numbers the bands that it has.
-        has = [raw["col"] in own or not self.own_columns_only for raw in self.structure["bands"]]
-        fields = np.cumsum(has)
         layout, size = self.layout, self.layout.positions.size
         at = None
         if not isinstance(layout, DenseLayout):
@@ -339,11 +347,7 @@ class PlannedOperator:
                 at = inverse[positions]
         found = []
         for number, (rows, columns) in self._entries:
-            raw, band = self.structure["bands"][number], self._bands[number]
-            start = derivative_field(
-                self.jacobian, int(fields[number]), field_size(raw, coupled[band.row])
-            )
-            elements = band.elements
+            elements = self._sources(number)
             if isinstance(layout, DenseLayout):
                 places = rows * size + columns
             elif at is None:
@@ -353,8 +357,30 @@ class PlannedOperator:
                 advanced = (rows < size) & (columns < size)
                 elements = elements[advanced]
                 places = layout.places(rows[advanced], columns[advanced])
-            found.append((start + elements, places))
+            found.append((elements, places))
         return Placement.of(found, layout.shape)
+
+    def _elements(self, number: int) -> np.ndarray:
+        """Return which of the values that the Jacobian's document computes are the entries of a
+        band."""
+        assert self.jacobian is not None
+        raw, own = self.structure["bands"][number], set(self.entry["writes"])
+        # The document numbers the bands that it has.
+        has = [
+            not self.own_columns_only or each["col"] in own
+            for each in self.structure["bands"][: number + 1]
+        ]
+        row = next(state for state in self._coupled if state.name == raw["row"])
+        start = derivative_field(self.jacobian, sum(has), field_size(raw, row))
+        return start + self._bands[number].elements
+
+    def _sources(self, number: int) -> np.ndarray:
+        """Return which of the values of `_fields` are the entries of a band."""
+        return self._elements(number)
+
+    def _fields(self, values: jax.Array, forcing: Forcing) -> jax.Array:
+        """Return the values that are placed in the Jacobian from those of its document."""
+        return values
 
     @cached_property
     def _time_parts(self) -> tuple[tuple[slice, slice], ...]:
@@ -378,7 +404,7 @@ class PlannedOperator:
         if self.jacobian is None:
             raise UnsupportedError(f"a Jacobian of operator {self.name!r}, which has none")
         values, fault = self._evaluate(self._shifted(self.jacobian, p), u, p, t, forcing)
-        return Evaluation(self._placement.place(values), fault)
+        return Evaluation(self._placement.place(self._fields(values, forcing)), fault)
 
     def ft(self, u: jax.Array, p: jax.Array, t: jax.Array, forcing: Forcing) -> Evaluation:
         result = jnp.zeros(self.writes.size, u.dtype)
@@ -448,7 +474,7 @@ class PlannedMap:
     @property
     def buffers(self) -> frozenset[int]:
         """The numbers of the forcing buffers it reads."""
-        return frozenset(self.document.forcing)
+        return self.document.buffers
 
     def given(self, values: Mapping[str, jax.Array]) -> "PlannedMap":
         return replace(self, handed={**self.handed, **values})

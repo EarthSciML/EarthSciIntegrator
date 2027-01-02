@@ -12,16 +12,14 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from agree import assert_same_choices
 from earthsci_integrator import (
     ConfigError,
     ReplayMismatchError,
     Spans,
-    UnsupportedError,
-    gradient,
     replay,
     run,
 )
-from earthsci_integrator.adjoint.nodes import build_reverse
 from earthsci_integrator.host.tape import (
     EveryRecord,
     MacroRecord,
@@ -48,7 +46,7 @@ from earthsci_integrator.schedule import (
     walk,
 )
 from earthsci_integrator.tableau import tableau, tableau_names
-from hand_built import Formula, context_of, with_operators
+from hand_built import Formula, with_operators
 from interval_problem import (
     CHOSEN,
     FROZEN,
@@ -60,7 +58,6 @@ from interval_problem import (
 )
 from plain_run import spec_of
 from plain_schedule import PlainFailure, PlainSchedule, assert_same_run
-from test_adjoint_composites import SCHEDULES, run_of
 
 COURANT, GROWTH = ObservedLimit("Box.courant"), ExpressionLimit("growth", 1)
 LIMITED = MacroStep(limits=(COURANT, MaximumLimit(0.08), GROWTH))
@@ -298,8 +295,7 @@ def test_a_full_buffer_loses_nothing():
     small = Capacities(intervals=2, accepted_steps=2, macro_steps=3, checkpoints=2)
     with pytest.warns(RuntimeWarning, match="larger record buffers"):
         result = run(replace(spec, options=replace(spec.options, capacities=small)))
-    assert result.tape == whole.tape
-    np.testing.assert_array_equal(result.final_state, whole.final_state)
+    assert_same_choices(result, whole)
     assert len(result.checkpoints) == len(whole.checkpoints)
 
 
@@ -359,20 +355,3 @@ def test_a_limit_that_the_problem_does_not_have():
     node = sequence(leaf_of("own", "Heun"))
     with pytest.raises(ConfigError, match="no step limit 'other'"):
         run(spec_with(node, MacroStep(limits=(ObservedLimit("other"),))))
-
-
-def test_the_adjoints_are_refused():
-    own = leaf_of("own", "Heun")
-    for node, match in (
-        (every(own, 0.1), "adjoint of the every node"),
-        (
-            SubcycleNode(id="parts", child=own, limits=(COURANT,)),
-            "adjoint of a subcycle that chooses its substeps",
-        ),
-    ):
-        with pytest.raises(UnsupportedError, match=match):
-            build_reverse(node, context_of(problem(), node), False)
-    spec = run_of(SCHEDULES["sequence"])
-    config = replace(spec.config, step=MacroStep(limits=(MaximumLimit(0.1),)))
-    with pytest.raises(UnsupportedError, match=r"adjoint of step\.limits"):
-        gradient(replace(spec, config=config))

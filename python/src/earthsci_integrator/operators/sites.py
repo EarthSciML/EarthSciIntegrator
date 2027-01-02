@@ -221,13 +221,20 @@ class _Names:
             return None
         return _common([self.shape_of(argument) for argument in expression["args"]])
 
-    def cells(self, faq: Mapping[str, Any], offsets: bool) -> _Cells | None:
+    def cells(
+        self, faq: Mapping[str, Any], offsets: bool, reductions: bool = False
+    ) -> _Cells | None:
         """Return the indices of a `faq` that maps cells to cells, and `None` for another.
 
-        Its ranges start at 1, or with `offsets` anywhere above it too.
+        Its ranges start at 1, or with `offsets` anywhere above it too. With `reductions` any
+        `faq` will do, and the indices that it sums over are among those returned.
         """
         ranges, names = faq.get("ranges"), faq.get("output_idx")
-        if (
+        if reductions:
+            if not isinstance(ranges, Mapping) or not ranges:
+                return None
+            names = sorted(ranges)
+        elif (
             not faq.keys() <= {"op", "args", "output_idx", "ranges", "expr"}
             or faq.get("args")
             or not isinstance(ranges, Mapping)
@@ -327,6 +334,18 @@ def _operator(expression: Expression) -> str | None:
     return expression.get("op") if isinstance(expression, Mapping) else None
 
 
+def _inside(outer: _Cells | None, own: _Cells) -> _Cells:
+    """Return the indices of a `faq` with those of the one around it."""
+    if outer is None:
+        return own
+    more = [place for place, name in enumerate(outer.names) if name not in own.names]
+    return _Cells(
+        own.names + tuple(outer.names[place] for place in more),
+        own.first + tuple(outer.first[place] for place in more),
+        own.last + tuple(outer.last[place] for place in more),
+    )
+
+
 def _is_plain(expression: Expression) -> bool:
     """Whether an expression is an operator applied to arguments, and nothing else."""
     return isinstance(expression, Mapping) and expression.keys() == {"op", "args"}
@@ -370,8 +389,13 @@ def _text(expression: Expression, most: int = 60) -> str:
     return text if len(text) <= most else text[: most - 3] + "..."
 
 
-def _comparisons(document: Mapping[str, Any], offsets: bool = False) -> Iterator[tuple[Path, Site]]:
-    """Yield each comparison that is a cell of a site, in the document's order, with its path."""
+def _comparisons(
+    document: Mapping[str, Any], offsets: bool = False, reductions: bool = False
+) -> Iterator[tuple[Path, Site]]:
+    """Yield each comparison that is a cell of a site, in the document's order, with its path.
+
+    With `reductions` those inside a sum over cells are among them.
+    """
     names = _Names(document)
 
     def in_condition(
@@ -394,10 +418,10 @@ def _comparisons(document: Mapping[str, Any], offsets: bool = False) -> Iterator
         if operator == "makearray" and cells is None:
             for number, value in enumerate(expression.get("values", ())):
                 yield from within(value, (*path, "values", number), None)
-        elif operator == "faq" and cells is None:
-            own = names.cells(expression, offsets)
+        elif operator == "faq" and (cells is None or reductions):
+            own = names.cells(expression, offsets, reductions)
             if own is not None:
-                yield from within(expression["expr"], (*path, "expr"), own)
+                yield from within(expression["expr"], (*path, "expr"), _inside(cells, own))
         elif operator in _SCALAR_OPERATORS:
             arguments = expression.get("args", ())
             for number, argument in enumerate(arguments):
@@ -523,18 +547,19 @@ class Sites:
 
 
 def with_shifts(
-    document: Mapping[str, Any], sites: Sites, own: Sequence[int]
+    document: Mapping[str, Any], sites: Sites, own: Sequence[int], *, reductions: bool = False
 ) -> dict[str, Any] | None:
     """Return a document whose comparisons are shifted by states, one for each of its sites.
 
     `own` holds the numbers of the sites of the operator. A shift adds to the second operand of
     its site, so 0 leaves a comparison as it is written, infinity holds it on the side where
-    the first operand is less, and minus infinity on the other. Returns `None` for a document
-    that has none of the comparisons.
+    the first operand is less, and minus infinity on the other. With `reductions` this is done
+    inside sums over cells too, which the products of an adjoint have. Returns `None` for a
+    document that has none of the comparisons.
     """
     shifted = copy.deepcopy(dict(document))
     used = False
-    for path, comparison in _comparisons(document, offsets=True):
+    for path, comparison in _comparisons(document, True, reductions):
         found = sites.find(comparison)
         if found is None or found.number not in own:
             continue

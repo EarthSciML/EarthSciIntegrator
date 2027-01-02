@@ -12,17 +12,22 @@ EarthSciAST, whose `jax` compiler builds the operators from the plan's documents
 writes the output streams, and MessagePack, for restart files. With `RunOptions(history=True)` a run keeps its tape
 and its checkpoints. `replay` repeats a run from its tape, and `Spans` runs any part of it again from a checkpoint.
 `gradient` returns the derivative of the functional that the run configuration's `adjoint` names, by the discrete
-adjoint, for schedules of every one-step method and for `sequence`, `strang`, `subcycle` and `coupled` nodes, and for
-maps over the hand-written operators. The derivatives of a plan's operators come from the documents that the planner
-derived, never from JAX. A plan without output streams does not keep the `adjoint` it was made with, so
-`load_plan(directory, adjoint=...)` takes it. Plans hold no derivatives of maps, by gridded fields or by data yet.
+adjoint, for schedules of every one-step method and for `sequence`, `strang`, `solve` and `coupled` nodes, for
+`subcycle` nodes with a fixed count or whose limits choose it, and for maps over the hand-written operators. Steps that
+limits chose, clips at a fixed step, parameters that `bind_dt` sets and located switching surfaces are held as the run
+recorded them. The derivatives of a plan's operators come from the documents that the planner derived, never from JAX.
+They can be with respect to the initial state, the parameters, whole array parameters (`fields:`) and the records of
+data (`forcing:`), which `adjoint.output` has written to Zarr stores, and they include what acts through the equations
+of the initial state. A plan without output streams does not keep the `adjoint` it was made with, so
+`load_plan(directory, adjoint=...)` takes it. Without a gradient are `every` and `split_explicit` nodes, a subcycle
+with `tolerance` or `group`, a solve by `relax`, a step that slides along a switching surface, `frozen` operators,
+`uses_increment`, observeds that are held, kept or handed on, maps of plans and maps that set parameters.
 
 A `coupled` node without algebraic operators is a leaf. One with them integrates an index-1 system, and solves for
 its unknowns at the start of each of its invocations. No `coupled` node takes `frozen` operators yet, and one with
-algebraic operators needs `step.dt` or `step.limits`. It has no gradient if a
-parameter is bound to a step size with `bind_dt`, or if `initialize` recovers with `scale_param`. With a Rosenbrock
-method the gradient also needs second derivatives of the residual, which a plan does not hold: such a plan has no
-gradient by parameters, and one by the initial state only if the residual is linear.
+algebraic operators needs `step.dt` or `step.limits`. It has no gradient if `initialize` recovers with `scale_param`.
+With a Rosenbrock method the gradient also needs second derivatives of the residual, which a plan does not hold: such
+a plan has no gradient by parameters, and one by the initial state only if the residual is linear.
 
 The run of a plan writes the Zarr streams of `output.sinks` and the files of `restart`, and `restart.from` resumes it.
 A restart file is read by the runtime that wrote it, and needs `step.dt` or `step.limits`. A run with `restart` has no
@@ -44,8 +49,21 @@ number of terms (`spec/device.md` §6.1). It is not the order of the Julia and R
 tolerance.
 
 A `subcycle` with `tolerance.locate` ends its substeps where the regimes that it names switch, and `ForwardRun.locations`
-counts what that took. Refused by name are its replay, as in the Julia and Rust runtimes, its gradient, `group` and
+counts what that took. Refused by name are its replay, as in the Julia and Rust runtimes, its gradient and
 `reuse_jacobian: "trial"`.
+
+A `subcycle` with `group` advances every group by substeps of its own (`spec/methods.md` §18). The groups are the lanes
+of one compiled loop, and a lane whose group has reached the end takes the next group, so the program does not grow
+with the groups and nothing goes to the host between stops. `Capacities.lanes` says how many groups are advanced
+together: 16 on a CPU and 256 on another device unless it is set. A group's documents are evaluated at its cells with
+EarthSciAST's programs for one cell. Where a document has none, it is evaluated over the whole domain, and a
+`RuntimeWarning` names it with the reason. Refused by name are the replay and the gradient of such a node, as in the
+Julia and Rust runtimes. Refused too is what those runtimes fail at or do differently from each other: a `solve` whose
+Jacobian reads frozen observeds of other groups while its residual has a program for one cell, and most located regimes
+of which the regime or a switching function does not have each of the group's index sets. Such a regime is supported if
+no leaf holds it and it has none of these sets, or if a leaf holds it, no switching function of it has one of them, and
+it is not read at every element beside a located regime that no leaf holds.
+`underrelax_frozen` of an observed that a Jacobian reads of other groups is not implemented.
 
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
@@ -57,6 +75,16 @@ error norms are 64-bit. The package checks this and never changes the setting it
 ```sh
 export JAX_ENABLE_X64=1
 ```
+
+## Bits and tolerances
+
+The same compiled program gives the same bits every time, and so does a run resumed from a restart file. Two
+different programs of one run, such as the run and its replay, round differently, and agree to the tolerances of
+`spec/device.md` §15. `RunOptions(rounding="reproducible")` compiles the steps of a run and of its replay to the
+same machine code, so that on the CPU they agree bit for bit too. Loops over small arrays may be slower with
+it. It fuses multiplications and additions and orders sums as the default, `"fast"`, does, so it is not the
+reference-order configuration of `spec/device.md` §6.3. `ForwardRun.device` and `ForwardRun.rounding` say what a
+result was computed with. A restart file records both, and is refused under others.
 
 ## Development
 
@@ -92,6 +120,9 @@ lists, and compares what ran with `tests/conformance_expected.json`:
 python -m earthsci_integrator.conformance run --suite m1 --out DIR
 python -m earthsci_integrator.conformance check --suite m1 --out DIR
 ```
+
+`run --rounding fast` runs the cases with a run's default instead of `reproducible` (see above). The file
+`<case>.configuration.jsonl` beside each result says which it was, and on what kind of device.
 
 The result file of a case that asks for a gradient has one, unless the adjoint is not implemented.
 `tests/conformance/m1/compare_results.py` compares the files with those of the other implementations.

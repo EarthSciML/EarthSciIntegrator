@@ -676,7 +676,9 @@ def test_adjoint_output_requires_forcing_and_is_unsupported():
         build_run(problem(), config_of(ONE, adjoint=adjoint))
 
     adjoint["wrt"].append("forcing:*")
-    with pytest.raises(UnsupportedError, match="adjoint output"):
+    with pytest.raises(
+        UnsupportedError, match="adjoint output without the stores that a plan names"
+    ):
         build_run(problem(), config_of(ONE, adjoint=adjoint))
 
 
@@ -896,7 +898,6 @@ NOT_IMPLEMENTED = [
         "a subcycle with tolerance.reuse_jacobian 'trial'",
         parse_node({"subcycle": LEAF, "tolerance": {"reuse_jacobian": "trial"}}),
     ),
-    ("a subcycle with group", replace(parse_node({"subcycle": LEAF, "n": 2}), group=("i",))),
     (
         "an every node with hold 'tendency'",
         EveryNode(id="n", child=parse_node(LEAF), period=1.0, hold="tendency"),

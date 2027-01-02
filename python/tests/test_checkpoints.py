@@ -1,7 +1,8 @@
 """Checkpoints: a run continued from any of them is the run.
 
 The continued run is the same program on the same device, so everything is compared bit for
-bit: states, later checkpoints and the tape.
+bit: states, later checkpoints and the tape. One that takes its steps from the tape is another
+program, whose states are compared at the tolerance of spec/device.md §15.
 """
 
 from dataclasses import replace
@@ -9,6 +10,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from agree import assert_agree
 from earthsci_integrator import ConfigError, Spans, UnsupportedError, run
 from earthsci_integrator.host.checkpoints import kept_boundaries
 from earthsci_integrator.problem import Capacities
@@ -49,19 +51,20 @@ def test_every_span_is_the_run_again(name, replayed):
     whole = run(spec)
     assert whole.succeeded
     spans = Spans(spec, whole.tape if replayed else None)
+    same = assert_agree if replayed else np.testing.assert_array_equal
     count = len(whole.checkpoints) - 1
     assert count == whole.checkpoints[-1].macro_index
     expected = whole.checkpoints
     for start in range(count):
         part = spans.run(expected[start], 1)
-        np.testing.assert_array_equal(part.checkpoints[-1].u, expected[start + 1].u)
+        same(part.checkpoints[-1].u, expected[start + 1].u)
         assert part.checkpoints[-1].t == expected[start + 1].t
         if not replayed:
             assert_is_part_of(part, whole, start, 1)
     # To the end, from the middle.
     middle = count // 2
     rest = spans.run(expected[middle])
-    np.testing.assert_array_equal(rest.states[-1], whole.states[-1])
+    same(rest.states[-1], whole.states[-1])
     if not replayed:
         assert_is_part_of(rest, whole, middle, count - middle)
 
