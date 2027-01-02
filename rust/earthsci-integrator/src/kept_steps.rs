@@ -69,18 +69,42 @@ thread_local! {
 }
 
 /// While it lives, the steps replayed on this thread are kept, within the limit.
-pub(crate) struct Room(());
+pub(crate) struct Room {
+    remaining: usize,
+    full: bool,
+}
 
 impl Room {
     pub(crate) fn open() -> Room {
-        ROOM.set(LIMIT.load(Ordering::Relaxed));
-        Room(())
+        Room::of(LIMIT.load(Ordering::Relaxed))
     }
+}
+
+/// The bytes this thread's room has left.
+pub(crate) fn room() -> usize {
+    ROOM.get()
+}
+
+impl Room {
+    /// Room for `bytes`: a shard's part of its macro step's, on the thread
+    /// that replays it.
+    pub(crate) fn of(bytes: usize) -> Room {
+        Room {
+            remaining: ROOM.replace(bytes),
+            full: FULL.replace(false),
+        }
+    }
+}
+
+/// Takes what the shards of an invocation kept from this thread's room.
+pub(crate) fn take_room(bytes: usize) {
+    ROOM.set(ROOM.get().saturating_sub(bytes));
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
-        ROOM.set(0);
+        ROOM.set(self.remaining);
+        FULL.set(self.full);
         COLLECTED.take();
     }
 }
@@ -99,6 +123,11 @@ pub(crate) fn open() -> bool {
 pub(crate) fn collect<R>(f: impl FnOnce() -> R) -> R {
     COLLECTED.set(Some(Vec::new()));
     f()
+}
+
+/// Whether Jacobian values are being collected on this thread.
+pub(crate) fn collecting() -> bool {
+    COLLECTED.with_borrow(Option::is_some)
 }
 
 /// The values collected since the last [`collect`]; collecting ends.
@@ -159,6 +188,22 @@ pub(crate) fn given<R>(op: usize, f: impl FnOnce(&[f64]) -> R) -> Option<R> {
 mod tests {
     use super::*;
     use earthsci_integrator_solvers::linalg::DenseLu;
+
+    #[test]
+    fn single_thread_shards_leave_room_for_the_next_leaf() {
+        let lu = LinearSolver::Dense(DenseLu::<f64>::new(2));
+        let _parent = Room::of(2 * lu.bytes());
+        {
+            let _shard = Room::of(lu.bytes());
+            assert!(fit(&lu, &vec![]));
+            assert!(!fit(&lu, &vec![]));
+        }
+        take_room(lu.bytes());
+        assert!(open());
+        begin_invocation();
+        assert!(fit(&lu, &vec![]));
+        assert!(!open());
+    }
 
     #[test]
     fn failed_fit_stops_collection_only_for_this_invocation() {

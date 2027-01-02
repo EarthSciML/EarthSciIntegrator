@@ -200,6 +200,31 @@ function dot_product_mismatches(id, run, grad)
     pmask = falses(P)
     pmask[run.wrt_p] .= true
     active_params = findall(pmask)
+    # Every step of a leaf's replay, `states` as `leaf_replay` keeps them.
+    function check_steps(leaf, states, stops)
+        for (u, t, h, pp, mask, tnew, tk1) in states
+            _, isstop = stop_rule(t, h, next_stop(stops, t))
+            skipped = isstop && h < eps(abs(t))
+            # A switching leaf's steps record its mode's shifts after
+            # the parameters (D254): constants of the step, not perturbed.
+            δu, δp, λ = direction(rng, u), direction(rng, view(pp, 1:P)) .* pmask, randn(rng, length(u))
+            δp = vcat(δp, zeros(length(pp) - P))
+            λn, p̄ = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, skipped, tk1)
+            if leaf.ψ === nothing
+                u1 = skipped ? dual(u, δu) : leaf_step(leaf, dual(u, δu), dual(pp, δp), t, h, mask, tk1)
+                r = dot_mismatch(λ, partials(u1), λn, δu, p̄, δp, active_params)
+            else
+                # The integrating leaf's step also maps to Δq, with q̄ = 1.
+                u1, dq = skipped ? (dual(u, δu), 0.0) :
+                    leaf_step(leaf, dual(u, δu), dual(pp, δp), t, h, mask, tk1; withq = true)
+                δdq = dq isa ForwardDiff.Dual ? ForwardDiff.partials(dq)[1] : 0.0
+                r = dot_mismatch(vcat(λ, 1.0), vcat(partials(u1), δdq), λn, δu, p̄, δp, active_params)
+            end
+            worst_step, worst_info = update_worst_leaf_step(worst_step, worst_info, r, t)
+            nsteps += 1
+        end
+        return nothing
+    end
     for k in 0:(length(run.bounds) - 2)
         trace = Any[]
         replay_macro(run, k, copy(run.checkpoints[k + 1].u), run.p; trace)
@@ -209,26 +234,13 @@ function dot_product_mismatches(id, run, grad)
                 _, leaf, rec, uin, pinv, stops = entry
                 states = []
                 leaf_replay(leaf, uin, pinv, rec, stops; states)
-                for (u, t, h, pp, mask, tnew, tk1) in states
-                    _, isstop = stop_rule(t, h, next_stop(stops, t))
-                    skipped = isstop && h < eps(abs(t))
-                    # A switching leaf's steps record its mode's shifts after
-                    # the parameters (D254): constants of the step, not perturbed.
-                    δu, δp, λ = direction(rng, u), direction(rng, view(pp, 1:P)) .* pmask, randn(rng, length(u))
-                    δp = vcat(δp, zeros(length(pp) - P))
-                    λn, p̄ = leaf_step_adjoint(leaf, u, pp, t, h, mask, λ, skipped, tk1)
-                    if leaf.ψ === nothing
-                        u1 = skipped ? dual(u, δu) : leaf_step(leaf, dual(u, δu), dual(pp, δp), t, h, mask, tk1)
-                        r = dot_mismatch(λ, partials(u1), λn, δu, p̄, δp, active_params)
-                    else
-                        # The integrating leaf's step also maps to Δq, with q̄ = 1.
-                        u1, dq = skipped ? (dual(u, δu), 0.0) :
-                            leaf_step(leaf, dual(u, δu), dual(pp, δp), t, h, mask, tk1; withq = true)
-                        δdq = dq isa ForwardDiff.Dual ? ForwardDiff.partials(dq)[1] : 0.0
-                        r = dot_mismatch(vcat(λ, 1.0), vcat(partials(u1), δdq), λn, δu, p̄, δp, active_params)
-                    end
-                    worst_step, worst_info = update_worst_leaf_step(worst_step, worst_info, r, t)
-                    nsteps += 1
+                check_steps(leaf, states, stops)
+            elseif entry[1] === :shards
+                # Every step of every shard, over the shard's own state.
+                _, leaf, _, x, bg, units, stops, traces, pnames, tspan = entry
+                @assert leaf.scope.threads == 1
+                EarthSciIntegrator.each_shard(leaf, leaf.scope, units, x, bg, pnames, tspan) do i, ul, _
+                    check_steps(ul, traces[i], stops)
                 end
             else
                 _, node, rec, uin, pm, t = entry

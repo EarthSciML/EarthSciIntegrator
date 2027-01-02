@@ -24,8 +24,10 @@
 //! depends only on its own inputs, so the pool's grouping changes nothing.
 
 use crate::lanes::LaneOps;
-use crate::leaf::{DomainSpec, DtMode, LeafCall, LeafMethod, LeafOutcome, LeafSpec, StopSample};
-use crate::operator::{Call, JacOverScratch, MatrixStorage, Operator, Structure};
+use crate::leaf::{
+    CompactStepData, DomainSpec, DtMode, LeafCall, LeafMethod, LeafOutcome, LeafSpec, StopSample,
+};
+use crate::operator::{Call, JacOverScratch, MatrixStorage, MuPair, Operator, Structure};
 use crate::planned::ScopedArrayInputs;
 use crate::tape::Retcode;
 use crate::tape::{LeafPersist, ShardRecord, UnitCounts};
@@ -178,6 +180,137 @@ impl<T: Scalar> UnitOperator<T> {
             out[k] += fo[d];
         }
     }
+
+    /// `g(model, vs)` for a call over the whole model state that adds into a
+    /// parameter vector, `vs` the unit's vectors `v` over the model state,
+    /// zero outside the unit: its result is the unit's part of the total.
+    fn whole_with(&self, u: &[T], v: &[&[T]], g: impl FnOnce(&[T], &[Vec<T>])) {
+        let (full, vs) = {
+            let tg = self.target.lock().expect("unit target");
+            let spread = |v: &&[T]| {
+                let mut f = vec![T::zero(); tg.bg.len()];
+                for (k, &d) in tg.model_dofs.iter().enumerate() {
+                    f[d] = v[k];
+                }
+                f
+            };
+            (Self::full(&tg, u), v.iter().map(spread).collect::<Vec<_>>())
+        };
+        g(&full, &vs)
+    }
+
+    /// As [`whole_with`](Self::whole_with), for a call that adds into a
+    /// state vector: its values at the unit's rows, added into `out`.
+    fn whole_rows(
+        &self,
+        out: &mut [T],
+        u: &[T],
+        v: &[&[T]],
+        g: impl FnOnce(&mut [T], &[T], &[Vec<T>]),
+    ) {
+        let mut fo = Vec::new();
+        self.whole_with(u, v, |full, vs| {
+            fo.resize(full.len(), T::zero());
+            g(&mut fo, full, vs)
+        });
+        let tg = self.target.lock().expect("unit target");
+        for (k, &d) in tg.model_dofs.iter().enumerate() {
+            out[k] += fo[d];
+        }
+    }
+
+    /// The reverse product `kind` at the unit's cells by its lanes, each value
+    /// handed to `add` (see [`LaneOps::product`]): `None` when it has none,
+    /// `false` after a failure, which is recorded on the unit.
+    fn by_lanes(
+        &self,
+        kind: &str,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: &[MuPair<'_, T>],
+        add: &mut dyn FnMut(usize, usize, f64),
+    ) -> Option<bool> {
+        let l = self.lanes.as_ref().filter(|l| l.has_product(kind))?;
+        let mut tg = self.target.lock().expect("unit target");
+        match l.product(kind, &tg.cells, u, &tg.bg, pairs, p, t, add) {
+            Ok(()) => Some(true),
+            Err(e) => {
+                self.record(&mut tg, e);
+                Some(false)
+            }
+        }
+    }
+
+    /// [`by_lanes`](Self::by_lanes) into the unit's rows; whether it has lanes.
+    fn rows_by_lanes(
+        &self,
+        kind: &str,
+        out: &mut [T],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: &[MuPair<'_, T>],
+    ) -> bool {
+        let m = self.m;
+        let ok = self.by_lanes(kind, u, p, t, pairs, &mut |i, k, v| {
+            out[i * m + k] += T::from_f64(v);
+        });
+        if ok == Some(false) {
+            out.iter_mut().for_each(|o| *o = T::from_f64(f64::NAN));
+        }
+        ok.is_some()
+    }
+
+    /// [`by_lanes`](Self::by_lanes) into the parameters, each the sum of the
+    /// unit's cells' shares in their order; whether it has lanes.
+    fn totals_by_lanes(
+        &self,
+        kind: &str,
+        out: &mut [f64],
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        pairs: &[MuPair<'_, T>],
+    ) -> bool {
+        let ok = self.by_lanes(kind, u, p, t, pairs, &mut |q, _, v| out[q] += v);
+        if ok == Some(false) {
+            out.fill(f64::NAN);
+        }
+        ok.is_some()
+    }
+
+    /// The key of this operator's Jacobian values among those a step keeps.
+    fn bands_key(l: &Arc<LaneOps>) -> usize {
+        Arc::as_ptr(l) as usize
+    }
+
+    /// `out += Jᵀw` with the unit's Jacobian `values`, each row's term in
+    /// ascending row order.
+    fn transposed_product(&self, out: &mut [T], values: &MatrixStorage<T>, w: &[T]) {
+        let (n, m) = (self.n, self.m);
+        for j in 0..n {
+            for i in 0..n {
+                for k in 0..m {
+                    out[j * m + k] += values.get(i * m + k, j * m + k) * w[i * m + k];
+                }
+            }
+        }
+    }
+}
+
+/// The pairs' vectors, one after another.
+fn flat<'a, T>(mu: &[MuPair<'a, T>]) -> Vec<&'a [T]> {
+    mu.iter().flat_map(|&(a, b)| [a, b]).collect()
+}
+
+/// The pairs of the vectors [`flat`] lists.
+fn paired<T>(vs: &[Vec<T>]) -> Vec<MuPair<'_, T>> {
+    vs.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[a, b]| (&a[..], &b[..]))
+        .collect()
 }
 
 impl<T: Scalar> Operator<T> for UnitOperator<T> {
@@ -252,20 +385,76 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
         self.whole(out, u, |o, full| self.base.jvp_u(o, full, p, t, &vt))
     }
     fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
-        let wt = {
-            let tg = self.target.lock().expect("unit target");
-            let mut wf = vec![T::zero(); tg.bg.len()];
-            for (k, &d) in tg.model_dofs.iter().enumerate() {
-                wf[d] = w[k];
-            }
-            wf
+        let Some(l) = &self.lanes else {
+            return self.whole_rows(out, u, &[w], |o, full, v| {
+                self.base.vjp_u(o, full, p, t, &v[0])
+            });
         };
-        self.whole(out, u, |o, full| self.base.vjp_u(o, full, p, t, &wt))
+        let mut j = MatrixStorage::zeros(self.structure(), self.n * self.m);
+        let kept = crate::kept_steps::given(Self::bands_key(l), |v| {
+            for (a, &x) in j.data_mut().iter_mut().zip(v) {
+                *a = T::from_f64(x);
+            }
+        });
+        if kept.is_none() {
+            self.jac(&mut j, u, p, t);
+        }
+        self.transposed_product(out, &j, w);
+    }
+    fn state_product(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        if self.lanes.is_some() {
+            return self.vjp_u(out, u, p, t, w);
+        }
+        self.whole_rows(out, u, &[w], |o, full, v| {
+            self.base.state_product(o, full, p, t, &v[0])
+        })
+    }
+    fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        if !self.totals_by_lanes("vjp", out, u, p, t, &[(w, &[])]) {
+            self.whole_with(u, &[w], |full, v| self.base.vjp_p(out, full, p, t, &v[0]))
+        }
+    }
+    fn hess_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
+        if self.rows_by_lanes("hess_u", out, u, p, t, mu) {
+            return;
+        }
+        self.whole_rows(out, u, &flat(mu), |o, full, v| {
+            self.base.hess_u(o, full, p, t, &paired(v))
+        })
+    }
+    fn hess_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
+        if self.totals_by_lanes("hess_p", out, u, p, t, mu) {
+            return;
+        }
+        self.whole_with(u, &flat(mu), |full, v| {
+            self.base.hess_p(out, full, p, t, &paired(v))
+        })
+    }
+    fn ft_vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, nu: &[T]) {
+        if self.rows_by_lanes("ft_vjp_u", out, u, p, t, &[(nu, &[T::from_f64(1.0)])]) {
+            return;
+        }
+        self.whole_rows(out, u, &[nu], |o, full, v| {
+            self.base.ft_vjp_u(o, full, p, t, &v[0])
+        })
+    }
+    fn ft_vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, nu: &[T]) {
+        if self.totals_by_lanes("ft_vjp_p", out, u, p, t, &[(nu, &[T::from_f64(1.0)])]) {
+            return;
+        }
+        self.whole_with(u, &[nu], |full, v| {
+            self.base.ft_vjp_p(out, full, p, t, &v[0])
+        })
     }
     fn jac(&self, out: &mut MatrixStorage<T>, u: &[T], p: &[f64], t: f64) {
         let mut tg = self.target.lock().expect("unit target");
         match &self.lanes {
             Some(l) => {
+                // The leaf's first operator fills empty storage, so the
+                // storage then holds its values alone. Another operator's
+                // are formed again: taking them apart would change the sum.
+                let alone = crate::kept_steps::collecting()
+                    && out.data().iter().all(|x| x.to_f64().to_bits() == 0);
                 let r = match &tg.batch {
                     Some((b, lane)) => l.jac_pooled(b, *lane, out, tg.cells[0], u, &tg.bg, p, t),
                     None => l.jac(out, &tg.cells, u, &tg.bg, p, t),
@@ -275,6 +464,10 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
                     for i in 0..self.n * self.m {
                         out.add(i, i, T::from_f64(f64::NAN));
                     }
+                } else if alone {
+                    crate::kept_steps::note_bands(Self::bands_key(l), || {
+                        out.data().iter().map(|x| x.to_f64()).collect()
+                    });
                 }
             }
             None => {
@@ -522,6 +715,10 @@ struct UnitResult<T> {
     signal: Vec<f64>,
     /// Why the unit's operators failed (§2.3).
     faults: Vec<String>,
+    /// The stage values of its accepted steps, when the adjoint needs them.
+    steps: Vec<CompactStepData<T>>,
+    /// The bytes they keep for it.
+    kept: usize,
 }
 
 /// How an error names the unit it happened in: its cell, or its shard.
@@ -684,6 +881,242 @@ impl<'a, 's, T: Scalar> ScopedSamples<'a, 's, T> {
     }
 }
 
+/// One shard's accepted steps of an invocation, for the adjoint.
+#[derive(Debug, Clone)]
+pub(crate) struct UnitSteps<T> {
+    pub(crate) cells: Vec<usize>,
+    pub(crate) steps: Vec<CompactStepData<T>>,
+}
+
+/// What a replay gives one shard: its recorded steps and its clips.
+struct UnitReplay {
+    steps: Vec<[f64; 2]>,
+    clips: Vec<(usize, Vec<usize>)>,
+}
+
+/// The composition of a recorded invocation: a record lists a shard's cells
+/// only when they changed, so the others are the last ones listed
+/// (spec/partitioning.md §11).
+fn recorded_composition<T: Scalar>(
+    leaf: &LeafSpec<T>,
+    plan: &ScopePlan<T>,
+    persist: &LeafPersist,
+    shards: &[ShardRecord],
+) -> Result<Vec<Vec<usize>>, Error> {
+    let bad = |why: &str| Error::Run(format!("replay: leaf {}: {why}", leaf.id));
+    let units = shards
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            r.cells
+                .as_ref()
+                .or_else(|| persist.recorded.get(i))
+                .cloned()
+                .ok_or_else(|| bad("the tape does not list the cells of every shard"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = vec![false; plan.ncells];
+    for &c in units.iter().flatten() {
+        if c >= plan.ncells || std::mem::replace(&mut seen[c], true) {
+            return Err(bad("the recorded shards are not a partition of its cells"));
+        }
+    }
+    if seen.contains(&false) {
+        return Err(bad("the recorded shards leave out a cell"));
+    }
+    Ok(units)
+}
+
+/// Each shard's part of the recorded invocation (spec/partitioning.md §11).
+fn unit_replays<T: Scalar>(
+    leaf: &LeafSpec<T>,
+    plan: &ScopePlan<T>,
+    units: &[Vec<usize>],
+    call: &LeafCall<'_>,
+    clips: &[(usize, Vec<usize>)],
+) -> Result<Vec<UnitReplay>, Error> {
+    let bad = |why: String| Error::Run(format!("replay: leaf {}: {why}", leaf.id));
+    let shards = call
+        .replay_shards
+        .ok_or_else(|| bad("its record has no shards".into()))?;
+    if shards.len() != units.len() {
+        return Err(bad(format!(
+            "its record has {} shards, the run {}",
+            shards.len(),
+            units.len()
+        )));
+    }
+    let nc = plan.ncells;
+    // Each cell's shard and position in it.
+    let mut at = vec![(0, 0); nc];
+    for (i, cells) in units.iter().enumerate() {
+        for (k, &c) in cells.iter().enumerate() {
+            at[c] = (i, k);
+        }
+    }
+    let mut out = Vec::with_capacity(units.len());
+    for r in shards {
+        out.push(UnitReplay {
+            steps: r.steps.clone(),
+            clips: Vec::new(),
+        });
+    }
+    // The record merges the shards' clips by the step index in a shard.
+    for (step, dofs) in clips {
+        for &d in dofs {
+            let (i, k) = at[d % nc];
+            let j = d / nc * units[i].len() + k;
+            match out[i].clips.last_mut() {
+                Some((s, v)) if s == step => v.push(j),
+                _ => out[i].clips.push((*step, vec![j])),
+            }
+        }
+    }
+    for r in &mut out {
+        for (_, v) in &mut r.clips {
+            v.sort_unstable();
+        }
+    }
+    Ok(out)
+}
+
+/// The adjoint of one invocation of a `dt_scope: shard` leaf
+/// (spec/adjoint.md §5.1, §6.4): every shard's steps reversed over its own
+/// state vector, on the executor threads, then merged. `lam` and `pbar` are
+/// the model's cotangents. Each shard sums its parameter cotangents by
+/// itself, and the sums are added in shard order, so the thread count changes
+/// no bit.
+pub(crate) fn adjoint<T: Scalar>(
+    leaf: &LeafSpec<T>,
+    plan: &ScopePlan<T>,
+    units: Vec<UnitSteps<T>>,
+    background: Vec<T>,
+    lam: &mut [f64],
+    pbar: &mut [f64],
+    bound: &[bool],
+) -> Result<(), Error> {
+    let (n, nc, np) = (plan.n, plan.ncells, pbar.len());
+    let whole = plan.whole_state.load(Ordering::Relaxed);
+    let bg = Arc::new(background);
+    let mut in_integrand = vec![false; n * nc];
+    for &j in leaf.integrand.iter().flat_map(|(local, _)| local) {
+        in_integrand[j] = true;
+    }
+    let threads = if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        plan.threads
+            .load(Ordering::Relaxed)
+            .clamp(1, units.len().max(1))
+    };
+    type Reversed = Result<(Vec<f64>, Vec<f64>), Error>;
+    let results: Vec<Mutex<Option<Reversed>>> = units.iter().map(|_| Mutex::new(None)).collect();
+    let cells: Vec<Vec<usize>> = units.iter().map(|s| s.cells.clone()).collect();
+    // Each shard's steps, taken by the thread that reverses it, which frees
+    // them when it is done.
+    let units: Vec<Mutex<Option<UnitSteps<T>>>> =
+        units.into_iter().map(|s| Mutex::new(Some(s))).collect();
+    let next = AtomicUsize::new(0);
+    let array_inputs = ScopedArrayInputs::default();
+    let lam_in: &[f64] = lam;
+    let work = || {
+        let _arrays = array_inputs.enter();
+        let mut held: HashMap<usize, LeafSpec<T>> = HashMap::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = units.get(i) else { break };
+            let UnitSteps { cells, steps } = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("a shard is reversed once");
+            let m = cells.len();
+            let unit = held
+                .entry(m)
+                .or_insert_with(|| plan.take_unit(leaf, m, whole));
+            let dofs: Vec<usize> = (0..n)
+                .flat_map(|s| cells.iter().map(move |&c| leaf.dofs[s * nc + c]))
+                .collect();
+            unit.integrand = unit_integrand(leaf, &in_integrand, &cells, n, nc);
+            let mut l: Vec<f64> = dofs.iter().map(|&d| lam_in[d]).collect();
+            let mut pb = vec![0.0; np];
+            let name = unit_name(plan.kind, i, &cells);
+            let st = unit.unit.as_ref().expect("a unit leaf");
+            st.target.set(cells, dofs, bg.clone(), None);
+            let out = crate::adjoint::leaf_adjoint(unit, &steps, None, &mut l, &mut pb, bound);
+            let fault = st.target.faults().into_iter().next();
+            let out = match (out, fault) {
+                (Err(e), _) => Err(at_unit(e, &name)),
+                (Ok(()), Some(f)) => Err(Error::Run(format!(
+                    "adjoint: leaf {}: at {name}: {f}",
+                    leaf.id
+                ))),
+                (Ok(()), None) => Ok((l, pb)),
+            };
+            *results[i]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out);
+        }
+        for (m, u) in held {
+            plan.put_unit(m, whole, u);
+        }
+    };
+    if threads == 1 {
+        work();
+    } else {
+        let profile = crate::profile::context();
+        let params = crate::planned::ParamScope::context();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let w = &work;
+                let profile = profile.clone();
+                let params = params.clone();
+                crate::count_thread_start();
+                s.spawn(move || {
+                    let _profile = crate::profile::enter(profile);
+                    let _params = params.enter();
+                    w()
+                });
+            }
+        });
+    }
+    for (r, cells) in results.into_iter().zip(&cells) {
+        let (l, pb) = r
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("every shard was reversed")?;
+        let m = cells.len();
+        for s in 0..n {
+            for (k, &c) in cells.iter().enumerate() {
+                lam[leaf.dofs[s * nc + c]] = l[s * m + k];
+            }
+        }
+        for (a, b) in pbar.iter_mut().zip(pb) {
+            *a += b;
+        }
+    }
+    Ok(())
+}
+
+/// The integrand's DOFs among a unit's, ascending.
+fn unit_integrand<T: Scalar>(
+    leaf: &LeafSpec<T>,
+    in_integrand: &[bool],
+    cells: &[usize],
+    n: usize,
+    nc: usize,
+) -> Option<(Vec<usize>, f64)> {
+    let m = cells.len();
+    leaf.integrand.as_ref().map(|(_, w)| {
+        let local = (0..n)
+            .flat_map(|s| (0..m).map(move |k| (s, k)))
+            .filter(|&(s, k)| in_integrand[s * nc + cells[k]])
+            .map(|(s, k)| s * m + k)
+            .collect();
+        (local, *w)
+    })
+}
+
 /// One invocation of a scoped leaf: every unit integrated over
 /// `[call.t0, call.t1]` on the executor threads, then merged.
 pub fn invoke<T: Scalar>(
@@ -693,7 +1126,7 @@ pub fn invoke<T: Scalar>(
     persist: &mut LeafPersist,
     call: &LeafCall<'_>,
 ) -> Result<LeafOutcome<T>, Error> {
-    invoke_sampled(leaf, plan, u, persist, call, None)
+    invoke_sampled(leaf, plan, u, persist, call, None, None)
 }
 
 pub(crate) fn invoke_sampled<T: Scalar>(
@@ -703,20 +1136,27 @@ pub(crate) fn invoke_sampled<T: Scalar>(
     persist: &mut LeafPersist,
     call: &LeafCall<'_>,
     sample: Option<&mut StopSample<'_, T>>,
+    keep: Option<&mut Vec<UnitSteps<T>>>,
 ) -> Result<LeafOutcome<T>, Error> {
-    if call.replay.is_some() || call.record_stages {
+    if plan.kind == ScopeKind::Cell && (call.replay.is_some() || keep.is_some()) {
         return Err(Error::Unimplemented(format!(
-            "leaf {}: replay with a recorded step sequence and the adjoint of a dt_scope cell or shard leaf arrive with M4 (spec/partitioning.md §11)",
+            "leaf {}: replay with a recorded step sequence and the adjoint of a dt_scope cell leaf are not implemented (spec/partitioning.md §11)",
             leaf.id
         )));
     }
     let (n, nc) = (plan.n, plan.ncells);
     // The units: cells, or the shards of the current composition.
     if plan.kind == ScopeKind::Shard {
-        if persist.shards.is_empty() {
-            persist.shards = plan.initial_shards();
+        if let Some(shards) = call.replay_shards {
+            // The composition is the tape's: a replay runs no controller, so
+            // it has no signal to re-compose the shards from.
+            persist.shards = recorded_composition(leaf, plan, persist, shards)?;
+        } else {
+            if persist.shards.is_empty() {
+                persist.shards = plan.initial_shards();
+            }
+            start_macro_step(plan, persist, call.macro_step);
         }
-        start_macro_step(plan, persist, call.macro_step);
     }
     let units: Vec<Vec<usize>> = match plan.kind {
         ScopeKind::Cell => (0..nc).map(|c| vec![c]).collect(),
@@ -725,6 +1165,13 @@ pub(crate) fn invoke_sampled<T: Scalar>(
     if persist.units.len() != units.len() {
         persist.units = units.iter().map(|_| leaf.initial_persist()).collect();
     }
+    let recorded = match call.replay {
+        Some((_, clips)) => Some(unit_replays(leaf, plan, &units, call, clips)?),
+        None => None,
+    };
+    // Each shard's steps are kept within its cells' part of the room left.
+    let room = crate::kept_steps::room();
+    let keeps = keep.is_some();
     // One evaluation for every unit, whose cells take their own values.
     let tol = leaf.tolerances(&|j| u[j].to_f64(), u.len(), call)?;
     let bg = Arc::new(u.to_vec());
@@ -825,14 +1272,7 @@ pub(crate) fn invoke_sampled<T: Scalar>(
                 }
             }
             // The integrand's DOFs among the unit's, ascending.
-            unit.integrand = leaf.integrand.as_ref().map(|(_, w)| {
-                let local = (0..n)
-                    .flat_map(|s| (0..m).map(move |k| (s, k)))
-                    .filter(|&(s, k)| in_integrand[s * nc + cells[k]])
-                    .map(|(s, k)| s * m + k)
-                    .collect();
-                (local, *w)
-            });
+            unit.integrand = unit_integrand(leaf, in_integrand, cells, n, nc);
             let st = unit.unit.as_ref().expect("a unit leaf");
             st.target
                 .set(cells.clone(), model_dofs, bg.clone(), batch.clone());
@@ -843,6 +1283,18 @@ pub(crate) fn invoke_sampled<T: Scalar>(
                 }
             }
             let mut p = persist_units[i].clone();
+            let mine = room / nc * m;
+            let _room = (mine > 0).then(|| crate::kept_steps::Room::of(mine));
+            let mut steps = Vec::new();
+            let ucall = LeafCall {
+                replay: recorded
+                    .as_ref()
+                    .map(|r| (r[i].steps.as_slice(), r[i].clips.as_slice())),
+                replay_shards: None,
+                record_stages: keeps,
+                ..*call
+            };
+            let call = &ucall;
             let out = if i == error_unit {
                 Err(Error::Run(format!("test: an error integrating unit {i}")))
             } else if let Some(samples) = &samples {
@@ -854,7 +1306,12 @@ pub(crate) fn invoke_sampled<T: Scalar>(
                 };
                 unit.invoke_sampled(&mut x, &mut p, call, Some(&mut visit), None)
             } else {
-                unit.invoke(&mut x, &mut p, call)
+                unit.invoke_sampled(&mut x, &mut p, call, None, keeps.then_some(&mut steps))
+            };
+            let kept = if mine > 0 {
+                mine - crate::kept_steps::room()
+            } else {
+                0
             };
             let signal = st.signal.lock().map(|s| s.r.clone()).unwrap_or_default();
             let faults = st.target.faults();
@@ -866,6 +1323,8 @@ pub(crate) fn invoke_sampled<T: Scalar>(
                 out,
                 signal,
                 faults,
+                steps,
+                kept,
             });
         }
         for (m, u) in held {
@@ -923,6 +1382,8 @@ pub(crate) fn invoke_sampled<T: Scalar>(
         rejected: Vec::new(),
     };
     let mut shard_records = Vec::new();
+    let mut unit_steps = Vec::new();
+    let mut kept = 0;
     let mut first_error: Option<Error> = None;
     let mut stop_states: Vec<(f64, Vec<T>)> = Vec::new();
     // Clips by step index, as the leaf's state-vector indices (spec/tape.md §2).
@@ -935,6 +1396,7 @@ pub(crate) fn invoke_sampled<T: Scalar>(
             .expect("every unit ran");
         let cells = &units[i];
         let m = cells.len();
+        kept += r.kept;
         let out = match r.out {
             Ok(o) => o,
             Err(e) => {
@@ -966,6 +1428,12 @@ pub(crate) fn invoke_sampled<T: Scalar>(
             e.extend(dofs.iter().map(|&j| (j / m) * nc + cells[j % m]));
         }
         persist.units[i] = r.persist;
+        if keeps {
+            unit_steps.push(UnitSteps {
+                cells: cells.clone(),
+                steps: r.steps,
+            });
+        }
         merged.accepted += out.accepted;
         merged.rejected += out.rejected;
         merged.rhs_calls += out.rhs_calls;
@@ -990,9 +1458,12 @@ pub(crate) fn invoke_sampled<T: Scalar>(
                 counts.rejected.push(out.rejected);
             }
             ScopeKind::Shard => {
-                for (k, &c) in cells.iter().enumerate() {
-                    if let Some(&v) = r.signal.get(k) {
-                        persist.signal[c] = v;
+                // A replay attempts no step, so it has no signal.
+                if call.replay.is_none() {
+                    for (k, &c) in cells.iter().enumerate() {
+                        if let Some(&v) = r.signal.get(k) {
+                            persist.signal[c] = v;
+                        }
                     }
                 }
                 // A shard's cells on its first record and when they changed
@@ -1006,13 +1477,24 @@ pub(crate) fn invoke_sampled<T: Scalar>(
                     cells: listed,
                     steps: out.steps.clone(),
                     accepted: out.accepted,
-                    rejected: out.rejected,
+                    // A replay attempts no rejected step and reproduces the
+                    // recorded count (spec/tape.md §2).
+                    rejected: call
+                        .replay_shards
+                        .map_or(out.rejected, |recorded| recorded[i].rejected),
                 });
             }
         }
     }
     if let Some(e) = first_error {
         return Err(e);
+    }
+    if room > 0 {
+        crate::kept_steps::take_room(kept);
+    }
+    if let Some(keep) = keep {
+        *keep = unit_steps;
+        merged.background = Some(bg.to_vec());
     }
     // The integrand's constant part, constant over [t0, t1], as an
     // unscoped leaf adds it.

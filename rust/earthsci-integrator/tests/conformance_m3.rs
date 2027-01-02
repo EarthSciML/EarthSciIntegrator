@@ -587,6 +587,7 @@ fn invoke_root(
         stops: &[],
         no_reuse: &[],
         replay: None,
+        replay_shards: None,
         record_stages: false,
         tight_newton: false,
         macro_step: 0,
