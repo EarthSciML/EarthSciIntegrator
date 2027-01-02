@@ -29,6 +29,7 @@ from ..schedule import (
     SolveNode,
     StepOptions,
     SubcycleNode,
+    UnderrelaxFrozen,
     walk,
 )
 from .bands import Band, read_band
@@ -80,6 +81,11 @@ class AtCell:
     def positions(self, cell: jax.Array) -> jax.Array:
         """Return the positions at a cell, whose subscripts count from 1."""
         return jnp.asarray(self.first) + jnp.asarray(self.strides) @ (cell.astype(jnp.int64) - 1)
+
+    def at(self, steps: np.ndarray) -> np.ndarray:
+        """Return the positions some steps along the sets away from the first cell."""
+        found: np.ndarray = self.first + self.strides @ steps
+        return found
 
     def take(self, values: jax.Array, cell: jax.Array) -> jax.Array:
         return values[self.positions(cell)] if self.strides.any() else values[self.first]
@@ -148,8 +154,7 @@ class GroupFrame:
     def positions(self, group: int) -> np.ndarray:
         """Return the positions in the state of the model of one group's elements."""
         cell = group // self._steps % np.array(self.extents)
-        positions: np.ndarray = self.elements.first + self.elements.strides @ cell
-        return positions
+        return self.elements.at(cell)
 
     def split(self, name: str, elements: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return the group of some elements of a state, and the place of each among those that
@@ -197,6 +202,9 @@ class GroupDocument:
     values are of the whole domain."""
     unread: frozenset[str] = frozenset()
     """The observeds it is given and does not read."""
+    whole_too: Mapping[str, str] = field(default_factory=dict)
+    """Names for the values over the whole domain of states whose values at the group it returns
+    too. It then has no program for one cell."""
     number: int = -1
 
     @property
@@ -234,11 +242,15 @@ class GroupDocument:
     def _outputs(self) -> tuple[dict[str, Block], AtCell]:
         """The blocks of what a call returns, and where they are in the whole domain's."""
         blocks, parts, start, offset = {}, [], 0, 0
+        named = {own: name for name, own in self.whole_too.items()}
         for state in self.whole.program.state_layout:
-            at = self.elements_of(state.name)
-            parts.append(replace(at, first=at.first + offset))
-            blocks[state.name] = (start, parts[-1].size)
-            start += parts[-1].size
+            places = {state.name: self.elements_of(state.name)}
+            if state.name in named:
+                places[named[state.name]] = AtCell.of(state.shape, [None] * len(self.frame.sets))
+            for name, at in places.items():
+                parts.append(replace(at, first=at.first + offset))
+                blocks[name] = (start, at.size)
+                start += at.size
             offset += prod(state.shape)
         return blocks, AtCell.joined(parts, len(self.frame.sets))
 
@@ -248,9 +260,25 @@ class GroupDocument:
 
     def elements_of(self, name: str) -> AtCell:
         """Return which elements of a state over the whole domain it computes."""
-        (state,) = (each for each in self.whole.program.state_layout if each.name == name)
         along = [None] * len(self.frame.sets) if name in self.over_domain else self._along(name)
-        return AtCell.of(state.shape, along)
+        return AtCell.of(self._shape_of(name), along)
+
+    def _widened(self, name: str, value: jax.Array, cell: jax.Array) -> jax.Array:
+        """Return an observed over the whole domain, with zeros where it is not read."""
+        if name in self.over_domain:
+            return value
+        whole = jnp.zeros(prod(self._shape_of(name)), value.dtype)
+        if name in self.unread:
+            return whole
+        return whole.at[self.elements_of(name).positions(cell)].set(value)
+
+    def _shape_of(self, name: str) -> tuple[int, ...]:
+        """Return the shape over the whole domain of a state of the document."""
+        program = self.whole.program
+        shape: tuple[int, ...]
+        layout = (*program.state_layout, *program.aux_layout)
+        (shape,) = (each.shape for each in layout if each.name == name)
+        return shape
 
     @cached_property
     def _inputs(self) -> tuple[tuple[_Input, ...], tuple[_Input, ...]]:
@@ -290,9 +318,8 @@ class GroupDocument:
         arguments = self.whole.arguments(p, t, forcing)
         if self.cell_program is None:
             model = base.at[self.frame.elements.positions(cell)].set(u)
-            sizes = {each.name: prod(each.shape) for each in self.whole.program.state_layout}
-            unread = {name: jnp.zeros(sizes[name], u.dtype) for name in self.unread}
-            made = self.whole(model, p, t, forcing, {**given, **unread})
+            whole = {name: self._widened(name, given[name], cell) for name in self.observeds}
+            made = self.whole(model, p, t, forcing, whole)
             return Evaluation(self._outputs[1].take(made.value, cell), made.fault)
 
         def value(source: _Input) -> jax.Array:
@@ -489,6 +516,7 @@ class _Builder:
         has no program of it for one cell."""
         problem, found = self.problem, set[str]()
         readers: list[tuple[BoundDocument, Mapping[str, str]]] = []
+        shifts = set[str]()
         samplers: list[Sampler] = []
         for name in (*self.names.operators, *self.names.algebraic):
             operator = problem.operators[name]
@@ -498,6 +526,7 @@ class _Builder:
             samplers += operator.samplers
             if operator.switches is not None:
                 readers += [(each, {}) for each in _located_by(operator.switches)]
+                shifts |= operator.switches.shifts.keys()
         for name in self.names.algebraic:
             equations = problem.algebraic[name]
             if isinstance(equations.observeds, PlannedObserveds):
@@ -516,7 +545,8 @@ class _Builder:
             samplers.append(located)
         for document, names in readers:
             if self.program(document) is None:
-                found.update(names.get(each, each) for each in document.observeds)
+                # Which shifts an operator has is for `_at_every_cell` to say.
+                found.update(names.get(x, x) for x in document.observeds if x not in shifts)
         # What a document computes over the whole domain it also reads there.
         before = -1
         while before != len(found):
@@ -532,13 +562,16 @@ class _Builder:
         *,
         over_domain: Iterable[str] = (),
         unread: Iterable[str] = (),
+        whole_too: Mapping[str, str] | None = None,
     ) -> BoundDocument:
+        needs_whole = whole_too or set(over_domain) & whole.blocks.keys()
         made = GroupDocument(
             whole=whole,
             frame=self.frame,
-            cell_program=None if set(over_domain) & whole.blocks.keys() else self.program(whole),
+            cell_program=None if needs_whole else self.program(whole),
             over_domain=frozenset(over_domain),
             unread=frozenset(unread),
+            whole_too=whole_too or {},
             number=whole.number,
         )
         if made.cell_program is not None:
@@ -567,6 +600,13 @@ class _Builder:
             assert self.node.tolerance is not None
             regimes = (*self.node.tolerance.locate, *self.node.tolerance.switching)
             entries = list(zip(whole.outputs.values(), regimes, strict=True))
+            lacking = {
+                regime
+                for own, regime in entries[: len(self.node.tolerance.locate)]
+                if not _has_each(document, own, self.frame.sets)
+            }
+            # A group compares the functions of such a regime at every cell.
+            over |= {own for own, regime in entries if regime in lacking}
             if any(regime in self.over_domain for _, regime in entries):
                 # A group also compares regimes that no leaf holds, where those are that it reads.
                 over = set(whole.outputs.values())
@@ -583,37 +623,65 @@ class _Builder:
         documents: dict[str, Any] = {
             kind: None if own[kind] is None else self.reader(own[kind])
             for kind in ("right_hand_side", "jacobian", "time_derivative")
+            if kind not in changes
         }
         if whole.switches is not None:
-            documents["switches"] = self.switches(whole.switches)
+            documents["switches"] = self.switches(whole.name, whole.switches)
         return GroupOperator(
             frame=self.frame, **{**own, "model": self.frame.layout, **documents, **changes}
         )
 
+    def _switches_of(self, name: str) -> SwitchingDocuments | None:
+        switches: SwitchingDocuments | None
+        switches = getattr(self.problem.operators[name], "switches", None)
+        return switches
+
     @cached_property
-    def _sites(self) -> tuple[dict[str, slice], AtCell]:
-        """Return the numbers of the surfaces of a group, for each state that shifts some of them,
-        and which of the whole problem's they are."""
-        found: dict[str, tuple[int, AtCell]] = {}
-        for name in self.names.operators:
-            switches = getattr(self.problem.operators[name], "switches", None)
-            if switches is None:
-                continue
-            functions = cast(GroupDocument, self._functions(switches))
+    def _at_every_cell(self) -> dict[str, frozenset[str]]:
+        """For each operator with switching surfaces, the states that shift those that a group has
+        at every cell, and not only at its own (spec/methods.md §18.5).
+
+        An operator needs all of its surfaces if some document with them has no program for one
+        cell, and then a leaf watches them all, for its other operators too.
+        """
+        needed = {
+            name: frozenset(switches.shifts)
+            if any(self.program(each) is None for each in _located_by(switches))
+            else frozenset[str]()
+            for name in self.names.operators
+            if (switches := self._switches_of(name)) is not None
+        }
+        for leaf in walk(self.node.child):
+            if isinstance(leaf, StepOptions) and leaf.locates_surfaces:
+                # An operator is advanced by one leaf only.
+                own = [name for name in leaf.operators if name in needed]
+                watched = frozenset[str]().union(*(needed[name] for name in own))
+                for name in own:
+                    switches = self._switches_of(name)
+                    assert switches is not None
+                    needed[name] = watched & switches.shifts.keys()
+        return needed
+
+    @cached_property
+    def _sites(self) -> tuple[dict[tuple[str, bool], slice], AtCell]:
+        """Return the numbers of the surfaces of a group, for each state that shifts some of them
+        and whether these are at every cell, and which of the whole problem's they are.
+
+        Two leaves can share surfaces that only one of them watches at every cell. They number
+        these apart.
+        """
+        found: dict[tuple[str, bool], tuple[int, AtCell]] = {}
+        for name, everywhere in self._at_every_cell.items():
+            switches = self._switches_of(name)
+            assert switches is not None
+            functions = cast(GroupDocument, self._functions(switches, everywhere))
             for (shift, places), output in zip(
                 switches.shifts.items(), switches.outputs, strict=True
             ):
-                made = places.start, functions.elements_of(output)
-                if shift in found and found[shift][1].size != made[1].size:
-                    raise UnsupportedError(
-                        "operators of a subcycle with group that share switching surfaces, of "
-                        "which only some can be evaluated at one cell",
-                        self.node.id,
-                    )
-                found[shift] = made
+                found[shift, shift in everywhere] = places.start, functions.elements_of(output)
         numbers, parts, start = {}, [], 0
-        for shift, (offset, at) in sorted(found.items(), key=lambda each: each[1][0]):
-            numbers[shift] = slice(start, start + at.size)
+        for key, (offset, at) in sorted(found.items(), key=lambda each: (each[1][0], each[0])):
+            numbers[key] = slice(start, start + at.size)
             parts.append(replace(at, first=at.first + offset))
             start += at.size
         return numbers, AtCell.joined(parts, len(self.frame.sets))
@@ -623,27 +691,20 @@ class _Builder:
         """Which of the problem's switching surfaces a group has."""
         return self._sites[1]
 
-    def _all_surfaces(self, switches: SwitchingDocuments) -> bool:
-        """Return whether a group has the surfaces of every cell, because some document with them
-        has no program for one cell (spec/methods.md §18.5)."""
-        return any(self.program(each) is None for each in _located_by(switches))
-
-    def _functions(self, switches: SwitchingDocuments) -> BoundDocument:
+    def _functions(self, switches: SwitchingDocuments, everywhere: frozenset[str]) -> BoundDocument:
         """Return what computes the switching functions of an operator."""
         over = set(switches.functions.observeds) & self.over_domain
-        if self._all_surfaces(switches):
-            over |= set(switches.outputs)
+        outputs = zip(switches.shifts, switches.outputs, strict=True)
+        over |= {output for shift, output in outputs if shift in everywhere}
         return self.document(switches.functions, over_domain=over)
 
-    def switches(self, whole: SwitchingDocuments) -> SwitchingDocuments:
-        """Return what locates the surfaces of an operator that a group has."""
-        numbers = self._sites[0]
-        shifts = {name: numbers[name] for name in whole.shifts}
+    def switches(self, name: str, whole: SwitchingDocuments) -> SwitchingDocuments:
+        """Return what locates the surfaces that a group has of an operator."""
+        numbers, everywhere = self._sites[0], self._at_every_cell[name]
+        shifts = {shift: numbers[shift, shift in everywhere] for shift in whole.shifts}
         shifted = {}
         for path, document in whole.shifted.items():
-            over = set(document.observeds) & self.over_domain
-            if self._all_surfaces(whole):
-                over |= set(document.observeds) & shifts.keys()
+            over = set(document.observeds) & (self.over_domain | everywhere)
             shifted[path] = self.document(document, over_domain=over)
         # What is known of a surface is the same at every cell.
         sizes = [places.stop - places.start for places in whole.shifts.values()]
@@ -656,7 +717,7 @@ class _Builder:
             state_free=np.repeat(whole.surfaces.state_free[firsts], counts),
             independent_cells=False,
         )
-        functions = self._functions(whole)
+        functions = self._functions(whole, everywhere)
         return replace(
             whole, surfaces=surfaces, functions=functions, shifted=shifted, shifts=shifts
         )
@@ -668,17 +729,25 @@ class _Builder:
             assert isinstance(observeds, PlannedObserveds)
             document, outputs = observeds.sampler.document, observeds.sampler.outputs
             over = (set(document.observeds) - set(outputs.values())) & self.over_domain
-            own = self.document(document, over_domain=over, unread=outputs.values())
-            observeds = replace(observeds, sampler=replace(observeds.sampler, document=own))
+            elsewhere = self._frozen_elsewhere(name)
+            # The solve reads such an observed at the group, and the Jacobian at every cell.
+            far = {each: f"{each} at every cell" for each in elsewhere}
+            own = self.document(
+                document,
+                over_domain=over,
+                unread=outputs.values(),
+                whole_too={far[each]: outputs[each] for each in far},
+            )
+            outputs = {**outputs, **{name: name for name in far.values()}}
+            sampler = replace(observeds.sampler, document=own, outputs=outputs)
+            observeds = replace(observeds, sampler=sampler)
             if (frozen := observeds.frozen) is not None:
                 assert frozen.jacobian is not None
-                if self.program(frozen.jacobian) is None:
-                    raise UnsupportedError(
-                        f"a subcycle with group over a solve whose Jacobian with frozen observeds "
-                        f"cannot be evaluated at one cell ({frozen.jacobian.path})",
-                        self.node.id,
-                    )
-                observeds = replace(observeds, frozen=self.at_group(frozen, samplers=()))
+                over = {frozen.own_names[each] for each in elsewhere}
+                jacobian = self.document(frozen.jacobian, over_domain=over)
+                names = {far.get(each, each): x for each, x in frozen.own_names.items()}
+                at_group = self.at_group(frozen, samplers=(), jacobian=jacobian, own_names=names)
+                observeds = replace(observeds, frozen=at_group)
         if invariant is not None:
             assert isinstance(invariant, Sampler)
             invariant = self.sampler(invariant)
@@ -688,6 +757,45 @@ class _Builder:
             observeds=observeds,
             invariant=invariant,
         )
+
+    def _frozen_elsewhere(self, name: str) -> frozenset[str]:
+        """Return the frozen observeds of an algebraic operator of which the Jacobian with them
+        frozen reads other elements than those of the group."""
+        equations = self.problem.algebraic[name]
+        observeds = equations.observeds
+        assert isinstance(observeds, PlannedObserveds)
+        if observeds.frozen is None:
+            return frozenset()
+        jacobian = observeds.frozen.jacobian
+        assert jacobian is not None
+        # A program for one cell reads nothing of another.
+        if self.program(jacobian) is not None:
+            return frozenset()
+        found = _reads_elsewhere(self.frame, jacobian)
+        own_names = observeds.frozen.own_names
+        read = frozenset(each for each, own in own_names.items() if own in found)
+        if read and self.program(observeds.sampler.document) is not None:
+            raise UnsupportedError(
+                f"a subcycle with group over a solve whose Jacobian reads frozen observeds of "
+                f"other groups ({jacobian.path}), which the Julia and Rust runtimes evaluate for "
+                "one group only, so that the solve fails",
+                self.node.id,
+            )
+        relaxed = {
+            each
+            for node in walk(self.node.child)
+            if isinstance(node, SolveNode) and name in node.operators
+            for action in node.method.recover
+            if isinstance(action, UnderrelaxFrozen)
+            for each in action.factors
+        }
+        if both := sorted(relaxed & read):
+            raise UnsupportedError(
+                f"a subcycle with group over a solve with underrelax_frozen of {both}, which its "
+                "Jacobian reads of other groups",
+                self.node.id,
+            )
+        return read
 
     def _array(self, operator: str, name: str) -> GroupArray:
         """Return an array that is a bound or a scale of unknowns, which has their shape."""
@@ -742,9 +850,42 @@ class _Builder:
         return replace(whole, sizes=sizes, sample=sample)
 
 
+def _reads_at(frame: GroupFrame, report: Any, group: int) -> Mapping[str, Any]:
+    """Return what the elements of a group read of each state, by EarthSciAST's report."""
+    import earthsci_ast
+
+    cell = np.array(np.unravel_index(group, frame.extents, order="F"), np.int32) + 1
+    found: Mapping[str, Any] = earthsci_ast.reads_at_cells(report, frame.sets, cell[:, None])
+    return found
+
+
+def _reads_elsewhere(frame: GroupFrame, document: BoundDocument) -> frozenset[str]:
+    """Return the observeds of which some group reads another element than its own."""
+    import earthsci_ast
+
+    at_group = GroupDocument(whole=document, frame=frame, cell_program=None)
+    own = {name: at_group.elements_of(name) for name in document.observeds}
+    left = {name: at for name, at in own.items() if at.strides.any()}
+    report, found = earthsci_ast.element_reads(document.program), set[str]()
+    for group in range(frame.count if left else 0):
+        cell = np.array(np.unravel_index(group, frame.extents, order="F"))
+        for name, read in _reads_at(frame, report, group).items():
+            if name in left and (
+                read.at is None or not np.isin(read.at, left[name].at(cell)).all()
+            ):
+                found.add(name)
+    return frozenset(found)
+
+
 def _located_by(switches: SwitchingDocuments) -> tuple[BoundDocument, ...]:
     """Return the documents that locate the surfaces of an operator."""
     return switches.functions, *switches.shifted.values()
+
+
+def _has_each(document: BoundDocument, name: str, sets: Sequence[str]) -> bool:
+    """Return whether a state of a document has each of the index sets once."""
+    own = document.index_sets.get(name, ())
+    return all(own.count(each) == 1 for each in sets)
 
 
 @dataclass(frozen=True, eq=False)
@@ -755,8 +896,11 @@ class _Compared:
     They are the elements of a regime that its leaves read, at whatever cell. A regime that none
     of them holds is read through the definitions of those that they hold: at the group's cell and
     at the cells of what it reads. A switching function goes with the elements of its regime.
+    Of a regime without the group's sets that no leaf holds, and of its functions, every element
+    is compared.
     """
 
+    node: str
     frame: GroupFrame
     document: BoundDocument
     """The switching document, over the whole domain."""
@@ -769,33 +913,64 @@ class _Compared:
     readers: tuple[BoundDocument, ...]
     """The right-hand sides of the leaves. Their derivatives read no more."""
 
+    def __post_init__(self) -> None:
+        """Raise `UnsupportedError` where the Julia and Rust runtimes compare other elements."""
+        own = [set(self.document.index_sets.get(name, ())) & self._sets for name in self.states]
+        held = self._held
+        whole = [groups is not None for _, groups in self._groups_of]
+        for k, regime in enumerate(self.regimes):
+            if own[k] and not whole[k] and regime not in held:
+                raise self._refusal(
+                    f"{regime!r}, which does not have each of its sets once and no leaf holds"
+                )
+        for k, number in enumerate(self.regime_of, len(self.regimes)):
+            regime = self.regimes[number]
+            if whole[number] and own[k] and not whole[k]:
+                raise self._refusal(
+                    f"{regime!r}, a function of which does not have each of its sets once"
+                )
+            if not whole[number] and own[k] and regime in held:
+                raise self._refusal(
+                    f"{regime!r}, which does not have each of its sets once, and has a function "
+                    "with some"
+                )
+
+    def _refusal(self, regime: str) -> UnsupportedError:
+        return UnsupportedError(
+            f"a subcycle with group that locates {regime} ({self.document.path}): the Julia and "
+            "Rust runtimes compare different elements",
+            self.node,
+        )
+
+    @property
+    def _sets(self) -> set[str]:
+        return set(self.frame.sets)
+
+    @cached_property
+    def _held(self) -> set[str]:
+        """The observeds that some leaf holds."""
+        return {name for reader in self.readers for name in reader.observeds}
+
+    @property
+    def _has_unheld(self) -> bool:
+        return not self._held.issuperset(self.regimes)
+
     @cached_property
     def _groups_of(self) -> list[tuple[int, np.ndarray | None]]:
         """The elements of each entry, and the group at the cell of each, or `None` for an entry
-        without the sets."""
+        that does not have each of the sets once."""
         shapes = {state.name: state.shape for state in self.document.program.state_layout}
         found: list[tuple[int, np.ndarray | None]] = []
         for name in self.states:
             shape, own = shapes[name], self.document.index_sets.get(name, ())
             groups = None
-            if all(own.count(each) == 1 for each in self.frame.sets):
+            if _has_each(self.document, name, self.frame.sets):
                 steps = np.cumprod([1, *self.frame.extents])
                 at = np.indices(shape).reshape(len(shape), -1, order="F")
                 groups = np.zeros(prod(shape), np.int64)
                 for step, each in zip(steps, self.frame.sets, strict=False):
                     groups += step * at[own.index(each)]
-            elif set(own) & set(self.frame.sets):
-                raise UnsupportedError(
-                    f"a located regime or a switching function with some of the sets of a group "
-                    f"only ({name} of {self.document.path})"
-                )
             found.append((prod(shape), groups))
-        for k, regime in enumerate(self.regime_of, len(self.regimes)):
-            if found[regime][1] is None and found[k][1] is not None:
-                raise UnsupportedError(
-                    f"a subcycle with group that locates {self.regimes[regime]!r}, which has no "
-                    "cell, while what it compares has"
-                )
         return found
 
     @cached_property
@@ -806,18 +981,20 @@ class _Compared:
 
     def of(self, group: int) -> list[np.ndarray]:
         """Return the elements of each entry that a group compares."""
-        import earthsci_ast
-
-        frame, every = self.frame, [np.arange(size) for size, _ in self._groups_of]
-        cell = [int(x) + 1 for x in np.unravel_index(group, frame.extents, order="F")]
+        every = [np.arange(size) for size, _ in self._groups_of]
         read: dict[int, np.ndarray] = {}
         for reader, report in zip(self.readers, self._reports, strict=True):
             held = set(reader.observeds) & set(self.regimes)
-            at_cell = earthsci_ast.reads_at_cells(report, frame.sets, np.array([cell], np.int32).T)
+            at_cell = _reads_at(self.frame, report, group)
             for name in held:
                 k, own = self.regimes.index(name), at_cell.get(name)
                 more = np.empty(0, np.int64)
                 if own is not None:
+                    if own.at is None and self._groups_of[k][1] is None and self._has_unheld:
+                        raise self._refusal(
+                            f"{name!r}, which does not have each of its sets once and is read at "
+                            "every element, beside a regime that no leaf holds"
+                        )
                     more = every[k] if own.at is None else np.asarray(own.at, np.int64)
                 read[k] = np.union1d(read.get(k, more), more)
         cells = {group}
@@ -832,8 +1009,9 @@ class _Compared:
         compared = [read[k] if k in read else at(k, cells) for k in range(len(self.regimes))]
         for k, regime in enumerate(self.regime_of, len(self.regimes)):
             groups = self._groups_of[regime][1]
-            own_cells = cells if groups is None else set(groups[compared[regime]].tolist())
-            compared.append(at(k, own_cells))
+            compared.append(
+                every[k] if groups is None else at(k, set(groups[compared[regime]].tolist()))
+            )
         return compared
 
     def masks(self, sampled: GroupDocument) -> tuple[np.ndarray, ...]:
@@ -842,9 +1020,9 @@ class _Compared:
         places = [sampled.elements_of(name) for name in self.states]
         masks = tuple(np.zeros((count, each.size), bool) for each in places)
         for group in range(count):
-            steps = np.unravel_index(group, self.frame.extents, order="F")
+            steps = np.array(np.unravel_index(group, self.frame.extents, order="F"))
             for mask, place, elements in zip(masks, places, self.of(group), strict=True):
-                mask[group] = np.isin(place.first + place.strides @ np.array(steps), elements)
+                mask[group] = np.isin(place.at(steps), elements)
         return masks
 
 
@@ -876,6 +1054,7 @@ def at_group(problem: Problem, node: SubcycleNode, number: Number) -> Problem:
         sampler = switching[node.id] = own.sampler(located, located=True)
         regimes = node.tolerance.locate
         compared = _Compared(
+            node=node.id,
             frame=frame,
             document=located.document,
             states=tuple(located.outputs.values()),

@@ -487,6 +487,196 @@ def crossing(starts, *, slides=False, elementwise=False) -> Case:
 # The chord matrices of spec/toy-problems.md's `kept_chord`
 
 
+# Where a document has no program for one cell
+
+
+def _whole(sizes, variables, equations, node, operators, *after) -> Case:
+    """Two macro steps of 1 with a grouped node. Each unknown has its shape and its default."""
+    model = {
+        "esm": "1.3.0",
+        "metadata": {"name": "whole_domain"},
+        "index_sets": {name: {"kind": "interval", "size": size} for name, size in sizes.items()},
+        "models": {"Box": {"variables": variables, "equations": equations}},
+        "solver": {"time_span": {"start": 0, "end": 2}},
+    }
+    config = {
+        "esm_integrator": "0.1.0",
+        "operators": {
+            name: {"select": {"variables": [f"Box.{own}"]}} for name, own in operators.items()
+        },
+        "step": {"dt": 1},
+        "schedule": {"sequence": [{"id": "groups", "resolution": "none", **node}, *after]},
+    }
+    return model, config
+
+
+def _variable(kind, shape, default=None):
+    given = {} if default is None else {"default": default}
+    return {"type": kind, "shape": list(shape), **given}
+
+
+FROZEN_C = (0.25, 0.5, 0.75, 1.0)
+FROZEN_S = (1.0, 2.0, 0.5, 3.0)
+
+
+def frozen_observeds(kind, **method) -> Case:
+    """z (1 + z^2) g = c and x' = -s z x, in substeps of 0.1 / (s z). The factors of z are frozen.
+
+    g is 1 + t / 4, as a scalar for a `kind` of "scalar". For "next" it has the factor 1 + c / 10
+    of the next cell instead, and for "scalar and next" it is the product of both.
+    """
+    n, growth = len(FROZEN_C), op("+", 1.0, op("*", 0.25, "t"))
+    of_cell = over_cells(op("*", growth, op("+", 1.0, op("*", 0.1, at("c")))))
+    observeds = {"nu": (["cell"], over_cells(op("+", 1.0, op("^", at("z"), 2))))}
+    factor = at("nu")
+    if "next" in kind:
+        observeds["H"] = (["cell"], of_cell)
+        factor = op("*", factor, at("H", next_cell(n)))
+    if "scalar" in kind:
+        observeds["G"] = ([], growth)
+        factor = op("*", factor, "G")
+    variables = {
+        "z": _variable("unknown", ["cell"], 0.0),
+        "x": _variable("unknown", ["cell"], [i + 1.0 for i in range(n)]),
+        "c": _variable("parameter", ["cell"], list(FROZEN_C)),
+        "s": _variable("parameter", ["cell"], list(FROZEN_S)),
+        **{name: _variable("unknown", shape) for name, (shape, _) in observeds.items()},
+    }
+    equations = [
+        {"lhs": over_cells(op("-", op("*", factor, at("z")), at("c"))), "rhs": 0.0},
+        *({"lhs": name, "rhs": right} for name, (_, right) in observeds.items()),
+        rate("x", over_cells(op("*", op("-", op("*", at("s"), at("z"))), at("x")))),
+    ]
+    solve = {
+        "id": "solve_z",
+        "solve": "alg",
+        "unknowns": ["Box.z"],
+        "method": {
+            "picard": {"freeze": [f"Box.{name}" for name in observeds]},
+            "converged": {"residual": 1e-12},
+            "maxiter": 100,
+            **method,
+        },
+    }
+    decay = {"leaf": "decay", "alg": "ForwardEuler", "dt": "step", "control": GLOBAL}
+    node = {
+        "group": ["cell"],
+        "after": "solve_z",
+        "limits": [{"name": "lim", "expr": op("/", 0.1, op("*", "Box.s", "Box.z"))}],
+        "subcycle": {"sequence": [solve, decay]},
+    }
+    return _whole({"cell": n}, variables, equations, node, {"alg": "z", "decay": "x"})
+
+
+def shared_surface(starts, leaves, alg="Tsit5") -> Case:
+    """x' = 1 + 3 on and y' = 3 w_next on - y with on = 1 where x > 1, so that both have the
+    surface x = 1 and only x' can be evaluated at one cell. w ends the first macro step at 0.
+
+    `leaves` says how the two are advanced: in "one" leaf, in "two", or in two of which the
+    second has x "frozen".
+    """
+    n = len(starts)
+
+    def jump(x):
+        return op("ifelse", op(">", x, 1.0), 3.0, 0.0)
+
+    variables = {
+        "x": _variable("unknown", ["cell"], list(starts)),
+        "y": _variable("unknown", ["cell"], [i + 0.5 for i in range(n)]),
+        "w": _variable("unknown", ["cell"], [i + 1.0 for i in range(n)]),
+    }
+    driven = op("-", op("*", at("w", next_cell(n)), jump(at("x"))), at("y"))
+    equations = [
+        rate("x", op("+", 1.0, jump("x"))),
+        rate("y", over_cells(driven)),
+        rate("w", over_cells(op("-", at("w")))),
+    ]
+
+    def leaf(operators, **more):
+        control = {"reltol": 1e-6, "abstol": 1e-8, "dt0": 0.1, **GLOBAL}
+        solver = {} if alg == "Tsit5" else {"linsolve": "dense_lu"}
+        return {"leaf": operators, "alg": alg, **solver, "control": control, **more}
+
+    frozen = {"frozen": ["X"]} if leaves == "frozen" else {}
+    child = {"sequence": [leaf("X"), leaf("Y", **frozen)]}
+    node = {
+        "group": ["cell"],
+        "limits": [{"max": 0.5}],
+        "subcycle": leaf(["X", "Y"]) if leaves == "one" else child,
+    }
+    after = {"leaf": "W", "alg": "ForwardEuler", "dt": "step", "control": GLOBAL}
+    return _whole({"cell": n}, variables, equations, node, {"X": "x", "Y": "y", "W": "w"}, after)
+
+
+def partial_regime(kind, c, group=("cell", "sec")) -> Case:
+    """x' is a regime whose index sets are not those of the group. x starts at the number of its
+    cell, and 10 higher in the second sector."""
+    n, later = len(c), op(">", "t", at("c"))
+
+    def over(names, expr, **more):
+        ranges = {"i": "cell", "j": "sec", "k": "cell"}
+        given = {name: {"from": ranges[name]} for name in names}
+        return {
+            "op": "faq",
+            "args": [],
+            "output_idx": list(names),
+            "ranges": given,
+            "expr": expr,
+        } | more
+
+    def one_if(test):
+        return op("ifelse", test, 1, 0)
+
+    def any_cell(k, test, names=""):
+        found = over(names + k, one_if(test), reduce="max")
+        return {**found, "output_idx": list(names)}
+
+    names = "ij" if len(group) == 2 else "i"
+    off_diagonal = op(">", "t", op("+", op("*", 8, "i"), at("c", "k")))
+    through_any = over(names, one_if(op(">", "any", 0.5)))
+    through_flag = over(names, one_if(op(">", at("flag"), 0.5)))
+    regimes = {
+        # Switches by rounding, without a switching function.
+        "rounded": {"flag": ("i", over("i", op("floor", op("+", at("c"), "t"))))},
+        # Switches with a switching function of no cell.
+        "at one time": {"flag": ("i", op("ifelse", op(">", "t", 0.125), "d", "c"))},
+        "at its own time": {"flag": ("i", over("i", one_if(later)))},
+        "any of a row": {"flag": ("i", any_cell("k", off_diagonal, "i"))},
+        "not held, any cell": {"on": (names, through_any), "any": ("", any_cell("i", later))},
+        "not held": {"on": (names, through_flag), "flag": ("i", over("i", one_if(later)))},
+        "read anywhere": {
+            "flag": ("i", over("i", at("on", "i", 1))),
+            "on": (names, over(names, one_if(later))),
+        },
+    }[kind]
+    held_one, *others = regimes  # The leaf holds the first.
+    shapes = {"i": ["cell"], "ij": ["cell", "sec"], "": []}
+    read = at(held_one, *regimes[held_one][0])
+    if kind == "read anywhere":
+        read = at("flag", op("ifelse", op(">", at("x", *names), 100.0), 2, 1))
+    starts = [i + 1.0 for i in range(n)]
+    variables = {
+        "x": _variable(
+            "unknown", shapes[names], starts if names == "i" else [[x, x + 10] for x in starts]
+        ),
+        "c": _variable("parameter", ["cell"], list(c)),
+        "d": _variable("parameter", ["cell"], starts),
+        **{name: _variable("unknown", shapes[own]) for name, (own, _) in regimes.items()},
+    }
+    equations = [
+        rate("x", over(names, read)),
+        *({"lhs": name, "rhs": right} for name, (_, right) in regimes.items()),
+    ]
+    locate = [f"Box.{name}" for name in (held_one, *others)]
+    node = {
+        "group": list(group),
+        "limits": [{"max": 0.25}],
+        **located(f"Box.{held_one}", locate=locate),
+    }
+    sizes = {"cell": n, **({"sec": 2} if len(group) == 2 else {})}
+    return _whole(sizes, variables, equations, node, {"relax": "x"})
+
+
 def chord(kind, kept: object = "subcycle", end=4.0, maxiter=20) -> Case:
     solve = {
         "solve": "alg",
@@ -618,3 +808,10 @@ def all_cases() -> Iterator[tuple[str, Case]]:
     yield "regime of the next through another", regime_through(next_cell(4), 0.5)
     yield "unchanged regime through another", regime_through("i", 5.0)
     yield "unchanged regime of the next through another", regime_through(next_cell(4), 5.0)
+    yield "frozen scalar", frozen_observeds("scalar")
+    yield "frozen scalar and next cell", frozen_observeds("scalar and next")
+    for leaves in ("one", "two", "frozen"):
+        yield f"shared surfaces, {leaves}", shared_surface((0.05, 0.45), leaves)
+    yield "rounded regime", partial_regime("rounded", (0.875, 0.0))
+    yield "regime at one time", partial_regime("at one time", (0.0, 1.0))
+    yield "regime of any cell", partial_regime("not held, any cell", (0.125, 10.0))
