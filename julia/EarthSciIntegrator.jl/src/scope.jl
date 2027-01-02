@@ -1175,12 +1175,13 @@ for (call, kind, one, second) in (
         P = _product_lanes(o, $kind, x, p, t)
         if P === nothing
             w = $(one ? :(_leaf_cotangent(o, μ)) : :(_leaf_cotangents(o, μ)))
-            return $call(o.base, out, _leaf_vector(o, x), p, t, w)
+            length(out) == length(p) && return $call(o.base, out, _leaf_vector(o, x), p, t, w)
+            all = $call(o.base, zeros(length(p)), _leaf_vector(o, x), p, t, w)
+            return add_totals!(add -> foreach(add, eachindex(all), all), out)
         end
-        lane_product_eval(o.lanes, P, o.target.cells, x, o.target.bg, p, t, $(one ? :(((μ, $second),)) : :μ)) do q, _, v
-            out[q] += v
+        return add_totals!(out) do add
+            lane_product_eval((q, _, v) -> add(q, v), o.lanes, P, o.target.cells, x, o.target.bg, p, t, $(one ? :(((μ, $second),)) : :μ))
         end
-        return out
     end
 end
 
@@ -1822,7 +1823,7 @@ function recorded_shards(run, tape::Tape, id, k, occ)
     for o in occ:-1:0
         take!(o, k)
     end
-    cp = get(run.checkpoints, k + 1, nothing)
+    cp = tape === run.tape ? get(run.checkpoints, k + 1, nothing) : nothing
     if cp !== nothing && haskey(cp.units, id) && length(cp.units[id].recorded) == length(out)
         for (i, cells) in enumerate(cp.units[id].recorded)
             out[i] === nothing && (out[i] = copy(cells))
@@ -1969,8 +1970,8 @@ end
 
 Reverse one invocation of a `shard` leaf (spec/adjoint.md §5.1): every shard's
 steps over its own state vector, on the executor threads. Each shard sums its
-parameter cotangents by itself, and its contributions to a forcing gradient
-([`ForcingShare`](@ref)); they are added in shard order, so the thread count
+cotangents of the scalar parameters by itself, and its contributions to array
+parameters and to forcing ([`ShardShare`](@ref)); they are added in shard order, so the thread count
 changes no bit.
 """
 function scoped_adjoint!(entry, λ, p̄, seeds)
@@ -1989,12 +1990,12 @@ function scoped_adjoint!(entry, λ, p̄, seeds)
     results = Vector{Any}(undef, length(units))
     each_shard(leaf, s, units, x, bg, pnames, tspan) do i, ul, cells
         mine = Int[dofs[(sp - 1) * nc + c] for sp in 1:n for c in cells]
-        pu = zeros(length(p̄))
+        pu = zeros(scalar_parameters(pnames))
         states = traces[i]
         traces[i] = nothing
-        share = ForcingShare()
+        share = ShardShare()
         λu = task_local_storage(STEP_PARAMS_KEY, nothing) do
-            task_local_storage(FORCING_SHARE_KEY, share) do
+            task_local_storage(SHARD_SHARE_KEY, share) do
                 _leaf_adjoint!(
                     (:leaf, ul, nothing, nothing, nothing, stops, states), λ[mine], pu, Dict(τ => seeds[τ][mine] for τ in inner)
                 )
@@ -2004,8 +2005,8 @@ function scoped_adjoint!(entry, λ, p̄, seeds)
     end
     for (mine, λu, pu, share) in results
         λo[mine] = λu
-        p̄ .+= pu
-        merge_share!(share)
+        @views p̄[1:length(pu)] .+= pu
+        merge_share!(share, p̄)
     end
     held_cotangent!(λo, leaf, rec.dt)
     return λo

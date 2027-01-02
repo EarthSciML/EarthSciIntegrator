@@ -155,6 +155,7 @@ impl<T: Scalar> RunSpec<T> {
                             &mut lam,
                             &mut pbar,
                             &bound,
+                            crate::schedule::scalar_parameters(&self.problem.param_names),
                             forcing.as_ref().map(|g| g.adjoint.as_ref()),
                         )?;
                         l.psi_const_adjoint(&mut lam, span);
@@ -246,7 +247,7 @@ impl<T: Scalar> RunSpec<T> {
                         )?;
                         accumulate(&mut pbar, &pc, &bound);
                     }
-                    CompactAdjRecord::Other(AdjRecord::Leaf { .. }) => {
+                    CompactAdjRecord::Other(AdjRecord::Leaf { .. } | AdjRecord::Units { .. }) => {
                         unreachable!("the scheduled adjoint records compact leaf steps");
                     }
                 }

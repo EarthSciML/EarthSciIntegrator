@@ -687,11 +687,45 @@ fn shard_scope_gradient(case: &str) {
         Vec::<String>::new(),
         "{case}: reverse products without lanes"
     );
+    // A full record would hold a copy of every field for each step.
+    if fields.is_empty() {
+        let mut records = Vec::new();
+        spec.macro_step(
+            0,
+            &mut spec.u0(),
+            &mut spec.schedule.initial_persist(),
+            &spec.problem.p,
+            79200.0,
+            79500.0,
+            300.0,
+            None,
+            Some(&mut records),
+            &mut Default::default(),
+        )
+        .unwrap();
+        let Some(earthsci_integrator::schedule::AdjRecord::Units { units, .. }) = records.last()
+        else {
+            panic!("missing shard record");
+        };
+        assert_eq!(units.len(), 7);
+        assert!(units
+            .iter()
+            .all(|(cells, steps)| !cells.is_empty() && !steps.is_empty()));
+    }
     let (u0, p) = (spec.u0(), spec.problem.p.clone());
     let run = spec
         .forward(&u0, &p)
         .unwrap_or_else(|e| panic!("{case}: forward: {e}"));
+    use earthsci_integrator::planned::field_work::{counts, set_enabled};
+    // Only the case with a field counts elements, so the cases may run together.
+    set_enabled(true);
+    let before = counts();
     let g = spec.gradient(&run, &p).unwrap();
+    if !fields.is_empty() {
+        // Together the shards hold each element once in an invocation.
+        let held = counts().since(before).shard_elements;
+        assert!(held > 0 && held <= 24 * 18, "{held}");
+    }
     assert_wrt_entries(&spec, &g);
     if !fields.is_empty() {
         // The source is e0·escale with escale ≡ 1.
@@ -1012,6 +1046,39 @@ fn toy_gridded_field() {
         "schedule": pj["schedule"], "step": pj["step"], "adjoint": rc["adjoint"],
     }))
     .unwrap();
+    let mut config = serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"],
+    });
+    config["schedule"]["control"]["dt_scope"] = "shard".into();
+    // Explicit recording is possible even without an adjoint in the run config.
+    let loaded = load_plan_with::<f64>(&dir, &data).unwrap();
+    let shard = RunConfig::from_value(&config).unwrap();
+    let forward = RunSpec::with_problem(loaded.problem, &shard, lp.tspan, None).unwrap();
+    let mut u = forward.u0();
+    let err = forward
+        .macro_step(
+            0,
+            &mut u,
+            &mut forward.schedule.initial_persist(),
+            &forward.problem.p,
+            lp.tspan.0,
+            lp.tspan.1,
+            2.0,
+            None,
+            Some(&mut Vec::new()),
+            &mut Default::default(),
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("gridded parameters"), "{err}");
+    assert_eq!(u, forward.u0());
+
+    // The gradient itself keeps each shard's own elements only.
+    config["adjoint"] = rc["adjoint"].clone();
+    let shard = RunConfig::from_value(&config).unwrap();
+    let loaded = load_plan_with::<f64>(&dir, &data).unwrap();
+    RunSpec::with_problem(loaded.problem, &shard, lp.tspan, None).unwrap();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     let at = |n: &str| {

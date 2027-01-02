@@ -23,7 +23,7 @@
 //! take a time per lane ([`crate::lanes::Batcher`], U19). A lane's value
 //! depends only on its own inputs, so the pool's grouping changes nothing.
 
-use crate::forcing_adjoint::{ForcingAdjoint, ForcingShare};
+use crate::forcing_adjoint::{ForcingAdjoint, ShardShare};
 use crate::lanes::LaneOps;
 use crate::leaf::{
     CompactStepData, DomainSpec, DtMode, LeafCall, LeafMethod, LeafOutcome, LeafSpec, StopSample,
@@ -202,6 +202,28 @@ impl<T: Scalar> UnitOperator<T> {
         g(&full, &vs)
     }
 
+    /// As [`whole_with`](Self::whole_with), for a call that adds into the
+    /// parameter totals `out` of a shard, which hold the scalars only.
+    fn whole_totals(
+        &self,
+        out: &mut [f64],
+        u: &[T],
+        p: &[f64],
+        v: &[&[T]],
+        g: impl FnOnce(&mut [f64], &[T], &[Vec<T>]),
+    ) {
+        if out.len() == p.len() {
+            return self.whole_with(u, v, |full, v| g(out, full, v));
+        }
+        let mut all = vec![0.0; p.len()];
+        self.whole_with(u, v, |full, v| g(&mut all, full, v));
+        ShardShare::totals(out, |add| {
+            for (q, x) in all.into_iter().enumerate() {
+                add(q, x);
+            }
+        });
+    }
+
     /// As [`whole_with`](Self::whole_with), for a call that adds into a
     /// state vector: its values at the unit's rows, added into `out`.
     fn whole_rows(
@@ -276,7 +298,9 @@ impl<T: Scalar> UnitOperator<T> {
         t: f64,
         pairs: &[MuPair<'_, T>],
     ) -> bool {
-        let ok = self.by_lanes(kind, u, p, t, pairs, &mut |q, _, v| out[q] += v);
+        let ok = ShardShare::totals(out, |add| {
+            self.by_lanes(kind, u, p, t, pairs, &mut |q, _, v| add(q, v))
+        });
         if ok == Some(false) {
             out.fill(f64::NAN);
         }
@@ -414,7 +438,9 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
     }
     fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
         if !self.totals_by_lanes("vjp", out, u, p, t, &[(w, &[])]) {
-            self.whole_with(u, &[w], |full, v| self.base.vjp_p(out, full, p, t, &v[0]))
+            self.whole_totals(out, u, p, &[w], |out, full, v| {
+                self.base.vjp_p(out, full, p, t, &v[0])
+            })
         }
     }
     fn hess_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, mu: &[MuPair<'_, T>]) {
@@ -429,7 +455,7 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
         if self.totals_by_lanes("hess_p", out, u, p, t, mu) {
             return;
         }
-        self.whole_with(u, &flat(mu), |full, v| {
+        self.whole_totals(out, u, p, &flat(mu), |out, full, v| {
             self.base.hess_p(out, full, p, t, &paired(v))
         })
     }
@@ -445,7 +471,7 @@ impl<T: Scalar> Operator<T> for UnitOperator<T> {
         if self.totals_by_lanes("ft_vjp_p", out, u, p, t, &[(nu, &[T::from_f64(1.0)])]) {
             return;
         }
-        self.whole_with(u, &[nu], |full, v| {
+        self.whole_totals(out, u, p, &[nu], |out, full, v| {
             self.base.ft_vjp_p(out, full, p, t, &v[0])
         })
     }
@@ -914,8 +940,8 @@ impl<'a, 's, T: Scalar> ScopedSamples<'a, 's, T> {
 /// One shard's accepted steps of an invocation, for the adjoint.
 #[derive(Debug, Clone)]
 pub(crate) struct UnitSteps<T> {
-    cells: Vec<usize>,
-    steps: Vec<CompactStepData<T>>,
+    pub(crate) cells: Vec<usize>,
+    pub(crate) steps: Vec<CompactStepData<T>>,
 }
 
 /// What a replay gives one shard: its recorded steps and its clips.
@@ -1013,9 +1039,10 @@ fn unit_replays<T: Scalar>(
 /// The adjoint of one invocation of a `dt_scope: shard` leaf
 /// (spec/adjoint.md §5.1, §6.4): every shard's steps reversed over its own
 /// state vector, on the executor threads, then merged. `lam` and `pbar` are
-/// the model's cotangents. Each shard sums its parameter cotangents by
-/// itself, and its contributions to a forcing gradient; they are added in shard
-/// order, so the thread count changes no bit.
+/// the model's cotangents, `np` the number of scalar parameters. Each shard sums
+/// its own cotangents of those, and its contributions to array parameters and
+/// to forcing ([`ShardShare`]); they are added in shard order, so the thread
+/// count changes no bit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn adjoint<T: Scalar>(
     leaf: &LeafSpec<T>,
@@ -1025,9 +1052,10 @@ pub(crate) fn adjoint<T: Scalar>(
     lam: &mut [f64],
     pbar: &mut [f64],
     bound: &[bool],
+    np: usize,
     forcing: Option<&ForcingAdjoint>,
 ) -> Result<(), Error> {
-    let (n, nc, np) = (plan.n, plan.ncells, pbar.len());
+    let (n, nc) = (plan.n, plan.ncells);
     let whole = plan.whole_state.load(Ordering::Relaxed);
     let bg = Arc::new(background);
     let mut in_integrand = vec![false; n * nc];
@@ -1041,7 +1069,7 @@ pub(crate) fn adjoint<T: Scalar>(
             .load(Ordering::Relaxed)
             .clamp(1, units.len().max(1))
     };
-    type Reversed = Result<(Vec<f64>, Vec<f64>, ForcingShare), Error>;
+    type Reversed = Result<(Vec<f64>, Vec<f64>, ShardShare), Error>;
     let results: Vec<Mutex<Option<Reversed>>> = units.iter().map(|_| Mutex::new(None)).collect();
     let cells: Vec<Vec<usize>> = units.iter().map(|s| s.cells.clone()).collect();
     // Each shard's steps, taken by the thread that reverses it, which frees
@@ -1075,7 +1103,7 @@ pub(crate) fn adjoint<T: Scalar>(
             let name = unit_name(plan.kind, i, &cells);
             let st = unit.unit.as_ref().expect("a unit leaf");
             st.target.set(cells, dofs, bg.clone(), None);
-            let (out, forcing) = ForcingShare::collect(|| {
+            let (out, share) = ShardShare::collect(|| {
                 crate::adjoint::leaf_adjoint(unit, &steps, None, &mut l, &mut pb, bound)
             });
             let fault = st.target.faults().into_iter().next();
@@ -1085,7 +1113,7 @@ pub(crate) fn adjoint<T: Scalar>(
                     "adjoint: leaf {}: at {name}: {f}",
                     leaf.id
                 ))),
-                (Ok(()), None) => Ok((l, pb, forcing)),
+                (Ok(()), None) => Ok((l, pb, share)),
             };
             *results[i]
                 .lock()
@@ -1128,6 +1156,7 @@ pub(crate) fn adjoint<T: Scalar>(
         for (a, b) in pbar.iter_mut().zip(pb) {
             *a += b;
         }
+        share.merge_fields(pbar, bound);
         if let Some(a) = forcing {
             a.merge(share);
         }

@@ -297,12 +297,13 @@ impl ForcingBox {
     }
 }
 
-/// What one shard of a leaf adds to a forcing gradient
-/// (spec/partitioning.md §11): the elements of each record that it
-/// contributes to. Shards run on any thread, so each keeps its own, and
-/// [`ForcingAdjoint::merge`] adds them in shard order.
+/// What one shard of a leaf adds to the gradients of gridded parameters and of
+/// forcing (spec/partitioning.md §11): the elements that it contributes to, of
+/// the parameter vector and of each record. Shards run on any thread, so each
+/// keeps its own, and they are added in shard order.
 #[derive(Default)]
-pub(crate) struct ForcingShare {
+pub(crate) struct ShardShare {
+    fields: HashMap<usize, f64>,
     records: Vec<(String, Key, HashMap<usize, f64>)>,
     /// A call's outputs: each parameter's number of records and where its
     /// records are in `records`; `None` for one the gradient does not want.
@@ -310,23 +311,51 @@ pub(crate) struct ForcingShare {
 }
 
 thread_local! {
-    static SHARE: RefCell<Option<ForcingShare>> = const { RefCell::new(None) };
+    static SHARE: RefCell<Option<ShardShare>> = const { RefCell::new(None) };
 }
 
-impl ForcingShare {
-    /// Runs `f` with the forcing cotangents of this thread kept apart, and
-    /// returns them.
-    pub(crate) fn collect<R>(f: impl FnOnce() -> R) -> (R, ForcingShare) {
-        struct Reset(Option<ForcingShare>);
+impl ShardShare {
+    /// Runs `f` with this thread's contributions kept apart, and returns them.
+    pub(crate) fn collect<R>(f: impl FnOnce() -> R) -> (R, ShardShare) {
+        struct Reset(Option<ShardShare>);
         impl Drop for Reset {
             fn drop(&mut self) {
                 SHARE.set(self.0.take());
             }
         }
-        let _reset = Reset(SHARE.replace(Some(ForcingShare::default())));
+        let _reset = Reset(SHARE.replace(Some(ShardShare::default())));
         let r = f();
-        let share = SHARE.take().expect("a shard's forcing share");
+        let share = SHARE.take().expect("a shard's share");
         (r, share)
+    }
+
+    /// Adds totals to `out`, which holds the scalar parameters, and those of
+    /// array elements, which follow them in the parameter vector, to this
+    /// thread's share: `f` hands `add(q, v)` each contribution to parameter `q`.
+    pub(crate) fn totals<R>(out: &mut [f64], f: impl FnOnce(&mut dyn FnMut(usize, f64)) -> R) -> R {
+        SHARE.with_borrow_mut(|share| {
+            f(&mut |q, v| match out.get_mut(q) {
+                Some(x) => *x += v,
+                None if v == 0.0 => {}
+                None => {
+                    let share = share.as_mut().expect("a shard's share");
+                    *share.fields.entry(q).or_insert(0.0) += v;
+                }
+            })
+        })
+    }
+
+    /// Adds the array elements' totals to `pbar`, for the parameters `bound`.
+    pub(crate) fn merge_fields(&self, pbar: &mut [f64], bound: &[bool]) {
+        crate::planned::field_work::add(
+            &crate::planned::field_work::SHARD_ELEMENTS,
+            self.fields.len(),
+        );
+        for (&q, &v) in &self.fields {
+            if bound[q] {
+                pbar[q] += v;
+            }
+        }
     }
 
     fn record(&mut self, name: &str, a: Key) -> usize {
@@ -439,7 +468,7 @@ impl ForcingAdjoint {
         }
     }
 
-    /// Adds a product's contributions to the thread's [`ForcingShare`]:
+    /// Adds a product's contributions to the thread's [`ShardShare`]:
     /// `outputs` lists its parameters and whether each has two records,
     /// `epoch` the epoch whose buffer the call took for either kind, and
     /// `product` hands `add(f, e, v)` each contribution `v` to element `e` of
@@ -464,7 +493,7 @@ impl ForcingAdjoint {
                 });
                 share.slots.push(slot);
             }
-            let ForcingShare { records, slots } = share;
+            let ShardShare { records, slots, .. } = share;
             let mut n = 0;
             let out = product(&mut |f, e, v| {
                 if let Some((r, at)) = slots[f] {
@@ -482,7 +511,7 @@ impl ForcingAdjoint {
     }
 
     /// Adds a shard's contributions to the gradient's records.
-    pub(crate) fn merge(&self, share: ForcingShare) {
+    pub(crate) fn merge(&self, share: ShardShare) {
         let mut st = self.state.lock().expect("forcing adjoint");
         for (name, a, values) in share.records {
             let m = self.buffer_len(&name) / self.records[&name];

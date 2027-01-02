@@ -702,6 +702,7 @@ pub mod field_work {
     pub(crate) static TAPED_PARAMETER_BYTES: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_OUTPUTS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_ELEMENTS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SHARD_ELEMENTS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_BOX_CHECKS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static FORCING_RECORD_CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -727,6 +728,9 @@ pub mod field_work {
         pub forcing_outputs: u64,
         /// Elements of those outputs added: each output's box.
         pub forcing_elements: u64,
+        /// Array parameters' elements the shards' adjoints held, one shard
+        /// and invocation at a time (spec/partitioning.md §11).
+        pub shard_elements: u64,
         /// Checks of a forcing output's box against its buffer.
         pub forcing_box_checks: u64,
         /// Completions of forcing records the reverse pass made (one after
@@ -746,6 +750,7 @@ pub mod field_work {
                 taped_parameter_bytes: self.taped_parameter_bytes - earlier.taped_parameter_bytes,
                 forcing_outputs: self.forcing_outputs - earlier.forcing_outputs,
                 forcing_elements: self.forcing_elements - earlier.forcing_elements,
+                shard_elements: self.shard_elements - earlier.shard_elements,
                 forcing_box_checks: self.forcing_box_checks - earlier.forcing_box_checks,
                 forcing_completions: self.forcing_completions - earlier.forcing_completions,
                 forcing_record_checks: self.forcing_record_checks - earlier.forcing_record_checks,
@@ -761,6 +766,7 @@ pub mod field_work {
             taped_parameter_bytes: TAPED_PARAMETER_BYTES.load(Relaxed),
             forcing_outputs: FORCING_OUTPUTS.load(Relaxed),
             forcing_elements: FORCING_ELEMENTS.load(Relaxed),
+            shard_elements: SHARD_ELEMENTS.load(Relaxed),
             forcing_box_checks: FORCING_BOX_CHECKS.load(Relaxed),
             forcing_completions: FORCING_COMPLETIONS.load(Relaxed),
             forcing_record_checks: FORCING_RECORD_CHECKS.load(Relaxed),

@@ -4071,6 +4071,13 @@ fn control<T: Scalar>(
 /// What the reverse pass needs from one invocation, recorded during replay.
 #[derive(Debug, Clone)]
 pub enum AdjRecord<T> {
+    /// Shards in invocation order, each with its model cells and local steps.
+    Units {
+        leaf: usize,
+        units: Vec<(Vec<usize>, Vec<StepData<T>>)>,
+        background: Vec<T>,
+        span: f64,
+    },
     Leaf {
         leaf: usize,
         steps: Vec<StepData<T>>,
@@ -4139,9 +4146,28 @@ impl<T> CompactAdjRecord<T> {
                 background,
                 span,
             },
-            Self::Units { .. } => {
-                unreachable!("a sharded leaf's records are read by the gradient only")
-            }
+            Self::Units {
+                leaf,
+                units,
+                background,
+                span,
+            } => AdjRecord::Units {
+                leaf,
+                units: units
+                    .into_iter()
+                    .map(|unit| {
+                        (
+                            unit.cells,
+                            unit.steps
+                                .into_iter()
+                                .map(CompactStepData::into_full)
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                background,
+                span,
+            },
             Self::Other(record) => record,
         }
     }
@@ -4213,6 +4239,29 @@ impl std::ops::Deref for ExecParams<'_> {
 pub(crate) fn has_array_parameters(names: &[String]) -> bool {
     // Planned array elements follow the scalar parameters in p.
     names.last().is_some_and(|n| n.ends_with(']'))
+}
+
+/// The number of scalar parameters, which come first in p.
+pub(crate) fn scalar_parameters(names: &[String]) -> usize {
+    names
+        .iter()
+        .rposition(|n| !n.ends_with(']'))
+        .map_or(0, |i| i + 1)
+}
+
+// Full records would copy every field element into every shard step.
+fn check_shard_recording<T: Scalar>(
+    schedule: &Schedule<T>,
+    param_names: &[String],
+) -> Result<(), Error> {
+    if has_array_parameters(param_names) {
+        if let Some(leaf) = schedule.leaves.iter().find(|leaf| leaf.scope.is_some()) {
+            return Err(Error::Unimplemented(format!(
+                "leaf {}: full records of a dt_scope shard leaf with gridded parameters are not implemented", leaf.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What a group run on its own copy of the state takes from the run of its
@@ -8615,6 +8664,9 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        if adj.is_some() {
+            check_shard_recording(&self.schedule, &self.problem.param_names)?;
+        }
         let mut compact = adj.as_ref().map(|_| Vec::new());
         let out = self.macro_step_compact(
             k,
