@@ -132,7 +132,7 @@ impl RelaxJob {
 /// What a lane is doing, and the values a pass leaves for the next, as rows
 /// of its call ([`KeptCalls`]): first `UNKNOWN_ROWS` blocks of a row per
 /// unknown, then a row per reported element, then single rows. A mask's row
-/// is 0 or 1.
+/// holds [`mask`]s.
 struct Rows<'r> {
     z: &'r mut [f64],
     l: &'r mut [f64],
@@ -149,19 +149,20 @@ struct Rows<'r> {
     /// Whether it waits for the observeds at its snapped iterate.
     snapped: &'r mut [f64],
     /// Of the pass being made: the lanes that step, those with a value that
-    /// is not finite, and two of work.
+    /// is not finite, and three of work.
     steps: &'r mut [f64],
     bad: &'r mut [f64],
     any: &'r mut [f64],
     all: &'r mut [f64],
+    alpha: &'r mut [f64],
     /// The lanes that took passes before this one.
     was: &'r mut [f64],
 }
 
 const UNKNOWN_ROWS: usize = 7;
-const SINGLE_ROWS: usize = 8;
+const SINGLE_ROWS: usize = 9;
 /// The place of [`Rows::on`], in rows from the end.
-const ON: usize = 7;
+const ON: usize = 8;
 
 fn row_count((n, m): (usize, usize)) -> usize {
     UNKNOWN_ROWS * n + m + SINGLE_ROWS
@@ -191,6 +192,7 @@ impl<'r> Rows<'r> {
             bad: next(1),
             any: next(1),
             all: next(1),
+            alpha: next(1),
             was: next(1),
         }
     }
@@ -198,7 +200,7 @@ impl<'r> Rows<'r> {
 
 /// Whether lane `l` still takes passes, of a call's rows.
 fn is_on(rows: &[f64], cap: usize, l: usize) -> bool {
-    rows[rows.len() - ON * cap + l] != 0.0
+    is_set(rows[rows.len() - ON * cap + l])
 }
 
 fn turn_off(rows: &mut [f64], cap: usize, l: usize) {
@@ -206,8 +208,108 @@ fn turn_off(rows: &mut [f64], cap: usize, l: usize) {
     rows[at] = 0.0;
 }
 
+/// An entry of a mask's row: every bit set or none, so that a choice between
+/// two values is made of their bits ([`pick`]) and needs no branch.
 fn mask(of: bool) -> f64 {
-    f64::from(u8::from(of))
+    f64::from_bits(0u64.wrapping_sub(u64::from(of)))
+}
+
+fn is_set(mask: f64) -> bool {
+    mask.to_bits() != 0
+}
+
+fn pick(mask: f64, a: f64, b: f64) -> f64 {
+    let m = mask.to_bits();
+    f64::from_bits((a.to_bits() & m) | (b.to_bits() & !m))
+}
+
+fn both(a: f64, b: f64) -> f64 {
+    f64::from_bits(a.to_bits() & b.to_bits())
+}
+
+fn either(a: f64, b: f64) -> f64 {
+    f64::from_bits(a.to_bits() | b.to_bits())
+}
+
+fn not(a: f64) -> f64 {
+    f64::from_bits(!a.to_bits())
+}
+
+fn row(of: &[f64], u: usize, cap: usize) -> &[f64] {
+    &of[u * cap..][..cap]
+}
+
+fn row_mut(of: &mut [f64], u: usize, cap: usize) -> &mut [f64] {
+    &mut of[u * cap..][..cap]
+}
+
+/// `to`, where `when`, becomes `from`.
+fn put(to: &mut [f64], when: &[f64], from: &[f64]) {
+    let n = to.len();
+    let (when, from) = (&when[..n], &from[..n]);
+    for l in 0..n {
+        to[l] = pick(when[l], from[l], to[l]);
+    }
+}
+
+/// `to`, where `when`, becomes zero.
+fn clear(to: &mut [f64], when: &[f64]) {
+    let n = to.len();
+    let when = &when[..n];
+    for l in 0..n {
+        to[l] = both(to[l], not(when[l]));
+    }
+}
+
+/// Adds to the mask `to` the lanes where `of` is not zero.
+fn add_nonzero(to: &mut [f64], of: &[f64]) {
+    let n = to.len();
+    let of = &of[..n];
+    for l in 0..n {
+        to[l] = either(to[l], mask(of[l] != 0.0));
+    }
+}
+
+/// Adds to the mask `bad` the lanes of `when` where `of` is not finite.
+fn add_not_finite(bad: &mut [f64], when: &[f64], of: &[f64]) {
+    let n = bad.len();
+    let (when, of) = (&when[..n], &of[..n]);
+    for l in 0..n {
+        let fine = mask(of[l].abs() < f64::INFINITY);
+        bad[l] = either(bad[l], both(when[l], not(fine)));
+    }
+}
+
+/// The rate where `when`: the residual `g`, zero where it points out of the
+/// box `[lo, hi]` at a bound.
+fn rate_of(rate: &mut [f64], when: &[f64], g: &[f64], (z, lo, hi): (&[f64], &[f64], &[f64])) {
+    let n = rate.len();
+    let (when, g, z, lo, hi) = (&when[..n], &g[..n], &z[..n], &lo[..n], &hi[..n]);
+    for l in 0..n {
+        // As the residual operator accumulates its rows.
+        let g = 0.0 + g[l];
+        let below = both(mask(z[l] <= lo[l]), mask(g < 0.0));
+        let above = both(mask(z[l] >= hi[l]), mask(g > 0.0));
+        let now = both(g, not(either(below, above)));
+        rate[l] = pick(when[l], now, rate[l]);
+    }
+}
+
+/// The lanes of `when` that snap an unknown at `z` to its bound, to `hit`,
+/// and with the others to `any`.
+fn snap_at(
+    (hit, any): (&mut [f64], &mut [f64]),
+    when: &[f64],
+    snap: &[f64],
+    (z, lo): (&[f64], &[f64]),
+) {
+    let n = hit.len();
+    let (any, when, snap, z, lo) = (&mut any[..n], &when[..n], &snap[..n], &z[..n], &lo[..n]);
+    for l in 0..n {
+        let now = both(mask(snap[l] != 0.0), mask(z[l] > lo[l]));
+        hit[l] = both(when[l], now);
+        any[l] = either(any[l], hit[l]);
+    }
 }
 
 /// The rates and measures of the lanes whose ordinary evaluation is in `du`,
@@ -215,155 +317,160 @@ fn mask(of: bool) -> f64 {
 /// others step.
 fn rates(r: &mut Rows<'_>, s: &LaneSlots, du: &[f64], cap: usize) {
     for l in 0..cap {
-        r.steps[l] = mask(r.on[l] != 0.0 && r.snapped[l] == 0.0);
-        r.bad[l] = 0.0;
-        r.any[l] = 0.0;
+        r.steps[l] = both(r.on[l], not(r.snapped[l]));
     }
-    let (ordinary, bad) = (&r.steps[..cap], &mut r.bad[..cap]);
+    r.bad.fill(0.0);
+    r.any.fill(0.0);
+    let ordinary = &r.steps[..cap];
     for (u, &o) in s.residual.iter().enumerate() {
-        let at = u * cap..(u + 1) * cap;
-        let (z, lo, hi) = (&r.z[at.clone()], &r.l[at.clone()], &r.h[at.clone()]);
-        let (rate, phi) = (&mut r.rate[at.clone()], &mut r.phi[at]);
-        let g = &du[o * cap..][..cap];
-        for l in 0..cap {
-            // As the residual operator accumulates its rows.
-            let g = 0.0 + g[l];
-            // The rate: G, zero where it points out of the box at a bound.
-            let out = ((z[l] <= lo[l]) & (g < 0.0)) | ((z[l] >= hi[l]) & (g > 0.0));
-            let now = if out { 0.0 } else { g };
-            rate[l] = if ordinary[l] != 0.0 { now } else { rate[l] };
-        }
+        let at = (row(r.z, u, cap), row(r.l, u, cap), row(r.h, u, cap));
+        let rate = row_mut(r.rate, u, cap);
+        rate_of(rate, ordinary, row(du, o, cap), at);
+        let phi = row_mut(r.phi, u, cap);
         match s.meas.get(u) {
-            Some(&o) => {
-                let m = &du[o * cap..][..cap];
-                for l in 0..cap {
-                    phi[l] = if ordinary[l] != 0.0 { m[l] } else { phi[l] };
-                }
-            }
-            None => {
-                for l in 0..cap {
-                    phi[l] = if ordinary[l] != 0.0 { rate[l] } else { phi[l] };
-                }
-            }
+            Some(&o) => put(phi, ordinary, row(du, o, cap)),
+            None => put(phi, ordinary, rate),
         }
-        for l in 0..cap {
-            let fine = (rate[l].abs() < f64::INFINITY) & (phi[l].abs() < f64::INFINITY);
-            bad[l] = if (ordinary[l] != 0.0) & !fine {
-                1.0
-            } else {
-                bad[l]
-            };
-        }
+        add_not_finite(r.bad, ordinary, rate);
+        add_not_finite(r.bad, ordinary, phi);
     }
     for (u, &o) in s.reported.iter().enumerate() {
-        let (to, from) = (&mut r.reported[u * cap..][..cap], &du[o * cap..][..cap]);
-        for l in 0..cap {
-            to[l] = if ordinary[l] != 0.0 { from[l] } else { to[l] };
-        }
+        put(row_mut(r.reported, u, cap), ordinary, row(du, o, cap));
     }
     for (u, &o) in s.snap.iter().enumerate() {
-        let at = u * cap..(u + 1) * cap;
-        let (z, lo) = (&mut r.z[at.clone()], &r.l[at.clone()]);
-        let (rate, phi) = (&mut r.rate[at.clone()], &mut r.phi[at]);
-        let (snap, any) = (&du[o * cap..][..cap], &mut r.any[..cap]);
-        for l in 0..cap {
-            let hit = (ordinary[l] != 0.0) & (snap[l] != 0.0) & (z[l] > lo[l]);
-            z[l] = if hit { lo[l] } else { z[l] };
-            rate[l] = if hit { 0.0 } else { rate[l] };
-            phi[l] = if hit { 0.0 } else { phi[l] };
-            any[l] = if hit { 1.0 } else { any[l] };
-        }
+        let (z, lo) = (row_mut(r.z, u, cap), row(r.l, u, cap));
+        let hit = &mut *r.all;
+        snap_at((hit, r.any), ordinary, row(du, o, cap), (z, lo));
+        put(z, hit, lo);
+        clear(row_mut(r.rate, u, cap), hit);
+        clear(row_mut(r.phi, u, cap), hit);
     }
     // The lanes that step: those that were at their snapped iterate, and the
     // others that did not snap now.
     for l in 0..cap {
-        let (on, was, now) = (r.on[l] != 0.0, r.snapped[l] != 0.0, r.any[l] != 0.0);
-        r.steps[l] = mask(on & (was | !now));
-        r.snapped[l] = mask(on & !was & now);
+        let (on, was, now) = (r.on[l], r.snapped[l], r.any[l]);
+        r.steps[l] = both(on, either(was, not(now)));
+        r.snapped[l] = both(on, both(not(was), now));
+    }
+}
+
+/// Where the measure `phi` has one sign in two passes, how it changed per
+/// step fraction; zero elsewhere and in a first pass.
+fn slope_of(bar: &mut [f64], k: &[f64], phi: &[f64], (phi_old, a_old): (&[f64], &[f64])) {
+    let n = bar.len();
+    let (k, phi, phi_old, a_old) = (&k[..n], &phi[..n], &phi_old[..n], &a_old[..n]);
+    for l in 0..n {
+        let (ph, old) = (phi[l], phi_old[l]);
+        let from = both(mask(k[l] > 1.0), mask(ph * old > 0.0));
+        bar[l] = both(from, (ph.abs() - old.abs()) / a_old[l]);
+    }
+}
+
+/// The step fraction, to `to`: from the exponential `grows` where the
+/// measure falls.
+fn fraction(to: &mut [f64], phi: &[f64], bar: &[f64], grows: &[f64]) {
+    let n = to.len();
+    let (phi, bar, grows) = (&phi[..n], &bar[..n], &grows[..n]);
+    for l in 0..n {
+        let size = phi[l].abs();
+        let falls = (3.0 * grows[l] * size).min(0.9);
+        let other = pick(mask(bar[l] > 0.0), size, size / 3.0).min(0.5);
+        to[l] = pick(mask(bar[l] < 0.0), falls, other);
+    }
+}
+
+/// The step `by` at the fraction `alpha` of the capacity `c`.
+fn step_by(by: &mut [f64], alpha: &[f64], rate: &[f64], c: &[f64], (z, lo): (&[f64], &[f64])) {
+    let n = by.len();
+    let (alpha, rate, c, z, lo) = (&alpha[..n], &rate[..n], &c[..n], &z[..n], &lo[..n]);
+    for l in 0..n {
+        let (alpha, fi) = (alpha[l], rate[l]);
+        // The time the capacity lasts, and the unknown down to its bound.
+        let tau = c[l] / fi;
+        let up = both(mask(tau != 0.0), alpha * tau * fi);
+        let tau_p = -c[l] / fi;
+        let tau_d = -(z[l] - lo[l]) / fi;
+        let down = alpha * pick(mask(tau_p == 0.0), tau_d, tau_p.min(tau_d)) * fi;
+        by[l] = pick(mask(fi > 0.0), up, both(mask(fi < 0.0), down));
+    }
+}
+
+/// `z + by` within the box, where `when`.
+fn move_by(z: &mut [f64], when: &[f64], by: &[f64], (lo, hi): (&[f64], &[f64])) {
+    let n = z.len();
+    let (when, by, lo, hi) = (&when[..n], &by[..n], &lo[..n], &hi[..n]);
+    for l in 0..n {
+        z[l] = pick(when[l], mid(lo[l], z[l] + by[l], hi[l]), z[l]);
+    }
+}
+
+/// Adds to the mask `far` the lanes where `phi` is not within `tol`.
+fn add_far(far: &mut [f64], phi: &[f64], tol: f64) {
+    let n = far.len();
+    let phi = &phi[..n];
+    for l in 0..n {
+        far[l] = either(far[l], not(mask(phi[l].abs() <= tol)));
     }
 }
 
 /// Ends the lanes of `steps` that are done and steps the others, with the
-/// capacity and stop observeds in `du`. Returns whether a lane ended.
+/// capacity and stop observeds in `du`.
 fn step(r: &mut Rows<'_>, s: &LaneSlots, du: &[f64], cap: usize, (tol, maxiter): (f64, usize)) {
-    let steps = &mut r.steps[..cap];
-    let (halt, met) = (&mut r.any[..cap], &mut r.all[..cap]);
+    let (halt, far) = (&mut *r.any, &mut *r.all);
     halt.fill(0.0);
-    met.fill(1.0);
-    for &o in &s.stop {
-        let stop = &du[o * cap..][..cap];
-        for l in 0..cap {
-            halt[l] = if stop[l] != 0.0 { 1.0 } else { halt[l] };
-        }
-    }
-    for phi in r.phi.chunks_exact(cap) {
-        for l in 0..cap {
-            met[l] = if phi[l].abs() <= tol { met[l] } else { 0.0 };
-        }
-    }
+    far.fill(0.0);
+    (s.stop.iter()).for_each(|&o| add_nonzero(halt, row(du, o, cap)));
+    (r.phi.chunks_exact(cap)).for_each(|phi| add_far(far, phi, tol));
     for l in 0..cap {
-        let ends = (steps[l] != 0.0) & ((halt[l] != 0.0) | (met[l] != 0.0));
-        r.on[l] = if ends { 0.0 } else { r.on[l] };
-        steps[l] = if ends { 0.0 } else { steps[l] };
+        let ends = both(r.steps[l], either(halt[l], not(far[l])));
+        r.on[l] = both(r.on[l], not(ends));
+        r.steps[l] = both(r.steps[l], not(ends));
     }
-    let grows = &mut r.any[..cap];
+    let steps = &r.steps[..cap];
+    let (work, bar) = (&mut *r.any, &mut *r.all);
     for (u, &o) in s.cap.iter().enumerate() {
-        let at = u * cap..(u + 1) * cap;
-        let (z, lo, hi) = (&mut r.z[at.clone()], &r.l[at.clone()], &r.h[at.clone()]);
-        let (phi_old, a_old) = (&mut r.phi_old[at.clone()], &mut r.a_old[at.clone()]);
-        let (rate, phi) = (&r.rate[at.clone()], &r.phi[at]);
-        let c = &du[o * cap..][..cap];
+        let (lo, hi) = (row(r.l, u, cap), row(r.h, u, cap));
+        let (rate, phi) = (row(r.rate, u, cap), row(r.phi, u, cap));
+        let z = row_mut(r.z, u, cap);
+        let (phi_old, a_old) = (row_mut(r.phi_old, u, cap), row_mut(r.a_old, u, cap));
         // The step fraction from the measure's last two values.
-        let bar = &mut r.all[..cap];
-        for l in 0..cap {
-            let (ph, old) = (phi[l], phi_old[l]);
-            let from = (r.k[l] > 1.0) & (ph * old > 0.0);
-            let slope = (ph.abs() - old.abs()) / a_old[l];
-            bar[l] = if from { slope } else { 0.0 };
-        }
+        slope_of(bar, r.k, phi, (phi_old, a_old));
+        put(phi_old, steps, phi);
         // The exponential only where the measure falls and the lane steps.
-        for l in 0..cap {
-            grows[l] = if (bar[l] < 0.0) & (steps[l] != 0.0) {
-                bar[l].max(-10.0).exp()
-            } else {
-                0.0
-            };
+        for ((grows, &bar), &on) in work.iter_mut().zip(&*bar).zip(steps) {
+            if bar < 0.0 && is_set(on) {
+                *grows = bar.max(-10.0).exp();
+            }
         }
-        for l in 0..cap {
-            let size = phi[l].abs();
-            let falls = (3.0 * grows[l] * size).min(0.9);
-            let rises = size.min(0.5);
-            let first = (size / 3.0).min(0.5);
-            let other = if bar[l] > 0.0 { rises } else { first };
-            let alpha = if bar[l] < 0.0 { falls } else { other };
-            let fi = rate[l];
-            let tau = c[l] / fi;
-            let up = if tau == 0.0 { 0.0 } else { alpha * tau * fi };
-            let tau_p = -c[l] / fi;
-            let tau_d = -(z[l] - lo[l]) / fi;
-            let least = tau_p.min(tau_d);
-            let down = alpha * (if tau_p == 0.0 { tau_d } else { least }) * fi;
-            let below = if fi < 0.0 { down } else { 0.0 };
-            let by = if fi > 0.0 { up } else { below };
-            let on = steps[l] != 0.0;
-            r.bad[l] = if on & !by.is_finite() { 1.0 } else { r.bad[l] };
-            let to = mid(lo[l], z[l] + by, hi[l]);
-            z[l] = if on { to } else { z[l] };
-            phi_old[l] = if on { phi[l] } else { phi_old[l] };
-            a_old[l] = if on { alpha } else { a_old[l] };
-        }
+        fraction(r.alpha, phi, bar, work);
+        put(a_old, steps, r.alpha);
+        step_by(work, r.alpha, rate, row(du, o, cap), (z, lo));
+        add_not_finite(r.bad, steps, work);
+        move_by(z, steps, work, (lo, hi));
     }
     // A lane's pass number goes up after its step alone, and both the limit
     // and the test for a first pass read it. In [`RelaxRun`] a level has one
     // number, which also goes up only after the step: a block that waits
     // there for another's snapped evaluation uses up no pass by it. So a
     // block meets the limit at the same pass here.
-    for (l, steps) in steps.iter().enumerate() {
-        let on = *steps != 0.0;
-        let last = on & (r.k[l] >= maxiter as f64);
-        r.on[l] = if last { 0.0 } else { r.on[l] };
-        r.k[l] = if on & !last { r.k[l] + 1.0 } else { r.k[l] };
+    for ((&steps, k), on) in steps.iter().zip(&mut *r.k).zip(&mut *r.on) {
+        let last = both(steps, mask(*k >= maxiter as f64));
+        *on = both(*on, not(last));
+        *k += both(1.0, both(steps, not(last)));
     }
+}
+
+/// Takes the lanes through a pass: through the evaluation in `du`, unless
+/// they were `loaded` after it, to their ends or their next iterates.
+fn advance(r: &mut Rows<'_>, s: &LaneSlots, du: &[f64], cap: usize, of: (bool, f64, usize)) {
+    let (loaded, tol, maxiter) = of;
+    if loaded {
+        r.bad.fill(0.0);
+    } else {
+        rates(r, s, du, cap);
+    }
+    r.was.copy_from_slice(r.on);
+    step(r, s, du, cap, (tol, maxiter));
 }
 
 /// How a block's passes ended: its iterate and the reported elements are in
@@ -400,26 +507,21 @@ impl Batch<'_> {
             du,
         } = self.calls.parts(call);
         let mut r = Rows::of(rows, dims, cap);
-        if first {
-            r.bad.fill(0.0);
-        } else {
-            rates(&mut r, self.slots, du, cap);
-        }
-        r.was.copy_from_slice(r.on);
-        step(&mut r, self.slots, du, cap, self.limits);
+        let (tol, maxiter) = self.limits;
+        advance(&mut r, self.slots, du, cap, (first, tol, maxiter));
         for (l, &e) in entries.iter().enumerate() {
-            if r.was[l] == 0.0 {
+            if !is_set(r.was[l]) {
                 continue;
             }
             let job = self.of[e].0;
-            if r.bad[l] != 0.0 {
+            if is_set(r.bad[l]) {
                 self.failed[job] = true;
             }
-            if r.on[l] == 0.0 {
+            if !is_set(r.on[l]) {
                 self.left -= 1;
                 self.ends[e] = End {
                     k: r.k[l] as usize,
-                    limit: r.steps[l] != 0.0,
+                    limit: is_set(r.steps[l]),
                 };
                 let to = &mut self.values[e * (dims.0 + dims.1)..][..dims.0 + dims.1];
                 let from = (r.z.chunks_exact(cap)).chain(r.reported.chunks_exact(cap));
@@ -687,7 +789,7 @@ fn load(
         let pass = job.next == RelaxNext::Evaluate { snapped: true };
         r.snapped[l] = mask(on && pass && run.in_snapped[cell]);
         r.steps[l] = mask(on && pass && !run.in_snapped[cell]);
-        if r.steps[l] != 0.0 {
+        if is_set(r.steps[l]) {
             steps = true;
             let s = &run.slots;
             for (slots, of) in [(&slots.cap, &s.cap), (&slots.stop, &s.stop)] {
@@ -783,7 +885,7 @@ mod tests {
                 let r = Rows::of(&mut rows, dims, CAP);
                 r.h.fill(2.0);
                 r.k.fill(1.0);
-                r.on.fill(1.0);
+                r.on.fill(mask(true));
                 for (l, (run, _)) in runs.iter().enumerate() {
                     (0..N).for_each(|u| r.z[u * CAP + l] = run.z[u]);
                 }
@@ -791,7 +893,7 @@ mod tests {
             let mut du = vec![0.0; (5 * N + 1) * CAP];
             for turn in 0.. {
                 let mut r = Rows::of(&mut rows, dims, CAP);
-                if r.on.iter().all(|&on| on == 0.0) {
+                if !r.on.iter().any(|&on| is_set(on)) {
                     break;
                 }
                 let shrink = 0.8f64.powi(turn);
@@ -809,10 +911,9 @@ mod tests {
                     du[(case as usize % N) * CAP + 7] = f64::NAN;
                 }
                 let was = r.on.to_vec();
-                rates(&mut r, &slots, &du, CAP);
-                step(&mut r, &slots, &du, CAP, (tol, maxiter));
+                advance(&mut r, &slots, &du, CAP, (false, tol, maxiter));
                 for (l, (run, state)) in runs.iter_mut().enumerate() {
-                    if was[l] == 0.0 {
+                    if !is_set(was[l]) {
                         continue;
                     }
                     let RelaxNext::Evaluate { snapped } = *state else {
@@ -830,7 +931,7 @@ mod tests {
                     }
                     *state = run.evaluated(snapped);
                     let bad = *state == RelaxNext::Done(RelaxEnd::NotFinite);
-                    assert_eq!(r.bad[l] != 0.0, bad, "case {case} lane {l} turn {turn}");
+                    assert_eq!(is_set(r.bad[l]), bad, "case {case} lane {l} turn {turn}");
                     if bad {
                         ends[0] += 1;
                         r.on[l] = 0.0;
@@ -843,12 +944,13 @@ mod tests {
                     match *state {
                         RelaxNext::Evaluate { snapped } => {
                             snaps += usize::from(snapped);
-                            assert_eq!((r.on[l], r.snapped[l]), (1.0, mask(snapped)));
+                            assert!(is_set(r.on[l]));
+                            assert_eq!(is_set(r.snapped[l]), snapped);
                         }
                         RelaxNext::Done(end) => {
-                            assert_eq!(r.on[l], 0.0, "case {case} lane {l}");
+                            assert!(!is_set(r.on[l]), "case {case} lane {l}");
                             let limit = end == RelaxEnd::Passes;
-                            assert_eq!(r.steps[l] != 0.0, limit, "case {case} lane {l}");
+                            assert_eq!(is_set(r.steps[l]), limit, "case {case} lane {l}");
                             ends[1 + usize::from(limit)] += 1;
                         }
                     }
