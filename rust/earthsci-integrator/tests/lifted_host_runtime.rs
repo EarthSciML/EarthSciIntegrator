@@ -244,6 +244,116 @@ fn compare_of(case: &str, column: &Value, host: &Value, rc: impl Fn(bool) -> Val
     }
 }
 
+/// The bits of the comparisons at several cells at a time are those of shared
+/// calls.
+#[test]
+fn the_values_of_the_cells_are_evaluated_in_shared_calls() {
+    use earthsci_integrator::lanes::take_max_cells_together;
+    let rc = run_config(By::Maps, true);
+    let files = planned_of("together", &column(), &host(5, 1), &rc).unwrap();
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    spec.set_chunk(5);
+    take_max_cells_together();
+    spec.forward().unwrap();
+    assert_eq!(take_max_cells_together(), 5);
+}
+
+/// A parameter that a caller gives one cell, before the run or at each step,
+/// is that cell's in every shared call, as it is alone: for the values between
+/// two pieces (`gain`) and for those that follow the host (`c`).
+#[test]
+fn a_cells_own_parameter_is_its_own_in_a_shared_call() {
+    use earthsci_integrator::lanes::holding_calls;
+    let scalar = |x: f64| json!({"type": "parameter", "default": x});
+    let mut gain = column();
+    let model = &mut gain["models"]["Column"];
+    model["variables"]["gain"] = scalar(0.25);
+    let a_out = json!(["a", op("*", json!(["gain", "b"]))]);
+    model["equations"][1] = json!({"lhs": "a_out", "rhs": op("+", a_out)});
+    let mut c = physics_column();
+    let model = &mut c["models"]["Phys"];
+    model["variables"]["c"] = scalar(1.0);
+    let k = model["equations"][0]["rhs"].clone();
+    model["equations"][0]["rhs"] = op("*", json!(["c", k]));
+    for (name, column, host, rc) in [
+        ("gain", gain, host(5, 1), run_config(By::Maps, true)),
+        ("c", c, physics_host(5, 1), physics_run_config(true)),
+    ] {
+        let files = planned_of(&format!("own-{name}"), &column, &host, &rc).unwrap();
+        let load = || load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+        let named = if name == "c" { "Phys.c" } else { "Column.gain" };
+        let own = |k: usize| json!({ named: 0.3 + 0.1 * k as f64 });
+        // Not set, set before the run, given at each step.
+        let mut seen: Vec<States> = Vec::new();
+        for given in 0..3 {
+            let mut of_chunks: Vec<States> = Vec::new();
+            for chunk in [1, 2, 5] {
+                let mut spec = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
+                spec.set_chunk(chunk);
+                let before = holding_calls();
+                let run = if given == 2 {
+                    let row: Vec<Value> = (0..5).map(own).collect();
+                    let steps = vec![Value::from(row); spec.steps()];
+                    spec.forward_steps(&Value::from(steps)).unwrap()
+                } else {
+                    for k in (0..5).filter(|_| given == 1) {
+                        spec.set(k, own(k).as_object().unwrap()).unwrap();
+                    }
+                    spec.forward().unwrap()
+                };
+                assert_eq!(holding_calls() > before, chunk > 1, "{name}, {chunk} cells");
+                let states = spec.run_json(&run)["states"].clone();
+                of_chunks.push(serde_json::from_value(states).unwrap());
+            }
+            assert_eq!(of_chunks[1], of_chunks[0], "{name}, {given}");
+            assert_eq!(of_chunks[2], of_chunks[0], "{name}, {given}");
+            seen.push(of_chunks.swap_remove(0));
+        }
+        assert_ne!(seen[1], seen[0], "{name}");
+        assert_eq!(seen[2], seen[1], "{name}");
+    }
+}
+
+/// A column that fails in a shared call and has values alone ends the run,
+/// for the values between two pieces and for those that follow the host.
+#[test]
+fn a_column_that_only_a_shared_call_fails_for_ends_the_run() {
+    use earthsci_integrator::lanes::test_fail_together;
+    let physics = planned_of(
+        "disagree-following",
+        &physics_column(),
+        &physics_host(5, 1),
+        &physics_run_config(true),
+    );
+    let between = planned_of(
+        "disagree-outputs",
+        &column(),
+        &host(5, 1),
+        &run_config(By::Coupling, true),
+    );
+    for (files, document, cell) in [
+        (physics, "lift.1.step_", "at the cell 1"),
+        (between, "lift.1.outputs", "x = 2"),
+    ] {
+        let plan = load_lifted_plan_files::<f64>(&files.unwrap(), &DataOptions::default()).unwrap();
+        let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+        spec.set_chunk(3);
+        test_fail_together(Some((document, 1)));
+        let failed = spec.forward().map(|_| ()).unwrap_err().to_string();
+        test_fail_together(None);
+        for what in [document, cell, "succeeded alone", "disagree"] {
+            assert!(failed.contains(what), "{what} in {failed}");
+        }
+        // One column a call has no shared call to fail.
+        spec.set_chunk(1);
+        test_fail_together(Some((document, 1)));
+        let alone = spec.forward().map(|_| ());
+        test_fail_together(None);
+        alone.unwrap();
+    }
+}
+
 #[test]
 fn a_lift_beside_a_host_has_the_bits_of_the_written_form() {
     for by in [By::Coupling, By::Maps] {
@@ -1380,6 +1490,137 @@ fn the_plan_gives_the_steps_of_the_values_that_follow_the_host() {
     ] {
         assert!(when.contains(&expected), "{expected:?} in {when:?}");
     }
+}
+
+/// The entries `invariant` of the recorded plan of `case`: the document, the
+/// evaluations that share the values, and the values of each step.
+fn invariant(files: &BTreeMap<String, Vec<u8>>) -> Vec<(String, String, Vec<Vec<String>>)> {
+    let plan: Value = serde_json::from_slice(&files["plan.json"]).unwrap();
+    let following = &plan["lifts"][0]["following"];
+    let values = |k: &Value| {
+        let step = &following["steps"][k.as_u64().unwrap() as usize];
+        let names = step["outputs"]["variables"].as_object().unwrap().keys();
+        names.cloned().collect()
+    };
+    let entries = following["invariant"].as_array().into_iter().flatten();
+    let entry = |e: &Value| {
+        let of = |k: &str| e[k].as_str().unwrap().to_string();
+        let steps = e["steps"].as_array().unwrap().iter().map(values);
+        (of("document"), of("evaluated"), steps.collect())
+    };
+    entries.map(entry).collect()
+}
+
+/// How many times a run took the values of a step from an earlier evaluation.
+fn taken_again(files: &BTreeMap<String, Vec<u8>>) -> usize {
+    let plan = load_lifted_plan_files::<f64>(files, &DataOptions::default()).unwrap();
+    let spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
+    let before = earthsci_integrator::lifted::steps_taken_again();
+    spec.forward().unwrap();
+    earthsci_integrator::lifted::steps_taken_again() - before
+}
+
+/// A value that reads nothing a node changes is evaluated once each time the
+/// node runs, whatever its steps and stages, and beside it a value that does
+/// at each of them. The bits are those of the written form.
+#[test]
+fn what_a_node_does_not_change_is_evaluated_once_a_run() {
+    let column = physics_column();
+    // `fill` advances `S` in three steps of three stages.
+    let rc = |recorded: bool| {
+        let mut rc = physics_run_config(recorded);
+        rc["schedule"]["sequence"][3] =
+            json!({"leaf": ["fill", "fu", "fp"], "alg": "SSPRK33", "dt": 0.08});
+        rc
+    };
+    let fill = |case: &str, doc: &Value, rc: &Value| {
+        let files = planned_of(case, &column, doc, rc).unwrap();
+        let mut of = invariant(&files);
+        of.retain(|e| e.0 == "derived/host.fill.rhs.esm");
+        let again = taken_again(&files);
+        (of, again)
+    };
+    let once = |steps: &[&[&str]]| {
+        let steps = steps
+            .iter()
+            .map(|s| s.iter().map(|x| x.to_string()).collect());
+        vec![(
+            "derived/host.fill.rhs.esm".to_string(),
+            "visit".to_string(),
+            steps.collect::<Vec<Vec<String>>>(),
+        )]
+    };
+    // `K` and `G` read `T` and `Q` only.
+    let doc = physics_host(4, 3);
+    compare_of("invariant-both", &column, &doc, rc);
+    let (of, again) = fill("invariant-both", &doc, &rc(true));
+    assert_eq!(of, once(&[&["Phys.K"], &["Phys.G"]]));
+    assert!(again > 0);
+    // `G` reads `S`, which the leaf advances, or the time: only `K` is kept,
+    // and the two are no longer in one step.
+    for reads in ["S", "t"] {
+        let doc = with_input("Phys.w", reads);
+        let case = format!("invariant-{reads}");
+        compare_of(&case, &column, &doc, rc);
+        let (of, again) = fill(&case, &doc, &rc(true));
+        assert_eq!(of, once(&[&["Phys.K"]]), "{case}");
+        assert!(again > 0, "{case}");
+    }
+    // A parameter that the leaf sets to its step changes in its run too.
+    let mut doc = with_input("Phys.w", "h");
+    let wind = &mut doc["models"]["Wind"];
+    wind["variables"]["h"] = json!({"type": "parameter", "default": 3.0});
+    let bound = |recorded: bool| {
+        let mut rc = rc(recorded);
+        rc["schedule"]["sequence"][3]["bind_dt"] = json!({"Wind.h": "node"});
+        rc
+    };
+    compare_of("invariant-bound", &column, &doc, bound);
+    let (of, _) = fill("invariant-bound", &doc, &bound(true));
+    assert_eq!(of, once(&[&["Phys.K"]]));
+    let (of, _) = fill("invariant-unbound", &doc, &rc(true));
+    assert_eq!(of, once(&[&["Phys.G", "Phys.K"]]), "no node sets it");
+}
+
+/// What an operator model on `_var` reads of the cells is the same for each
+/// state it applies to, and is evaluated once for them, also where the node
+/// changes it from one stage to the next.
+#[test]
+fn the_states_of_an_operator_share_what_they_read_of_the_cells() {
+    let grid = ["x", "y", "lev"];
+    let mut doc = transported(4, 3);
+    doc["models"]["Phys"] =
+        json!({"ref": "./column.esm", "model": "Phys", "lift_over": ["x", "y"]});
+    let transport = &mut doc["models"]["Transport"];
+    transport["variables"]["K"] = json!({"type": "parameter", "shape": grid, "default": 0.0});
+    transport["equations"][0]["rhs"] = op("*", json!(["u", "_var", "K"]));
+    let coupling = doc["coupling"].as_array_mut().unwrap();
+    for (from, to) in [
+        ("Wind.T", "Phys.T"),
+        ("Wind.Q", "Phys.w"),
+        ("Phys.K", "Transport.K"),
+    ] {
+        coupling.push(
+            json!({"type": "variable_map", "from": from, "to": to, "transform": "param_to_var"}),
+        );
+    }
+    let rc = |recorded: bool| {
+        let mut rc = transported_run_config(recorded);
+        rc["operators"]["transport"]["select"]["components"] = json!(["Transport", "Phys"]);
+        rc
+    };
+    let column = physics_column();
+    compare_of("invariant-states", &column, &doc, rc);
+    let files = planned_of("invariant-states", &column, &doc, &rc(true)).unwrap();
+    assert_eq!(
+        invariant(&files),
+        [(
+            "derived/host.transport.rhs.esm".to_string(),
+            "states".to_string(),
+            vec![vec!["Phys.K".to_string()]]
+        )]
+    );
+    assert!(taken_again(&files) > 0);
 }
 
 /// The plan lists a document of held inputs at the time the run samples them,

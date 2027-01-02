@@ -615,7 +615,8 @@ fn first_of_solve<T: Scalar>(solve: &SolveSpec<T>) -> Option<&PlannedFrozen> {
 /// the state `u0` and the persistent state `persist0`. `model` is the
 /// thread's copy of `u0`. Returns each group's run as D208's threads leave
 /// it, with its runs of nodes. A group after the first failed one
-/// (`first_failed`) stops at its next trial or never starts.
+/// (`first_failed`) stops at its next trial or never starts. `factors` is for
+/// the batch's `static_block_lu` lanes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn trial_batch<'m, T: Scalar>(
     seed: &'m ExecSeed<'m, T>,
@@ -633,6 +634,7 @@ pub(super) fn trial_batch<'m, T: Scalar>(
     t0: f64,
     t1: f64,
     first_failed: &'m AtomicUsize,
+    factors: StaticLanes<T>,
 ) -> Vec<(usize, GroupDone<T>, u64)> {
     let mut persists: Vec<(usize, Vec<LeafPersist>)> = (batch.iter())
         .map(|&g| lockstep::node_persist(persist0, &groups[g].leaves))
@@ -662,7 +664,10 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         parked: (0..places).map(|_| RefCell::default()).collect(),
         done: Vec::with_capacity(batch.len()),
         here: Vec::with_capacity(places),
-        leaf: LeafLists::default(),
+        leaf: LeafLists {
+            factors,
+            ..LeafLists::default()
+        },
     };
     loop {
         // An empty place takes the next group.

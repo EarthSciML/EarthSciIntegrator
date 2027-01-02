@@ -1207,6 +1207,32 @@ pub static MAX_GROUP_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::
 #[doc(hidden)]
 pub static TEST_REFUSE_CELL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+thread_local! {
+    static MAX_CELLS_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOLDING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Largest whole-column call on this thread since the previous check.
+#[doc(hidden)]
+pub fn take_max_cells_together() -> usize {
+    MAX_CELLS_TOGETHER.with(|n| n.take())
+}
+
+pub(crate) fn count_cells_together(width: usize) {
+    MAX_CELLS_TOGETHER.with(|n| n.set(n.get().max(width)));
+}
+
+/// How many calls on this thread have evaluated whole columns whose inputs
+/// the program's lanes hold: how the tests see that they do.
+#[doc(hidden)]
+pub fn holding_calls() -> usize {
+    HOLDING_CALLS.with(|n| n.get())
+}
+
+pub(crate) fn count_holding_call() {
+    HOLDING_CALLS.with(|n| n.set(n.get() + 1));
+}
+
 /// How many lane-program calls at a grouped subcycle's cells were served,
 /// and over how many lanes in all, over the process.
 pub static GROUP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1773,6 +1799,31 @@ pub(crate) fn shared_call_fault(what: &str, text: &str) -> String {
     format!(
         "{what} failed in a call shared with other groups ({text}) and succeeded alone: the shared call does not have the bits of the group alone"
     )
+}
+
+/// [`shared_call_fault`] of the document `label` at one of several columns.
+pub(crate) fn shared_columns_fault(label: &str, text: &str) -> String {
+    format!(
+        "the document {label} failed in a call shared with other columns ({text}) and succeeded alone: the two ways of evaluating it disagree"
+    )
+}
+
+thread_local! {
+    static FAIL_TOGETHER: std::cell::Cell<Option<(&'static str, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: makes the shared calls of whole columns on this thread, of the
+/// documents whose names start so, report a failure for the column at this
+/// place in the call.
+#[doc(hidden)]
+pub fn test_fail_together(at: Option<(&'static str, usize)>) {
+    FAIL_TOGETHER.with(|c| c.set(at));
+}
+
+pub(crate) fn fails_together(label: &str, place: usize) -> bool {
+    let at = FAIL_TOGETHER.with(|c| c.get());
+    at.is_some_and(|(name, k)| k == place && label.starts_with(name))
 }
 
 /// Why a lane-program call gave no values.
@@ -2698,6 +2749,9 @@ impl CellLanes {
                     let e = lanes.as_ref().map_or(Some(first + l), |lanes| lanes[l]);
                     Some((l, e?))
                 });
+                if d == 0 {
+                    count_cells_together(n);
+                }
                 match &done {
                     Ok(()) => {
                         served.for_each(|(l, e)| sink(e, Ok((&s.du, doc.lanes.capacity(), l))))
