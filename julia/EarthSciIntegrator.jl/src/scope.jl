@@ -30,23 +30,25 @@
 # ---------------------------------------------------------------------------
 # Lane programs (spec/partitioning.md §3)
 
-"""The lane programs built so far, by document path, hash, pass switches and lane capacity."""
-const _LANE_PROGRAMS = Dict{Tuple{String, String, String, Int}, Any}()
+"""The lane programs built so far, by document path, hash, pass switches, lane capacity and whether they give shares."""
+const _LANE_PROGRAMS = Dict{Tuple{String, String, String, Int, Bool}, Any}()
 const _LANE_LOCK = ReentrantLock()
 
 """
-    lane_program(d::PlanDocument, sets, capacity) -> LaneProgram
+    lane_program(d::PlanDocument, sets, capacity; shares = false) -> LaneProgram
 
 EarthSciAST's lane program (`lanes(prog, :cells, sets; chunk = capacity)`) of
 the derived document `d`'s program, the one its build made (the document is
 loaded once, spec/operator-interface.md §8.1), compiled natively. Built once
 per document, pass switches and capacity, and shared by every thread and every
-run with that key (it is reentrant across workspaces).
+run with that key (it is reentrant across workspaces). With `shares`, a
+document that also has scalar states: the totals it writes, as each lane's
+share, and the scalars it reads.
 """
-function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int)
-    key = (d.path, bytes2hex(sha256(read(d.path))), pass_switch_text(d.builds.switches), capacity)
+function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int; shares::Bool = false)
+    key = (d.path, bytes2hex(sha256(read(d.path))), pass_switch_text(d.builds.switches), capacity, shares)
     lp = lock(_LANE_LOCK) do
-        get!(() -> EarthSciAST.lanes(d.prog, :cells, sets; chunk = capacity), _LANE_PROGRAMS, key)
+        get!(() -> EarthSciAST.lanes(d.prog, :cells, sets; chunk = capacity, shares), _LANE_PROGRAMS, key)
     end
     # One of the plan's builds: its pass records are the lane build's (D249).
     note_build!(d.builds, plan_relpath(d.path) * " (lanes)", lp)
@@ -76,6 +78,20 @@ function LaneWork(lp, nu::Int, na::Int, np::Int, L::Int)
 end
 
 """
+Where a reverse product's lane block takes its value: the block of `aux` or
+`u` at offset `off`, from stage pair `pair`'s first vector, or its `second`,
+at leaf species `species` (0: the pair's second is a number, one value for
+every lane).
+"""
+struct CotangentInput
+    aux::Bool
+    off::Int
+    pair::Int
+    second::Bool
+    species::Int
+end
+
+"""
     LaneDoc
 
 One derived document of a planned operator over the cells of one leaf: its
@@ -84,8 +100,10 @@ parameters takes (`pidx`), and where each lane block of `u` takes its value
 at a cell (`fill`, `(block offset, species, start)`: the unit's state of leaf
 species `species` when it is positive, else the model state at canonical DOF
 `start + cell - 1`, a constant of the leaf). A block with no entry (a band
-field) is zero, as in the whole-domain evaluation. Workspaces are pooled,
-each a `LaneWork`.
+field) is zero, as in the whole-domain evaluation. A reverse product's
+document also has `aux_fill`, the same for the blocks of `aux`, and the
+`cotangents` ([`CotangentInput`](@ref)); `shares` names its blocks that are
+shares of a total. Workspaces are pooled, each a `LaneWork`.
 
 Lanes past a call's count `nb` are never read: EarthSciAST's lane program pads
 a short batch itself, each padding lane a copy of an active lane's inputs
@@ -99,6 +117,9 @@ struct LaneDoc
     pidx::Vector{Int}
     array_inputs::ArrayInputs
     fill::Vector{NTuple{3, Int}}
+    aux_fill::Vector{NTuple{3, Int}}
+    cotangents::Vector{CotangentInput}
+    shares::Set{String}
     nu::Int
     na::Int
     offsets::Dict{String, Int}
@@ -115,35 +136,45 @@ end
 
 function LaneDoc(
         path, lp, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what;
-        kept::Union{Nothing, KeptValues} = nothing, store::Union{Nothing, ArrayStore} = nothing
+        kept::Union{Nothing, KeptValues} = nothing, store::Union{Nothing, ArrayStore} = nothing,
+        inputs::Union{Nothing, Dict{String, Any}} = nothing
     )
     lay = EarthSciAST.lane_layout(lp)
-    isempty(lay.aux) || throw(ConfigError("$what: its lane program has auxiliary blocks $(join((b.name for b in lay.aux), ", ")), which a leaf's lane pool does not fill"))
+    isempty(lay.aux) || inputs !== nothing || throw(ConfigError("$what: its lane program has auxiliary blocks $(join((b.name for b in lay.aux), ", ")), which a leaf's lane pool does not fill"))
     pindex = Dict(n => i for (i, n) in enumerate(pnames))
     pidx = Int[
         get(pindex, s.name) do
             throw(ConfigError("$what: its lane program has parameter $(s.name), which the model does not declare"))
         end for s in EarthSciAST.parameters(lp)
     ]
-    fill = NTuple{3, Int}[]
+    fill, aux_fill = NTuple{3, Int}[], NTuple{3, Int}[]
+    cotangents = CotangentInput[]
     offsets = Dict{String, Int}()
-    for b in lay.u
+    for (aux, blocks) in ((false, lay.u), (true, lay.aux)), b in blocks
         isempty(b.sets) || throw(ConfigError("$what: its lane block $(b.name) has index sets $(b.sets) beside the cell's; only per-cell blocks are supported (spec/partitioning.md §2.3)"))
-        offsets[b.name] = b.offset
+        aux || (offsets[b.name] = b.offset)
+        if inputs !== nothing && haskey(inputs, b.name)
+            c = inputs[b.name]
+            # `nothing`: the cotangent of a state the leaf does not advance, zero.
+            c === nothing || push!(cotangents, CotangentInput(aux, b.offset, c...))
+            continue
+        end
+        into = aux ? aux_fill : fill
         i = findfirst(==(b.name), species)
         if i !== nothing
-            push!(fill, (b.offset, i, 0))
+            push!(into, (b.offset, i, 0))
         elseif haskey(layout.offset, b.name)
             prod(layout.extents[b.name]; init = 1) == ncells ||
                 throw(ConfigError("$what: it reads state $(b.name), which is not over the leaf's cells"))
-            push!(fill, (b.offset, 0, layout.offset[b.name] + 1))
+            push!(into, (b.offset, 0, layout.offset[b.name] + 1))
         end
     end
     empty = reads_data(lp, kept) ? nothing : EarthSciAST.default_forcing_set(lp)
     # The first workspace fixes the pool's element type.
     w = LaneWork(lp, lay.n_u, lay.n_aux, length(pidx), L)
     return LaneDoc(
-        path, lp, L, pidx, ArrayInputs(lp, pnames; kept, store), fill, lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
+        path, lp, L, pidx, ArrayInputs(lp, pnames; kept, store), fill, aux_fill, cotangents,
+        Set{String}(b.name for b in lay.u if b.share), lay.n_u, lay.n_aux, offsets, LaneWork[w], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(),
         ReentrantLock()
     )
 end
@@ -196,24 +227,34 @@ function lane_forcing(d::LaneDoc, F::Union{Nothing, ForcingRuntime}, t)::EarthSc
 end
 
 """
-    lane_eval(g, d, F, cells, at, nb, m, x, bg, p, t, coords)
+    lane_eval(g, d, F, cells, at, nb, m, x, bg, p, t, coords, pairs = ())
 
 Evaluate document `d` at the unit's cells `cells[at + 1 : at + nb]` (`nb ≤
-d.L`), `x` the unit's state (`m` cells, species-major), `bg` the model state
-and `coords[:, c]` cell `c`'s index on each lane set; then `g(du, L)` on the
+d.L`), `x` the unit's state (`m` cells, species-major), `bg` the model state,
+`coords[:, c]` cell `c`'s index on each lane set and `pairs` a reverse
+product's stage pairs over the unit's state; then `g(du, L)` on the
 lane-layout output. Lanes past `nb` are padding, which the program fills
 (rule 2).
 """
-function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
+function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords, pairs = ())
     w = _acquire(d)
     return try
         L = d.L
         U = w.u
         fill!(U, 0.0)
-        @inbounds for (off, i, start) in d.fill
+        fill!(w.aux, 0.0)
+        @inbounds for (V, blocks) in ((U, d.fill), (w.aux, d.aux_fill)), (off, i, start) in blocks
             for l in 1:nb
                 k = at + l
-                U[off * L + l] = i > 0 ? Float64(x[(i - 1) * m + k]) : bg[start + cells[k] - 1]
+                V[off * L + l] = i > 0 ? Float64(x[(i - 1) * m + k]) : bg[start + cells[k] - 1]
+            end
+        end
+        for c in d.cotangents
+            c.pair <= length(pairs) || continue
+            v = pairs[c.pair][c.second ? 2 : 1]
+            V = c.aux ? w.aux : U
+            for l in 1:nb
+                V[c.off * L + l] = c.species == 0 ? v : v[(c.species - 1) * m + at + l]
             end
         end
         @inbounds for l in 1:nb, r in axes(coords, 1)
@@ -256,6 +297,19 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
 end
 
 """
+    LaneProduct
+
+A reverse product (spec/plan.md §6.6) over lanes: its document, its number of
+stage pairs, and its outputs as `(block offset, to)`, `to` a leaf species of a
+product over the states, else the parameter whose total the lanes have shares of.
+"""
+struct LaneProduct
+    doc::LaneDoc
+    pairs::Int
+    out::Vector{NTuple{2, Int}}
+end
+
+"""
     LaneOps
 
 A plan's pointwise operator over lists of cells of one leaf (spec/partitioning.md
@@ -264,7 +318,10 @@ gives one) time-derivative documents, and how their outputs map to a unit's
 rows: `rhs_out` and `time_out` as `(block offset, leaf species)`, `jac_out`
 per canonical cell the entries `(block offset of J_k, row species, column
 species)` in the whole-domain operator's point order (points outside the
-leaf dropped, as the leaf's `jac!` drops them).
+leaf dropped, as the leaf's `jac!` drops them). `products` holds the reverse
+products ([`LaneProduct`](@ref)) by kind, each built by `build_product` at its
+first use, or why it has no form per cell: the unit then evaluates it over the
+leaf's whole state.
 """
 struct LaneOps{O, R, J, T}
     op::O
@@ -276,6 +333,9 @@ struct LaneOps{O, R, J, T}
     jac_out::Vector{Vector{NTuple{3, Int}}}
     time_out::Vector{NTuple{2, Int}}
     coords::Matrix{Int32}
+    products::Dict{String, Union{String, LaneProduct}}
+    build_product::Any
+    lock::ReentrantLock
 end
 
 """
@@ -348,7 +408,99 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
             coords[d, c] = I[d]
         end
     end
-    return LaneOps(op, op.forcing, rhs, jac, time, rhs_out, jac_out, time_out, coords)
+    build_product(kind) = lane_product(op, kind, species, sets, ncells, capacity, pnames)
+    return LaneOps(
+        op, op.forcing, rhs, jac, time, rhs_out, jac_out, time_out, coords,
+        Dict{String, Union{String, LaneProduct}}(), build_product, ReentrantLock()
+    )
+end
+
+"""
+    lane_product(op, kind, species, sets, ncells, capacity, pnames) -> LaneProduct or String
+
+The lanes of operator `op`'s reverse product `kind`, or the reason it has
+none: the plan does not give it, or it has no form per cell, as an output for a gridded
+parameter, whose elements are not totals over the cells, or a document
+EarthSciAST refuses lanes for (`range_box_invalid`, `compiler_refused_rule`).
+A scoped leaf locates no switching surface (spec/methods.md §16.3), so the
+products are the plan's own, without shifts.
+"""
+function lane_product(op::PlannedOperator, kind::String, species, sets, ncells, capacity, pnames)
+    P = kind == "vjp" ? op.vjp : get(op.hvp, kind, nothing)
+    P === nothing && return "the plan does not give it"
+    L = op.layout
+    Lv = canonical_layout(P.doc)
+    first_dof = Dict(o + 1 => x for (x, o) in Lv.offset)
+    mu, w = P isa ParamProduct ? ([P.lam], Vector{Int}[]) : (P.mu, P.w)
+    time = startswith(kind, "ft_")
+    inputs = Dict{String, Any}()
+    for (x, o) in L.offset
+        i = findfirst(==(x), species)
+        for (second, vs) in ((false, mu), (true, time ? Vector{Int}[] : w)), (k, v) in enumerate(vs)
+            v[o + 1] == 0 || (inputs[first_dof[v[o + 1]]] = i === nothing ? nothing : (k, second, i))
+        end
+    end
+    if time
+        for (k, v) in enumerate(w)
+            inputs[first_dof[only(v)]] = (k, true, 0)
+        end
+    end
+    over_states = kind in ("hess_u", "ft_vjp_u")
+    starts = Dict(L.offset[x] + 1 => i for (i, x) in enumerate(species))
+    # Each output variable by its first element: what it adds to.
+    firsts = [(first_dof[o], k) for (k, o) in P.out if haskey(first_dof, o)]
+    for (x, _) in firsts
+        over_states || prod(Lv.extents[x]; init = 1) == 1 || return "its output $x is an array over the grid"
+    end
+    d = try
+        LaneDoc(
+            P.doc.path, lane_program(P.doc, sets, capacity; shares = true), capacity, pnames, species, L, ncells,
+            "operator '$(op.name)': derived/$(op.name).$kind.esm";
+            kept = P.doc.array_inputs.kept, store = P.doc.array_inputs.store, inputs
+        )
+    catch e
+        why = sprint(showerror, e)
+        e isa ConfigError || occursin(r"range_box_invalid|compiler_refused_rule", why) || rethrow()
+        return why
+    end
+    out = NTuple{2, Int}[]
+    for (x, k) in firsts
+        to = over_states ? get(starts, k, 0) : k
+        # A state outside the leaf has no row in the unit.
+        to == 0 && continue
+        if haskey(d.offsets, x)
+            (x in d.shares) == over_states && return "its output $x has no lanes of its kind"
+            push!(out, (d.offsets[x], to))
+        elseif over_states
+            return "its output $x has no lanes of its kind"
+        end
+        # A total that is zero everywhere has no block.
+    end
+    return LaneProduct(d, length(mu), sort!(out; by = last))
+end
+
+"""The lanes of reverse product `kind`, built at its first use, or why it has none."""
+lane_product!(lo::LaneOps, kind::String) = lock(() -> get!(() -> lo.build_product(kind), lo.products, kind), lo.lock)
+
+"""
+    lane_product_eval(add, lo, P, cells, x, bg, p, t, pairs)
+
+Evaluate reverse product `P` at the unit's cells, with the stage pairs `pairs`
+over the unit's state: `add(to, k, v)` gets, in the order of the unit's cells
+`k`, each output's value there.
+"""
+function lane_product_eval(add, lo::LaneOps, P::LaneProduct, cells, x, bg, p, t, pairs)
+    length(pairs) <= P.pairs ||
+        throw(UnsupportedError("a second-order product of $(P.pairs) stages called with $(length(pairs)) pairs"))
+    d, m = P.doc, length(cells)
+    _lane_loop(d, cells) do at, nb
+        lane_eval(d, lo.forcing, cells, at, nb, m, x, bg, p, t, lo.coords, pairs) do du, L
+            for (off, to) in P.out, l in 1:nb
+                add(to, at + l, du[off * L + l])
+            end
+        end
+    end
+    return nothing
 end
 
 function _lane_loop(f, d::LaneDoc, cells)
@@ -401,6 +553,23 @@ function lane_jac!(lo::LaneOps, out, cells, x, bg, p, t)
                 k = at + l
                 for (off, i, j) in lo.jac_out[cells[k]]
                     addentry!(out, (i - 1) * m + k, (j - 1) * m + k, du[off * L + l])
+                end
+            end
+        end
+    end
+    return out
+end
+
+"""`out += Jᵀ w` at the unit's cells, `J` the operator's Jacobian blocks there."""
+function lane_vjp_u!(lo::LaneOps, out, cells, x, bg, p, t, w)
+    m = length(cells)
+    d = lo.jac
+    _lane_loop(d, cells) do at, nb
+        lane_eval(d, lo.forcing, cells, at, nb, m, x, bg, p, t, lo.coords) do du, L
+            for l in 1:nb
+                k = at + l
+                for (off, i, j) in lo.jac_out[cells[k]]
+                    out[(j - 1) * m + k] += du[off * L + l] * w[(i - 1) * m + k]
                 end
             end
         end
@@ -723,12 +892,21 @@ writes(o::UnitOperator, N) = collect(1:N)
 forcing_boundary(o::UnitOperator, t) = forcing_boundary(o.base, t)
 forcing_epochs(o::UnitOperator) = forcing_epochs(o.base)
 ft_refused_on_rosenbrock(o::UnitOperator) = ft_refused_on_rosenbrock(o.base)
-provides(o::UnitOperator, call::Symbol) = call in (:rhs, :jac) || (call === :ft && provides(o.base, :ft))
+provides(o::UnitOperator, call::Symbol) = call in (:rhs, :jac, :vjp_u) ||
+    (call in (:ft, :vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) && provides(o.base, call))
+
+"""
+Whether a call takes the lane programs: none under a tangent, whose dual
+numbers the operator takes over the leaf's whole state.
+"""
+_in_lanes(o::UnitOperator, x, p, t) = o.lanes !== nothing && !takes_duals(x, p, t)
 
 """The leaf's state at the invocation's start with the unit's state `x` at the unit's cells."""
 function _leaf_vector(o::UnitOperator, x)
     tg = o.target
-    y = copy(tg.xbg)
+    # A pointwise operator's rows read the unit's cells only, so the others'
+    # values carry no tangent.
+    y = copyto!(similar(x, length(tg.xbg)), tg.xbg)
     m, nc = o.m, o.ncells
     @inbounds for i in 1:o.n, (k, c) in enumerate(tg.cells)
         y[(i - 1) * nc + c] = x[(i - 1) * m + k]
@@ -739,7 +917,7 @@ end
 """`out += g(leaf vector)` at the unit's rows, for a call `g(out, y)` over the leaf's whole state."""
 function _whole!(g, o::UnitOperator, out, x)
     y = _leaf_vector(o, x)
-    fo = zeros(length(y))
+    fo = zeros(eltype(out), length(y))
     g(fo, y)
     tg = o.target
     m, nc = o.m, o.ncells
@@ -752,8 +930,9 @@ end
 function rhs!(o::UnitOperator, out, x, p, t)
     tg = o.target
     bt = tg.batch
-    o.lanes === nothing || bt === nothing || return pooled_rhs!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
-    o.lanes === nothing || return lane_rhs!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
+    lanes = _in_lanes(o, x, p, t)
+    !lanes || bt === nothing || return pooled_rhs!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
+    lanes && return lane_rhs!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
     return _whole!((fo, y) -> rhs!(o.base, fo, y, p, t), o, out, x)
 end
 
@@ -761,38 +940,104 @@ function ft!(o::UnitOperator, out, x, p, t)
     depends_on_t(o) || return out
     tg = o.target
     bt = tg.batch
-    o.lanes === nothing || bt === nothing || return pooled_ft!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
-    o.lanes === nothing || return lane_ft!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
+    lanes = _in_lanes(o, x, p, t)
+    !lanes || bt === nothing || return pooled_ft!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
+    lanes && return lane_ft!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
     return _whole!((fo, y) -> ft!(o.base, fo, y, p, t), o, out, x)
 end
 
 function jac!(o::UnitOperator, out, x, p, t)
     tg = o.target
     bt = tg.batch
-    o.lanes === nothing || bt === nothing || return pooled_jac!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
-    o.lanes === nothing || return lane_jac!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
+    lanes = _in_lanes(o, x, p, t)
+    !lanes || bt === nothing || return pooled_jac!(o.lanes, bt[1], bt[2], out, tg.cells[1], x, tg.bg, p, t)
+    lanes && return lane_jac!(o.lanes, out, o.target.cells, x, o.target.bg, p, t)
     y = _leaf_vector(o, x)
     if out isa StaticBlockJacobian
         s = out.pattern
-        S = StaticBlockJacobian{Float64}(o.ncells, s)
+        S = StaticBlockJacobian{eltype(out.data)}(o.ncells, s)
         jac!(o.base, S, y, p, t)
         for slot in eachindex(s.entries), (k, c) in enumerate(tg.cells)
             v = S.data[(slot - 1) * o.ncells + c]
-            v === 0.0 || (out.data[(slot - 1) * o.m + k] += v)
+            _unwritten(v) || (out.data[(slot - 1) * o.m + k] += v)
         end
         return out
     end
-    S = BlockJacobian{Float64}(o.ncells, o.n)
+    S = BlockJacobian{_eltype(out)}(o.ncells, o.n)
     jac!(o.base, S, y, p, t)
     m = o.m
     for i in 1:o.n, j in 1:o.n, (k, c) in enumerate(o.target.cells)
         v = _entry(S, (i - 1) * o.ncells + c, (j - 1) * o.ncells + c)
         # Only the entries the operator wrote: an entry it did not write is
         # never added, as the lane path adds only the band points.
-        v === 0.0 && continue
+        _unwritten(v) && continue
         addentry!(out, (i - 1) * m + k, (j - 1) * m + k, v)
     end
     return out
+end
+
+"""Whether a Jacobian entry read from fresh storage is the zero it started at."""
+_unwritten(v::Float64) = v === 0.0
+_unwritten(v) = iszero(ForwardDiff.value(v)) && iszero(ForwardDiff.partials(v))
+
+# The calls of the adjoint (spec/partitioning.md §11). `vjp_u` is the
+# transposed product of the unit's Jacobian blocks. The others evaluate the
+# operator over the leaf's whole state with the unit's cells set and a
+# cotangent that is zero at every other cell, which those cells' terms then
+# add nothing to.
+
+"""The cotangent `w` of the unit's rows over the leaf's whole state, zero at the other cells."""
+function _leaf_cotangent(o::UnitOperator, w)
+    y = zeros(eltype(w), o.n * o.ncells)
+    m, nc = o.m, o.ncells
+    @inbounds for i in 1:o.n, (k, c) in enumerate(o.target.cells)
+        y[(i - 1) * nc + c] = w[(i - 1) * m + k]
+    end
+    return y
+end
+_leaf_cotangents(o::UnitOperator, μ) = [(_leaf_cotangent(o, a), b isa Number ? b : _leaf_cotangent(o, b)) for (a, b) in μ]
+
+function vjp_u!(o::UnitOperator, out, x, p, t, w)
+    _in_lanes(o, x, p, t) && return lane_vjp_u!(o.lanes, out, o.target.cells, x, o.target.bg, p, t, w)
+    return _whole!((fo, y) -> vjp_u!(o.base, fo, y, p, t, _leaf_cotangent(o, w)), o, out, x)
+end
+state_product!(o::UnitOperator, out, x, p, t, w) = vjp_u!(o, out, x, p, t, w)
+
+"""The lanes of reverse product `kind` for a call at `x`, `p` and `t`, or `nothing`."""
+function _product_lanes(o::UnitOperator, kind, x, p, t)
+    _in_lanes(o, x, p, t) || return nothing
+    P = lane_product!(o.lanes, kind)
+    return P isa LaneProduct ? P : nothing
+end
+
+for (call, kind, time) in ((:hess_u!, "hess_u", false), (:ft_vjp_u!, "ft_vjp_u", true))
+    @eval function $call(o::UnitOperator, out, x, p, t, μ)
+        P = _product_lanes(o, $kind, x, p, t)
+        if P === nothing
+            w = $(time ? :(_leaf_cotangent(o, μ)) : :(_leaf_cotangents(o, μ)))
+            return _whole!((fo, y) -> $call(o.base, fo, y, p, t, w), o, out, x)
+        end
+        lane_product_eval(o.lanes, P, o.target.cells, x, o.target.bg, p, t, $(time ? :(((μ, 1.0),)) : :μ)) do i, k, v
+            out[(i - 1) * o.m + k] += v
+        end
+        return out
+    end
+end
+# Each parameter's total: the sum of the shares of the unit's cells, in their order.
+for (call, kind, one, second) in (
+        (:vjp_p!, "vjp", true, nothing), (:hess_p!, "hess_p", false, nothing), (:ft_vjp_p!, "ft_vjp_p", true, 1.0),
+    )
+    @eval function $call(o::UnitOperator, out, x, p, t, μ)
+        P = _product_lanes(o, $kind, x, p, t)
+        if P === nothing
+            w = $(one ? :(_leaf_cotangent(o, μ)) : :(_leaf_cotangents(o, μ)))
+            return $call(o.base, out, _leaf_vector(o, x), p, t, w)
+        end
+        lane_product_eval(o.lanes, P, o.target.cells, x, o.target.bg, p, t, $(one ? :(((μ, $second),)) : :μ)) do q, _, v
+            out[q] += v
+        end
+        return out
+    end
 end
 
 # ---------------------------------------------------------------------------
@@ -838,6 +1083,18 @@ ScopeState(kind::Symbol, ncells, n, nshards, reshard_every, capacity) = ScopeSta
     kind, ncells, n, max(nshards, 1), reshard_every, max(capacity, 1), 1, false, ControllerState[], Vector{Int}[], -1,
     Float64[], Float64[], Vector{Int}[], nothing, ReentrantLock()
 )
+
+"""
+    products_over_state(s::ScopeState) -> Vector{String}
+
+The reverse products used so far that have no form per cell, each with the
+reason: a unit evaluates these over the whole leaf, which costs the same for a
+shard as for all of its cells.
+"""
+function products_over_state(s::ScopeState)
+    s.lanes isa Vector || return String[]
+    return String["operator '$(lo.op.name)': $kind: $P" for lo in s.lanes if lo !== nothing for (kind, P) in lo.products if P isa String]
+end
 
 """Forget every unit's controller state, the composition and the signal: a new run starts."""
 function reset!(s::ScopeState)
@@ -1139,6 +1396,72 @@ function scoped_sampler(io, sample, units, stops, x, n, nc)
     end
 end
 
+"""
+    run_executors(work, total)
+
+`work(k)` for `k` in `1:total`: inline when `total` is 1, else each on a task
+of its own, with the caller's parameter scope. Every task ends before a
+failure, the first in task order, is rethrown.
+"""
+function run_executors(work, total)
+    total == 1 && return work(1)
+    tids = zeros(Int, total)
+    layout = _profile_context()
+    # The run's array identity and the macro step's parameter scope
+    # (D261), which the started tasks end within.
+    params = param_context()
+    function worker(k)
+        tids[k] = Threads.threadid()
+        # A lane evaluation can still need a whole-domain kept value.
+        task_local_storage(:esi_executor_task, true)
+        return enter_param_context(params) do
+            task_local_storage(() -> work(k), :esi_profile_layout, layout)
+        end
+    end
+    tasks = [Threads.@spawn worker(k) for k in 1:total]
+    other = nothing
+    for tk in tasks
+        try
+            wait(tk)
+        catch e
+            other === nothing && (other = e isa TaskFailedException ? tk.result : e)
+        end
+    end
+    Threads.atomic_max!(EXECUTOR_THREADS, length(unique(filter(>(0), tids))))
+    other === nothing || throw(other)
+    return nothing
+end
+
+"""The integrand of a functional over time at a unit's cells, over the unit's state vector."""
+function unit_integrand(ψ::Integrand, cells, n, nc)
+    m = length(cells)
+    dofs = Int[(i - 1) * m + k for i in 1:n for (k, c) in enumerate(cells) if !iszero(ψ.w[(i - 1) * nc + c])]
+    return Integrand(dofs, ψ.weight, n * m)
+end
+
+"""
+    bind_unit!(ul, target, leaf, s, cells, x, bg, nnmask, batch) -> LeafNode
+
+The unit leaf `ul` over the cells `cells`: its target, nonnegative DOFs,
+absolute tolerances and integrand.
+"""
+function bind_unit!(ul, target, leaf, s, cells, x, bg, nnmask, batch)
+    target.cells = cells
+    target.xbg = x
+    target.bg = bg
+    target.batch = batch
+    unit_nonnegative!(ul, nnmask, cells, s.n, s.ncells)
+    unit_abstol!(ul, leaf, cells, s.ncells)
+    return leaf.ψ === nothing ? ul : with_integrand(ul, unit_integrand(leaf.ψ, cells, s.n, s.ncells))
+end
+
+"""The leaf's nonnegative DOFs as a mask over its state vector."""
+function nonnegative_mask(leaf, s)
+    mask = falses(s.n * s.ncells)
+    mask[leaf.nonnegative] .= true
+    return mask
+end
+
 function _scoped_forward(
         leaf::LeafNode, s::ScopeState, x::Vector{Float64}, bg::Vector{Float64}, p, ta::Float64, tb::Float64,
         path::String, Δmacro::Float64, stops::Vector{Float64}, k::Int, pnames, tspan, spool, end_value::Bool
@@ -1170,8 +1493,7 @@ function _scoped_forward(
     lanes === false && (lanes = nothing)
     make_resident!(leaf, ta, tb)
     # The leaf's nonnegative DOFs, as a mask (each unit takes its cells', §2.3).
-    nnmask = falses(n * nc)
-    nnmask[leaf.nonnegative] .= true
+    nnmask = nonnegative_mask(leaf, s)
     # Each executor writes its own slot. The merge runs after every executor joins.
     results = Vector{Union{UnitFailure, Tuple{ScopedOutcome, ControllerState, Union{Nothing, Vector{Float64}}}}}(undef, length(units))
     next = Threads.Atomic{Int}(1)
@@ -1207,13 +1529,8 @@ function _scoped_forward(
             i > length(units) && break
             cells = units[i]
             m = length(cells)
-            ul, target = get!(() -> unit_clone(template(m)), held, m)
-            target.cells = cells
-            target.xbg = x
-            target.bg = bg
-            target.batch = batch
-            unit_nonnegative!(ul, nnmask, cells, n, nc)
-            unit_abstol!(ul, leaf, cells, nc)
+            base, target = get!(() -> unit_clone(template(m)), held, m)
+            ul = bind_unit!(base, target, leaf, s, cells, x, bg, nnmask, batch)
             xu = Float64[x[(sp - 1) * nc + c] for sp in 1:n for c in cells]
             cs = copy(s.units[i])
             # The unit's cells' R_c so far in the macro step, to which each
@@ -1240,41 +1557,13 @@ function _scoped_forward(
         end
         return nothing
     end
-    total = nt * per
-    if total == 1
-        work(1)
-    else
-        tids = zeros(Int, total)
-        layout = _profile_context()
-        # The run's array identity and the macro step's parameter scope
-        # (D261), which the started tasks end within.
-        params = param_context()
-        function worker(k)
-            tids[k] = Threads.threadid()
-            # A lane evaluation can still need a whole-domain kept value.
-            task_local_storage(:esi_executor_task, true)
-            return enter_param_context(params) do
-                task_local_storage(() -> work(k), :esi_profile_layout, layout)
-            end
-        end
-        tasks = [Threads.@spawn worker(k) for k in 1:total]
-        # Every task ends before anything is rethrown: a failure outside a
-        # unit's integration, the first in task order.
-        other = nothing
-        for tk in tasks
-            try
-                wait(tk)
-            catch e
-                other === nothing && (other = e isa TaskFailedException ? tk.result : e)
-            end
-        end
-        Threads.atomic_max!(EXECUTOR_THREADS, length(unique(filter(>(0), tids))))
-        other === nothing || throw(other)
-    end
+    run_executors(work, nt * per)
     # Merge, units in order.
     xnew = copy(x)
     rec = LeafRecord(path, ta, tb - ta, NTuple{2, Float64}[], 0, 0, "Success", Pair{Int, Vector{Int}}[])
     nf = 0
+    # The increment of a functional over time: the units' sums, in unit order.
+    q = 0.0
     interior = Tuple{Float64, Vector{Float64}}[]
     acc, rej = Int[], Int[]
     shard_recs = ShardRecord[]
@@ -1313,6 +1602,7 @@ function _scoped_forward(
         rec.accepted += r.accepted
         rec.rejected += r.rejected
         nf += out.nf
+        q += out.q
         if rec.retcode == "Success" && r.retcode != "Success"
             rec.retcode = r.retcode
             failed = s.kind === :cell ? "cell $(cells[1] - 1)" : "shard $(i - 1)"
@@ -1344,5 +1634,215 @@ function _scoped_forward(
         push!(rec.clips, step => sort!(collect(clips[step])))
     end
     thrown === nothing || throw(thrown)
-    return LeafOutcome(xnew, rec, nf, interior, 0.0)
+    return LeafOutcome(xnew, rec, nf, interior, q)
+end
+
+# ---------------------------------------------------------------------------
+# Replay and adjoint of a `shard` leaf (spec/partitioning.md §11)
+
+"""
+    recorded_shards(run, tape, id, k, occ) -> Vector{Vector{Int}}
+
+The shards (1-based cells) of leaf `id`'s invocation `occ` in macro step `k`.
+A record lists a shard's cells only when they changed, so the others are the
+last ones listed: by an earlier invocation of the macro step, by the
+checkpoint at its start, or by an earlier macro step.
+"""
+function recorded_shards(run, tape::Tape, id, k, occ)
+    rec = tape[invocation_path(k, id, occ)]
+    rec.shards === nothing && throw(ReplayMismatchError("$(rec.path): the record of a dt_scope shard leaf has no shards"))
+    out = Union{Nothing, Vector{Int}}[nothing for _ in rec.shards]
+    function take!(o, j)
+        r = tape[invocation_path(j, id, o)]
+        r isa LeafRecord && r.shards !== nothing && length(r.shards) == length(out) || return
+        for (i, sh) in enumerate(r.shards)
+            out[i] === nothing && sh.cells !== nothing && (out[i] = sh.cells .+ 1)
+        end
+        return
+    end
+    for o in occ:-1:0
+        take!(o, k)
+    end
+    cp = tape === run.tape ? get(run.checkpoints, k + 1, nothing) : nothing
+    if cp !== nothing && haskey(cp.units, id) && length(cp.units[id].recorded) == length(out)
+        for (i, cells) in enumerate(cp.units[id].recorded)
+            out[i] === nothing && (out[i] = copy(cells))
+        end
+    end
+    j = k - 1
+    while j >= 0 && any(isnothing, out)
+        o = -1
+        while haskey(tape, invocation_path(j, id, o + 1))
+            o += 1
+        end
+        for oo in o:-1:0
+            take!(oo, j)
+        end
+        j -= 1
+    end
+    any(isnothing, out) && throw(ReplayMismatchError("$(rec.path): the tape does not list the cells of every shard"))
+    return Vector{Int}[x for x in out]
+end
+
+"""Each shard's part of an invocation's record: its steps, and its clips over its own state vector."""
+function unit_records(s::ScopeState, rec::LeafRecord, units)
+    nc = s.ncells
+    at = fill((0, 0), nc)
+    for (i, cells) in enumerate(units), (k, c) in enumerate(cells)
+        1 <= c <= nc && at[c] == (0, 0) || throw(ReplayMismatchError("$(rec.path): the recorded shards are not a partition of the leaf's $nc cells"))
+        at[c] = (i, k)
+    end
+    (0, 0) in at && throw(ReplayMismatchError("$(rec.path): the recorded shards leave out a cell"))
+    parts = [
+        LeafRecord(rec.path, rec.t, rec.dt, sh.steps, sh.accepted, sh.rejected, "Success", Pair{Int, Vector{Int}}[])
+            for sh in rec.shards
+    ]
+    # The record merges the shards' clips by the step index in a shard.
+    for (step, dofs) in rec.clips
+        mine = Dict{Int, Vector{Int}}()
+        for d in dofs
+            i, k = at[d % nc + 1]
+            push!(get!(Vector{Int}, mine, i), div(d, nc) * length(units[i]) + k - 1)
+        end
+        for (i, v) in mine
+            push!(parts[i].clips, step => sort!(v))
+        end
+    end
+    return parts
+end
+
+"""
+    each_shard(f, leaf, s, units, x, bg, pnames, tspan)
+
+`f(i, ul, cells)` for every shard `i` on the executor threads, `ul` the unit
+leaf over its cells. Every shard runs; then the first failure in shard order
+is rethrown.
+"""
+function each_shard(f, leaf, s::ScopeState, units, x, bg, pnames, tspan)
+    lanes = scope_lanes!(leaf, s, pnames, tspan)
+    lanes === false && (lanes = nothing)
+    nnmask = nonnegative_mask(leaf, s)
+    failures = Vector{Any}(nothing, length(units))
+    next = Threads.Atomic{Int}(1)
+    templates = Dict{Int, Any}()
+    tlock = ReentrantLock()
+    template(m) = lock(() -> get!(() -> first(unit_leaf(leaf, s, m, lanes)), templates, m), tlock)
+    array_inputs = ScopedArrayInputs()
+    function work(_)
+        held = Dict{Int, Any}()
+        return task_local_storage(:esi_scoped_array_inputs, array_inputs) do
+            while true
+                i = Threads.atomic_add!(next, 1)
+                i > length(units) && break
+                cells = units[i]
+                base, target = get!(() -> unit_clone(template(length(cells))), held, length(cells))
+                try
+                    f(i, bind_unit!(base, target, leaf, s, cells, x, bg, nnmask, nothing), cells)
+                catch e
+                    e isa InterruptException && rethrow()
+                    failures[i] = e
+                end
+            end
+            return nothing
+        end
+    end
+    run_executors(work, clamp(s.threads, 1, max(length(units), 1)))
+    for e in failures
+        e === nothing || throw(e)
+    end
+    return nothing
+end
+
+"""
+    scoped_replay(leaf, s, u, bg, p, rec, units, stops, pnames, tspan; keep, visit, qacc, qheld) -> (u′, traces)
+
+Replay a `shard` leaf's invocation: each shard its own recorded steps
+([`leaf_replay`](@ref)), on the executor threads, merged as the forward run
+merges them. With `keep`, `traces` holds each shard's steps for its adjoint.
+`visit(t, u)` sees the leaf's state at every stop.
+"""
+function scoped_replay(
+        leaf, s::ScopeState, u, bg, p, rec::LeafRecord, units, stops, pnames, tspan;
+        keep::Bool = false, visit = nothing, qacc = nothing, qheld = nothing
+    )
+    parts = unit_records(s, rec, units)
+    n, nc = s.n, s.ncells
+    make_resident!(leaf, rec.t, last(stops))
+    # Each shard has an equal part of the room, so what is kept does not
+    # depend on the threads.
+    room = keep ? kept_room() : nothing
+    share = room === nothing ? 0 : div(room.left, length(units))
+    results = Vector{Any}(undef, length(units))
+    each_shard(leaf, s, units, _values(u), _values(bg), pnames, tspan) do i, ul, cells
+        states = keep ? Any[] : nothing
+        seen = Dict{Float64, Any}()
+        see = visit === nothing ? nothing : (t, y) -> (insorted(t, stops) && (seen[t] = copy(y)); nothing)
+        q = qacc === nothing ? nothing : Ref{Any}(zero(qacc[]))
+        mine = room === nothing ? nothing : KeptRoom(share)
+        xu = [u[(sp - 1) * nc + c] for sp in 1:n for c in cells]
+        xu = task_local_storage(KEPT_ROOM_KEY, mine) do
+            leaf_replay(ul, xu, p, parts[i], copy(stops); states, visit = see, qacc = q)
+        end
+        results[i] = (xu, states, seen, q === nothing ? nothing : q[], mine === nothing ? 0 : share - mine.left)
+    end
+    function merged(pick)
+        y = similar(u, mapreduce(r -> eltype(pick(r)), promote_type, results))
+        for (r, cells) in zip(results, units), sp in 1:n, (k, c) in enumerate(cells)
+            y[(sp - 1) * nc + c] = pick(r)[(sp - 1) * length(cells) + k]
+        end
+        return y
+    end
+    room === nothing || (room.left -= sum(r -> r[5], results))
+    if visit !== nothing
+        for t in stops
+            all(r -> haskey(r[3], t), results) && visit(t, merged(r -> r[3][t]))
+        end
+    end
+    if qacc !== nothing && leaf.ψ !== nothing
+        q = foldl((a, r) -> a + r[4], results; init = zero(qacc[]))
+        qacc[] = qacc[] + (qheld === nothing ? q : q + qheld)
+    end
+    return merged(first), Any[r[2] for r in results]
+end
+
+"""
+    scoped_adjoint!(entry, λ, p̄, seeds) -> λ
+
+Reverse one invocation of a `shard` leaf (spec/adjoint.md §5.1): every shard's
+steps over its own state vector, on the executor threads. Each shard sums its
+parameter cotangents by itself, and the sums are added in shard order, so the
+thread count changes no bit.
+"""
+function scoped_adjoint!(entry, λ, p̄, seeds)
+    _, leaf, rec, x, bg, units, stops, traces, pnames, tspan = entry
+    s = leaf.scope
+    n, nc = s.n, s.ncells
+    dofs = leaf.state === nothing ? (1:length(λ)) : leaf.state.dofs
+    λo = copy(λ)
+    # The point terms at the interior stops: each shard adds its own at the
+    # step that ends there; the states the leaf does not advance take theirs
+    # here.
+    inner = [τ for τ in unique(stops) if τ != last(stops) && haskey(seeds, τ)]
+    for τ in inner
+        λo .+= seeds[τ]
+    end
+    results = Vector{Any}(undef, length(units))
+    each_shard(leaf, s, units, x, bg, pnames, tspan) do i, ul, cells
+        mine = Int[dofs[(sp - 1) * nc + c] for sp in 1:n for c in cells]
+        pu = zeros(length(p̄))
+        states = traces[i]
+        traces[i] = nothing
+        λu = task_local_storage(STEP_PARAMS_KEY, nothing) do
+            _leaf_adjoint!(
+                (:leaf, ul, nothing, nothing, nothing, stops, states), λ[mine], pu, Dict(τ => seeds[τ][mine] for τ in inner)
+            )
+        end
+        results[i] = (mine, λu, pu)
+    end
+    for (mine, λu, pu) in results
+        λo[mine] = λu
+        p̄ .+= pu
+    end
+    held_cotangent!(λo, leaf, rec.dt)
+    return λo
 end
