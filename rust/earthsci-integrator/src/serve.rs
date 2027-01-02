@@ -15,8 +15,10 @@ use crate::forcing::ForcingTimeline;
 use crate::planned::{InitialStates, LoadedPlan};
 use crate::schedule::{ForwardRun, RunSpec};
 use crate::Error;
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// A loaded plan, ready for runs with other values.
@@ -157,16 +159,114 @@ impl Server {
 
 /// Every state at every output time: `{"t": [...], "states": {name: [[...], ...]}}`.
 pub fn states_json(dofs: &BTreeMap<String, Vec<usize>>, outputs: &[(f64, Vec<f64>)]) -> Value {
-    let mut states = Map::new();
-    for (name, js) in dofs {
-        let rows: Vec<Vec<f64>> = outputs
-            .iter()
-            .map(|(_, u)| js.iter().map(|&j| u[j]).collect())
-            .collect();
-        states.insert(name.clone(), serde_json::json!(rows));
+    States::of(dofs, outputs).json()
+}
+
+/// Where a state's elements are in an output.
+enum Elements<'a> {
+    At(&'a [usize]),
+    Block(Range<usize>),
+}
+
+/// States that have their outputs in common: each one's name and its elements
+/// in an output, and the outputs with their times.
+struct Part<'a> {
+    states: Vec<(&'a str, Elements<'a>)>,
+    outputs: &'a [(f64, Vec<f64>)],
+}
+
+/// Every state at every output time, for a serializer, which takes them one
+/// by one from the outputs: `{"t": [...], "states": {name: [[...], ...]}}`.
+/// [`States::write`] needs no memory that grows with the states.
+pub struct States<'a> {
+    parts: Vec<Part<'a>>,
+}
+
+impl<'a> States<'a> {
+    /// The states `dofs`, each with its elements in an output.
+    pub fn of(dofs: &'a BTreeMap<String, Vec<usize>>, outputs: &'a [(f64, Vec<f64>)]) -> Self {
+        let states = dofs.iter().map(|(v, js)| (v.as_str(), Elements::At(js)));
+        let states = states.collect();
+        States {
+            parts: vec![Part { states, outputs }],
+        }
     }
-    let t: Vec<f64> = outputs.iter().map(|(t, _)| *t).collect();
-    serde_json::json!({"t": t, "states": states})
+
+    /// The states `blocks`, each one block of an output.
+    pub(crate) fn of_blocks(
+        blocks: impl Iterator<Item = (&'a str, Range<usize>)>,
+        outputs: &'a [(f64, Vec<f64>)],
+    ) -> Self {
+        let states = blocks.map(|(v, at)| (v, Elements::Block(at))).collect();
+        States {
+            parts: vec![Part { states, outputs }],
+        }
+    }
+
+    /// These states, and after them those of `others`. The times are these
+    /// states' own.
+    pub(crate) fn and(mut self, others: States<'a>) -> Self {
+        self.parts.extend(others.parts);
+        self
+    }
+
+    /// As a JSON value, which holds every number a second time.
+    pub fn json(&self) -> Value {
+        serde_json::to_value(self).expect("names and numbers")
+    }
+
+    /// Writes them as JSON into `to`: the text of [`States::json`].
+    pub fn write(&self, to: impl std::io::Write) -> std::io::Result<()> {
+        Ok(serde_json::to_writer(to, self)?)
+    }
+}
+
+impl Serialize for States<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let times = self.parts.first().map_or(&[][..], |part| part.outputs);
+        let mut map = to.serialize_map(Some(2))?;
+        map.serialize_entry("t", &Listed(|| times.iter().map(|(t, _)| *t)))?;
+        map.serialize_entry("states", &ByName(&self.parts))?;
+        map.end()
+    }
+}
+
+/// The states of [`States`] by their names.
+struct ByName<'a>(&'a [Part<'a>]);
+
+impl Serialize for ByName<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let of = |part: &Part| part.states.len();
+        let mut map = to.serialize_map(Some(self.0.iter().map(of).sum()))?;
+        for part in self.0 {
+            for (name, at) in &part.states {
+                let rows = || part.outputs.iter().map(|(_, u)| Row(at, u));
+                map.serialize_entry(name, &Listed(rows))?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// One state in one output.
+struct Row<'a>(&'a Elements<'a>, &'a [f64]);
+
+impl Serialize for Row<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Elements::At(js) => to.collect_seq(js.iter().map(|&j| self.1[j])),
+            Elements::Block(at) => to.collect_seq(&self.1[at.clone()]),
+        }
+    }
+}
+
+/// The items of the iterator a function gives, as a sequence.
+struct Listed<F>(F);
+
+impl<F: Fn() -> I, I: Iterator<Item: Serialize>> Serialize for Listed<F> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq((self.0)())
+    }
 }
 
 /// A JSON value flattened column-major: a number, or arrays nested with the

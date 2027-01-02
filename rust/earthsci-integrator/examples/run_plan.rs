@@ -91,7 +91,7 @@ use earthsci_integrator::lifted::{
 };
 use earthsci_integrator::planned::{load_plan_with, load_plan_with_array_inputs, LoadedPlan};
 use earthsci_integrator::schedule::{NodeRounds, RunSpec};
-use earthsci_integrator::serve::Server;
+use earthsci_integrator::serve::{Server, States};
 use earthsci_integrator::tape::TapeRecord;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -248,8 +248,7 @@ fn main() {
             println!("{v} = {:?}", &u[field(v)]);
         }
         if let Some(path) = &json_out {
-            std::fs::write(path, spec.run_json(&run).to_string())
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            write_json(path, &spec.run_states(&run)).unwrap_or_else(|e| panic!("{e}"));
         }
         if pass_summary {
             eprint!("{}", tally.summary());
@@ -307,7 +306,7 @@ fn main() {
         println!("{v} = {x:?}");
     }
     if let Some(path) = &json_out {
-        write_json(path, &dofs, &run.outputs).unwrap_or_else(|e| panic!("{e}"));
+        write_json(path, &States::of(&dofs, &run.outputs)).unwrap_or_else(|e| panic!("{e}"));
     }
     for r in &run.tape.records {
         if let TapeRecord::Solve { .. } = r {
@@ -361,14 +360,15 @@ fn report_passes(lp: &LoadedPlan<f64>, data: &DataOptions) {
     }
 }
 
-/// Every state at every output time: `{"t": [...], "states": {name: [[...], ...]}}`.
-fn write_json(
-    path: &std::path::Path,
-    dofs: &std::collections::BTreeMap<String, Vec<usize>>,
-    outputs: &[(f64, Vec<f64>)],
-) -> Result<(), String> {
-    let doc = earthsci_integrator::serve::states_json(dofs, outputs);
-    std::fs::write(path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))
+/// Writes every state at every output time to the file `path`, one state after
+/// another: `{"t": [...], "states": {name: [[...], ...]}}`.
+fn write_json(path: &std::path::Path, states: &States) -> Result<(), String> {
+    let write = || {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        states.write(&mut file)?;
+        file.flush()
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A run of the lifted plan, its outputs written to `cells_json` cell by cell
@@ -486,8 +486,7 @@ fn serve_lifted(spec: &mut LiftedSpec<f64>) {
             let seconds = t.elapsed().as_secs_f64();
             eprintln!("run {seconds:.2} s");
             if let Some(path) = req["json"].as_str() {
-                std::fs::write(path, spec.run_json(&out).to_string())
-                    .map_err(|e| format!("{path}: {e}"))?;
+                write_json(std::path::Path::new(path), &spec.run_states(&out))?;
             }
             Ok(seconds)
         };
@@ -528,7 +527,10 @@ fn serve_runs(
         server.apply(&values, &mut u, &mut p)?;
         let out = server.run(&u, &p)?;
         if let Some(path) = req["json"].as_str() {
-            write_json(std::path::Path::new(path), &server.dofs, &out.outputs)?;
+            write_json(
+                std::path::Path::new(path),
+                &States::of(&server.dofs, &out.outputs),
+            )?;
         }
         for r in &out.recoveries {
             writeln!(
