@@ -8,6 +8,40 @@ using EarthSciIntegrator, JSON, Test
 const E = EarthSciIntegrator
 const PLANS = joinpath(@__DIR__, "..", "..", "..", "tests", "conformance", "plans", "fixtures")
 
+@testset "sparse buffers on pool hits, replay and consecutive trial reuses" begin
+    ls = E.LinsolveSpec(:sparse_block_lu, true)
+    order = ls.sparse_order
+    cycle(cache) = E._give_scratch!(cache, E._take_scratch!(cache))
+    cycle(order)
+    hit = @allocated cycle(order)
+    empty!(order.spare.scratch)
+    miss = @allocated cycle(order)
+    @test hit < miss
+
+    ctx = E.RosenbrockContext(E.ForcedDecay(), ls, E.BlockDiagonalStructure(1, 1), true, Int[])
+    m = E.method_for(E.TABLEAUS["ROS2"])
+    u, p = [2.0], [1.0, 3.0]
+    cache = E.TrialJacobians(0.0, nothing, true)
+    task_local_storage(:esi_jac_reuse, cache) do
+        task_local_storage(:esi_jac_leaf, ("leaf", Float64[], p)) do
+            J, _, _ = E.rosenbrock_linearization(m, ctx, u, p, 0.0, 0.5)
+            entries = only(order.spare.entries)
+            for t in (0.5, 1.0)
+                @test first(E.rosenbrock_linearization(m, ctx, u, p, t, 0.5)) === cache.leaves["leaf"][1].J
+                @test only(order.spare.entries) === entries
+            end
+            E.with_kept_steps() do
+                E.kept_room().left = 0
+                before = length(order.spare.matrices)
+                for _ in 1:3
+                    @test E.factor_W(J, 0.5, ls).original === nothing
+                end
+                @test length(order.spare.matrices) == before
+            end
+        end
+    end
+end
+
 """The run of one plan fixture over ten steps; `edit!` may change its run config."""
 function built(dir, case, edit!)
     config = JSON.parsefile(joinpath(PLANS, dir, case))

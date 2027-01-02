@@ -289,7 +289,7 @@ _spare_factors(cache, T, R) = nothing
 _spare_factors(cache::SparseBlockOrderCache, ::Type{Float64}, ::Type{Float64}) = _take!(cache.spare.factors, cache.lock)
 
 _take_scratch!(::Nothing) = FactorScratch()
-_take_scratch!(cache::SparseBlockOrderCache) = something(_take!(cache.spare.scratch, cache.lock), FactorScratch())
+_take_scratch!(cache::SparseBlockOrderCache) = @something(_take!(cache.spare.scratch, cache.lock), FactorScratch())
 _give_scratch!(::Nothing, work) = nothing
 _give_scratch!(cache::SparseBlockOrderCache, work) = _give!(cache.spare.scratch, work, cache.lock)
 
@@ -473,6 +473,6 @@ function factor_W(J::SparseBlockJacobian, α, ls::LinsolveSpec; mass = nothing)
     W = form_W(J, α, mass; order_cache = ls.sparse_order)
     F = lu_factor(W, ls.pivot)
     # Only factors that may be formed again from W keep it.
-    F.original === nothing && _give_entries!(ls.sparse_order, :matrices, W.nz)
+    F.original === nothing && kept_room() === nothing && _give_entries!(ls.sparse_order, :matrices, W.nz)
     return F
 end

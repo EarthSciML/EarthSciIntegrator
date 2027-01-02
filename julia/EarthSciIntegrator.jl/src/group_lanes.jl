@@ -292,8 +292,27 @@ _bits(x::Float64) = reinterpret(UInt64, x)
 function _lane_parts(c::SharedCall, ls)
     parts = Vector{GroupLane}[]
     for l in ls
+        # Bound the linear search even when every group has its own time.
+        length(parts) == 8 && return _hashed_lane_parts(c, ls)
         k = findfirst(part -> _same_call(c, first(part), l), parts)
         k === nothing ? push!(parts, GroupLane[l]) : push!(parts[k], l)
+    end
+    return parts
+end
+
+function _hashed_lane_parts(c::SharedCall, ls)
+    parts = Vector{GroupLane}[]
+    sets = IdDict{Any, Dict{Vector{UInt64}, Vector{GroupLane}}}()
+    for l in ls
+        byvalue = get!(valtype(sets), sets, l.set)
+        p = c.P[l.index]
+        key = UInt64[_bits(p[j]) for j in eachindex(p) if c.uniform || !(j in c.own)]
+        c.uniform && push!(key, _bits(l.time))
+        part = get!(byvalue, key) do
+            push!(parts, GroupLane[])
+            last(parts)
+        end
+        push!(part, l)
     end
     return parts
 end
