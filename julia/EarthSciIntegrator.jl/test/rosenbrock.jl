@@ -363,7 +363,11 @@ using LinearAlgebra: I
                 pair = E.new_pair()
                 first, unmatched = E.with_trial_role(true, :first, pair) do
                     step = E.rosenbrock_stages(m, ctx, u, p, 0.0, 0.5)
-                    step, E.rosenbrock_stages(m, ctx, step.u1, p, 0.5, 0.5)
+                    @test E._trial_keeps(step.F)
+                    next = E.rosenbrock_stages(m, ctx, step.u1, p, 0.5, 0.5)
+                    @test E._trial_keeps(next.F)
+                    @test !E._trial_keeps(step.F)
+                    step, next
                 end
                 second = E.with_trial_role(true, :second, pair) do
                     E.rosenbrock_stages(m, ctx, unmatched.u1, p, 1.0, 0.5)

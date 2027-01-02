@@ -31,4 +31,4 @@ Zygote = "=0.7.22"
 
 [sources]
 EarthSciIntegrator = {path = ".."}
-EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "1f6db6d7d063705f7e35f8032e303e3b82000edc", subdir = "pkg/EarthSciAST.jl"}
+EarthSciAST = {url = "https://github.com/EarthSciML/EarthSciAST.git", rev = "d7ac8f10bb92f4b6b228ce9081eead64deee36c9", subdir = "pkg/EarthSciAST.jl"}

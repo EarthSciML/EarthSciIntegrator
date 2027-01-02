@@ -1027,6 +1027,10 @@ pub struct LeafCall<'a> {
     pub no_reuse: &'a [f64],
     /// Replay: the recorded steps and clip masks; the controller is off.
     pub replay: Option<Replay<'a>>,
+    /// Replay of a `dt_scope: shard` leaf: each shard's recorded steps, in
+    /// shard order (spec/partitioning.md §11). `replay` then holds the clips
+    /// of all shards, by step index within a shard.
+    pub replay_shards: Option<&'a [crate::tape::ShardRecord]>,
     /// Keep the stage values of every accepted step for the adjoint.
     pub record_stages: bool,
     /// Converge implicit stages to roundoff: the frozen-tape replay of the
@@ -1250,6 +1254,7 @@ impl<T: Scalar> LeafSpec<T> {
             stops: &[],
             no_reuse: &[],
             replay: None,
+            replay_shards: None,
             record_stages: false,
             tight_newton: false,
             macro_step: 0,
@@ -1936,7 +1941,7 @@ impl<T: Scalar> LeafSpec<T> {
         compact_steps: Option<&mut Vec<CompactStepData<T>>>,
     ) -> Result<LeafOutcome<T>, Error> {
         if let Some(plan) = &self.scope {
-            return crate::scope::invoke_sampled(self, plan, u, persist, call, sample);
+            return crate::scope::invoke_sampled(self, plan, u, persist, call, sample, None);
         }
         if !crate::profile::active() {
             return self.invoke_global_sampled(u, persist, call, None, sample, compact_steps);
@@ -4599,6 +4604,7 @@ mod tests {
             stops: &[],
             no_reuse: &[],
             replay: None,
+            replay_shards: None,
             record_stages: false,
             tight_newton: false,
             macro_step: 0,
