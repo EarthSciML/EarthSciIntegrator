@@ -107,6 +107,7 @@ no other.
 function invariant_local_to_groups(m::PlanModel, op, candidates::Set{String}, group::Set{String})
     (isempty(group) || isempty(candidates)) && return candidates
     names = sort!(collect(candidates))
+    @debug "Checking solve-invariant observeds for group locality" op names
     bands, _ = document_structure(observed_document(m, op, names), "the invariant document of $op")
     out = copy(candidates)
     prefix = "$(FROZEN_COMPONENT).frozen_"

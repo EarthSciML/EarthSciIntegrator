@@ -12,7 +12,7 @@
 //! that from the definitions alone, and moves definitions whole, as the
 //! pass of kept observeds does (§6.12), whose helpers it uses.
 
-use crate::kept::{definitions, frontier};
+use crate::kept::{definitions, equation_values, frontier, wire_defined};
 use crate::model::{defined_observed, differentiated, ModelInfo};
 use crate::operator_refs::for_each_read_string;
 use serde_json::Value;
@@ -131,7 +131,19 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, Solved> {
 /// through another observed's shows in the reader's row as well. Each
 /// candidate is judged by its own row, so leaving one out changes the
 /// answer for no other.
-fn local_to_groups(
+///
+/// With no group sets every candidate passes.
+///
+/// ```
+/// use earthsci_integrator_planner::{invariant::local_to_groups, model::ModelInfo};
+/// use std::collections::BTreeSet;
+///
+/// fn ungrouped(info: &ModelInfo) {
+///     let names = BTreeSet::from(["Box.q".to_string()]);
+///     assert_eq!(local_to_groups(info, "eq", &names, &BTreeSet::new()).unwrap(), names);
+/// }
+/// ```
+pub fn local_to_groups(
     info: &ModelInfo,
     op: &str,
     candidates: &BTreeSet<String>,
@@ -290,15 +302,24 @@ pub fn apply(
     }
     // Not the frontiers alone: when one of them fails the test, its
     // definition stays in the reader, and what that reads joins the frontier.
-    let defined = readers
-        .iter()
-        .flat_map(|(_, doc)| definitions(doc, candidates).into_keys())
-        .collect();
-    let group = groups.iter().flatten().cloned().collect();
-    let candidates = local_to_groups(info, op, &defined, &group)?;
+    let group: BTreeSet<_> = groups.iter().flatten().cloned().collect();
+    let local;
+    let candidates = if group.is_empty() {
+        candidates
+    } else {
+        let defined = readers
+            .iter()
+            .flat_map(|(_, doc)| equation_values(doc))
+            .filter_map(|eq| wire_defined(&eq["lhs"]))
+            .filter_map(|name| candidates.get(name))
+            .cloned()
+            .collect();
+        local = local_to_groups(info, op, &defined, &group)?;
+        &local
+    };
     let mut parsed: Vec<(usize, Value, BTreeSet<String>)> = Vec::new();
     for (i, doc) in readers {
-        let f = frontier(info, &doc, &candidates);
+        let f = frontier(info, &doc, candidates);
         if !f.is_empty() {
             parsed.push((i, doc, f));
         }

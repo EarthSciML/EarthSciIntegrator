@@ -297,7 +297,7 @@ pub(crate) fn declaration_mut<'a>(models: &'a mut Value, name: &str) -> Option<&
 }
 
 /// Every equation of `doc` as JSON, in the order [`equations`] lists them.
-fn equation_values(doc: &Value) -> Vec<&Value> {
+pub(crate) fn equation_values(doc: &Value) -> Vec<&Value> {
     fn walk<'a>(c: &'a Value, out: &mut Vec<&'a Value>) {
         let eqs = c.get("equations").and_then(Value::as_array);
         out.extend(eqs.into_iter().flatten());

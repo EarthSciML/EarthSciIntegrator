@@ -269,7 +269,6 @@ using Test
         seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
         (k, run, _), (_, baseline, _) = both(cfg, below)
         @test k === nothing && run.outputs == baseline.outputs
-        unread = ["Air.o$(i)" for i in 1:50]
         below["models"]["Air"] = Dict(
             "variables" => Dict("a" => Dict("type" => "unknown", "shape" => ["k"], "default" => 1.0), ("o$(i)" => array for i in 1:50)...),
             "equations" => Any[
@@ -279,14 +278,15 @@ using Test
         )
         mktempdir() do dir
             write(joinpath(dir, "model.esm"), JSON.json(below))
-            write(joinpath(dir, "case.run.json"), JSON.json(merge(cfg, Dict("passes" => Dict("solve_invariants" => false)))))
-            MP.write_plan(MP.plan(joinpath(dir, "case.run.json")), joinpath(dir, "plan"))
-            reader = JSON.parsefile(joinpath(dir, "plan", "derived", "eq.residual.esm"))
-            own = ["Box.p", "Box.q", "Box.r", "Box.s"]
-            asked = MP.invariant_defined([reader], Set{String}([own; unread]))
-            @test asked == Set(own)
+            write(joinpath(dir, "case.run.json"), JSON.json(cfg))
+            logs, _ = Test.collect_test_logs(; min_level = Test.Logging.Debug) do
+                MP.plan(joinpath(dir, "case.run.json"))
+            end
+            asked = only(log.kwargs[:names] for log in logs if
+                log.message == "Checking solve-invariant observeds for group locality" && log.kwargs[:op] == "eq")
+            @test asked == ["Box.p", "Box.q", "Box.r", "Box.s"]
             m = MP.plan_context(MP.read_inputs(joinpath(dir, "case.run.json")), MP.DiffBackend()).model
-            @test MP.invariant_local_to_groups(m, "eq", asked, Set(["k"])) == Set(["Box.p"])
+            @test MP.invariant_local_to_groups(m, "eq", Set(asked), Set(["k"])) == Set(["Box.p"])
         end
     end
 
