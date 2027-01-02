@@ -17,7 +17,7 @@
 //! time; a remainder is padded by the program (rule 2).
 
 use crate::forcing::ForcingTimeline;
-use crate::operator::MatrixStorage;
+use crate::operator::{MatrixStorage, MuPair};
 use crate::planned::{Document, PlannedOperator};
 use crate::Scalar;
 use earthsci_ast::{LaneInputs, LaneKind, LaneProgram, RhsWorkspace};
@@ -32,6 +32,151 @@ enum Source {
     Leaf(usize),
     /// A constant of the leaf: the model state at `start + cell`.
     Model(usize),
+    /// A reverse product's stage pair `k`: its first or second vector at
+    /// species `i` of the leaf.
+    Mu(usize, usize),
+    W(usize, usize),
+    /// A time pair's weight: the first element of pair `k`'s second vector.
+    Weight(usize),
+    /// A cotangent of a state the leaf does not advance.
+    Zero,
+}
+
+/// How a reverse product's document reads the model (spec/plan.md §6.6): the
+/// inputs by the product's own canonical DOFs, the outputs by its program's
+/// offsets.
+pub(crate) struct ProductMap<'a> {
+    pub doc: &'a Document,
+    /// The product's states by their first DOF.
+    pub names: &'a std::collections::BTreeMap<usize, String>,
+    /// Each model DOF's DOF in the product.
+    pub src: &'a [usize],
+    /// Per stage pair, each model DOF's input DOFs.
+    pub mu: Vec<&'a [Option<usize>]>,
+    pub w: Vec<&'a [Option<usize>]>,
+    /// The pairs' second inputs are weights of `t`.
+    pub time: bool,
+    /// `(model DOF or parameter index, output offset)`.
+    pub out: &'a [(usize, usize)],
+}
+
+/// A reverse product over lanes: a unit's rows of a product over the states,
+/// or its cells' shares of the total of each parameter.
+struct LaneProduct {
+    doc: LaneDoc,
+    pairs: usize,
+    /// `(du lane offset, leaf species or parameter index)`.
+    out: Vec<(usize, usize)>,
+}
+
+/// The reverse products by kind, and whether each is over the states.
+pub(crate) const PRODUCTS: [(&str, bool); 5] = [
+    ("vjp", false),
+    ("hess_u", true),
+    ("hess_p", false),
+    ("ft_vjp_u", true),
+    ("ft_vjp_p", false),
+];
+
+impl LaneProduct {
+    /// The product `map` at the cells of a leaf whose species start at the
+    /// model DOFs `species`; `starts` lists every model state's first DOF and
+    /// whether it is over the leaf's cells. An error says why it has no form
+    /// per cell: an output for a gridded parameter, whose elements are not
+    /// totals over the cells, or a document EarthSciAST has no lanes for.
+    fn new(
+        map: &ProductMap<'_>,
+        over_states: bool,
+        kind: &LaneKind,
+        species: &[usize],
+        starts: &[(usize, bool)],
+        capacity: usize,
+    ) -> Result<LaneProduct, String> {
+        let leaf = |start: usize| species.iter().position(|&s| s == start);
+        let mut sources: HashMap<&str, Option<Source>> = HashMap::new();
+        let mut set = |dof: usize, s: Option<Source>| -> Result<(), String> {
+            let name = map
+                .names
+                .get(&dof)
+                .ok_or("an input is not one whole variable of the product")?;
+            sources.insert(name.as_str(), s);
+            Ok(())
+        };
+        for &(start, over_cells) in starts {
+            let value = match leaf(start) {
+                Some(i) => Some(Source::Leaf(i)),
+                None => over_cells.then_some(Source::Model(start)),
+            };
+            set(map.src[start], value)?;
+            let cotangent = |i: Option<usize>, of: fn(usize, usize) -> Source, k| {
+                Some(i.map_or(Source::Zero, |i| of(k, i)))
+            };
+            for (k, m) in map.mu.iter().enumerate() {
+                if let Some(j) = m[start] {
+                    set(j, cotangent(leaf(start), Source::Mu, k))?;
+                }
+            }
+            for (k, w) in map.w.iter().enumerate().filter(|_| !map.time) {
+                if let Some(j) = w[start] {
+                    set(j, cotangent(leaf(start), Source::W, k))?;
+                }
+            }
+        }
+        if map.time {
+            for (k, w) in map.w.iter().enumerate() {
+                if let Some(Some(j)) = w.first() {
+                    set(*j, Some(Source::Weight(k)))?;
+                }
+            }
+        }
+        let refused = std::cell::RefCell::new(None);
+        let source = |name: &str| -> Option<Source> {
+            let s = sources.get(name)?;
+            if s.is_none() {
+                *refused.borrow_mut() = Some(format!(
+                    "it reads state {name}, which is not over the leaf's cells"
+                ));
+            }
+            *s
+        };
+        let lanes = LaneDoc::with_shares(map.doc, kind, capacity, &source, "reverse product")?;
+        if let Some(e) = refused.take() {
+            return Err(e);
+        }
+        let layout = lanes.lanes.layout().clone();
+        let mut out = Vec::new();
+        for b in map.doc.prog.program().state_layout() {
+            let len = b.shape.iter().product::<usize>().max(1);
+            let here: Vec<usize> = map
+                .out
+                .iter()
+                .filter(|&&(_, s)| s >= b.flat_offset && s < b.flat_offset + len)
+                .map(|&(k, _)| k)
+                .collect();
+            let Some(&first) = here.first() else { continue };
+            let to = if over_states {
+                // A state outside the leaf has no row in the unit.
+                let Some(i) = leaf(first) else { continue };
+                i
+            } else if len == 1 {
+                first
+            } else {
+                return Err(format!("its output {} is an array over the grid", b.name));
+            };
+            match layout.block(&b.name) {
+                Some(l) if l.share != over_states => out.push((l.offset, to)),
+                // A total that is zero everywhere has no block.
+                None if !over_states => {}
+                _ => return Err(format!("its output {} has no lanes of its kind", b.name)),
+            }
+        }
+        out.sort_by_key(|&(_, to)| to);
+        Ok(LaneProduct {
+            doc: lanes,
+            pairs: map.mu.len(),
+            out,
+        })
+    }
 }
 
 /// One derived document's lane program and its inputs.
@@ -119,11 +264,37 @@ impl LaneDoc {
         state_source: &dyn Fn(&str) -> Option<Source>,
         what: &str,
     ) -> Result<LaneDoc, String> {
+        Self::build(doc, kind, capacity, state_source, what, false)
+    }
+
+    /// As [`new`](Self::new), for a document that also has scalar states: the
+    /// totals it writes, as each lane's share, and the scalars it reads.
+    fn with_shares(
+        doc: &Document,
+        kind: &LaneKind,
+        capacity: usize,
+        state_source: &dyn Fn(&str) -> Option<Source>,
+        what: &str,
+    ) -> Result<LaneDoc, String> {
+        Self::build(doc, kind, capacity, state_source, what, true)
+    }
+
+    fn build(
+        doc: &Document,
+        kind: &LaneKind,
+        capacity: usize,
+        state_source: &dyn Fn(&str) -> Option<Source>,
+        what: &str,
+        shares: bool,
+    ) -> Result<LaneDoc, String> {
         doc.whole_field()?;
         let prog = doc.prog.clone();
-        let lanes = prog
-            .program()
-            .lanes(kind.clone(), capacity)
+        let program = prog.program();
+        let lanes = if shares {
+            program.lanes_with_shares(kind.clone(), capacity)
+        } else {
+            program.lanes(kind.clone(), capacity)
+        }
             .map_err(|e| {
                 let e = e.to_string();
                 if e.contains("range_box_invalid") {
@@ -213,6 +384,7 @@ impl LaneDoc {
         m: usize,
         x: &[T],
         bg: &[T],
+        pairs: &[MuPair<'_, T>],
         p: &[f64],
         t: f64,
         timeline: &ForcingTimeline,
@@ -229,6 +401,10 @@ impl LaneDoc {
                     buf[off * cap + l] = match src {
                         Source::Leaf(i) => x[i * m + k].to_f64(),
                         Source::Model(start) => bg[start + cells[k]].to_f64(),
+                        Source::Mu(j, i) => pairs.get(j).map_or(0.0, |v| v.0[i * m + k].to_f64()),
+                        Source::W(j, i) => pairs.get(j).map_or(0.0, |v| v.1[i * m + k].to_f64()),
+                        Source::Weight(j) => pairs.get(j).map_or(0.0, |v| v.1[0].to_f64()),
+                        Source::Zero => 0.0,
                     };
                 }
             }
@@ -294,6 +470,11 @@ pub struct LaneOps {
     /// The time-derivative document (spec/plan.md §6.7) and, per band
     /// field, `(du lane offset, row leaf species)`.
     ft: Option<(LaneDoc, Vec<(usize, usize)>)>,
+    /// The reverse products (spec/plan.md §6.6) that have a form per cell, by
+    /// kind; the unit evaluates the others over the whole model state.
+    products: HashMap<&'static str, LaneProduct>,
+    /// Why each of the others has none.
+    pub(crate) refused: Vec<String>,
 }
 
 impl LaneOps {
@@ -304,6 +485,7 @@ impl LaneOps {
         op: &PlannedOperator,
         species: &[usize],
         capacity: usize,
+        adjoint: bool,
     ) -> Result<LaneOps, String> {
         // The cells: the shape of the leaf's first species, whose index
         // sets are the lane sets.
@@ -464,6 +646,30 @@ impl LaneOps {
             }
         };
 
+        let mut products = HashMap::new();
+        let mut refused = Vec::new();
+        if adjoint {
+            let states: Vec<(usize, bool)> = op
+                .states
+                .iter()
+                .map(|(s, e)| (*s, e.iter().product::<usize>() == ncells))
+                .collect();
+            for (name, over_states) in PRODUCTS {
+                let Some(map) = op.product_map(name) else {
+                    continue;
+                };
+                // A scoped leaf locates no switching surface
+                // (spec/methods.md §16.3), so its steps have no shifts and
+                // its products are the plan's own.
+                match LaneProduct::new(&map, over_states, &kind, species, &states, capacity) {
+                    Ok(x) => {
+                        products.insert(name, x);
+                    }
+                    Err(e) => refused.push(format!("operator {}: {name}: {e}", op.name)),
+                }
+            }
+        }
+
         let mut coords = Vec::with_capacity(ncells);
         for c in 0..ncells {
             let mut rem = c;
@@ -483,7 +689,72 @@ impl LaneOps {
             rhs_out,
             jac_out,
             ft,
+            products,
+            refused,
         })
+    }
+
+    /// Whether the reverse product `kind` has a form per cell.
+    pub(crate) fn has_product(&self, kind: &str) -> bool {
+        self.products.contains_key(kind)
+    }
+
+    /// Adds the reverse product `kind` at the unit's cells, with the stage
+    /// pairs `pairs` over the unit's state: `add(to, k, v)` gets, in the order
+    /// of the unit's cells `k`, each output's value there (`to` a leaf species
+    /// of a product over the states, else the parameter that `v` is a share of).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn product<T: Scalar>(
+        &self,
+        kind: &str,
+        cells: &[usize],
+        x: &[T],
+        bg: &[T],
+        pairs: &[MuPair<'_, T>],
+        p: &[f64],
+        t: f64,
+        add: &mut dyn FnMut(usize, usize, f64),
+    ) -> Result<(), String> {
+        let d = self
+            .products
+            .get(kind)
+            .ok_or_else(|| format!("no lanes for {kind}"))?;
+        if pairs.len() > d.pairs {
+            return Err(format!(
+                "{} stage pairs for a product of {}",
+                pairs.len(),
+                d.pairs
+            ));
+        }
+        let m = cells.len();
+        let cap = d.doc.lanes.capacity();
+        let mut at = 0;
+        while at < m {
+            let nb = cap.min(m - at);
+            let mut g = |du: &[f64], cap: usize| {
+                for &(off, to) in &d.out {
+                    for l in 0..nb {
+                        add(to, at + l, du[off * cap + l]);
+                    }
+                }
+            };
+            d.doc.eval(
+                cells,
+                at,
+                nb,
+                m,
+                x,
+                bg,
+                pairs,
+                p,
+                t,
+                &self.timeline,
+                &self.coords,
+                &mut g,
+            )?;
+            at += nb;
+        }
+        Ok(())
     }
 
     /// The operator's name.
@@ -522,6 +793,7 @@ impl LaneOps {
                 m,
                 x,
                 bg,
+                &[],
                 p,
                 t,
                 &self.timeline,
@@ -570,6 +842,7 @@ impl LaneOps {
                 m,
                 x,
                 bg,
+                &[],
                 p,
                 t,
                 &self.timeline,
@@ -611,6 +884,7 @@ impl LaneOps {
                 m,
                 x,
                 bg,
+                &[],
                 p,
                 t,
                 &self.timeline,
@@ -862,6 +1136,7 @@ impl LaneOps {
                 .map(|&(_, src)| match src {
                     Source::Leaf(i) => x[i].to_f64(),
                     Source::Model(start) => bg[start + cell].to_f64(),
+                    _ => unreachable!("a pool serves no reverse product"),
                 })
                 .collect()
         };

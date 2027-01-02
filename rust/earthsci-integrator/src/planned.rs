@@ -663,6 +663,14 @@ fn program_dofs(prog: &RhsProgram, skip: impl Fn(&str) -> bool) -> Dofs {
     )
 }
 
+/// The states of a layout by their first DOF.
+fn names_by_dof(lv: &Dofs) -> BTreeMap<usize, String> {
+    lv.states
+        .iter()
+        .map(|(name, (start, _))| (*start, name.clone()))
+        .collect()
+}
+
 /// Where a document's parameter takes its value from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ParamSource {
@@ -4801,6 +4809,33 @@ impl PlannedOperator {
                 )
             })
             .collect()
+    }
+
+    /// How the reverse product `kind` (`vjp` or a second-order product) reads
+    /// the model, when the plan gives it: for its lanes.
+    pub(crate) fn product_map(&self, kind: &str) -> Option<crate::lanes::ProductMap<'_>> {
+        if kind == "vjp" {
+            let v = self.vjp.as_ref()?;
+            return Some(crate::lanes::ProductMap {
+                doc: &v.doc,
+                names: &v.names,
+                src: &v.src,
+                mu: vec![&v.lam],
+                w: vec![],
+                time: false,
+                out: &v.out,
+            });
+        }
+        let h = self.hvp.get(kind)?;
+        Some(crate::lanes::ProductMap {
+            doc: &h.doc,
+            names: &h.names,
+            src: &h.src,
+            mu: h.mu.iter().map(Vec::as_slice).collect(),
+            w: h.w.iter().map(Vec::as_slice).collect(),
+            time: h.time,
+            out: &h.out,
+        })
     }
 
     /// Adds the second-order product `kind` (spec/plan.md §6.6, D130) at
@@ -10903,6 +10938,8 @@ impl PlannedFrozen {
 /// esm-jacobian-spec §9.4) bound to its own canonical layout.
 pub(crate) struct PlannedHvp {
     doc: Document,
+    /// The product's states by their first DOF.
+    names: BTreeMap<usize, String>,
     n: usize,
     state_input: Mutex<Vec<f64>>,
     /// Each model DOF's DOF in the product's layout.
@@ -11183,6 +11220,7 @@ impl PlannedHvp {
         }
         Ok(PlannedHvp {
             doc,
+            names: names_by_dof(&lv),
             n: lv.n,
             state_input: Mutex::default(),
             src,
@@ -11292,6 +11330,8 @@ impl PlannedHvp {
 /// the outputs.
 struct PlannedProduct {
     doc: Document,
+    /// The product's states by their first DOF.
+    names: BTreeMap<usize, String>,
     n: usize,
     /// Each model DOF's DOF in the product's layout.
     src: Vec<usize>,
@@ -11425,6 +11465,7 @@ impl PlannedProduct {
         }
         Ok(PlannedProduct {
             doc,
+            names: names_by_dof(&lv),
             n: lv.n,
             src,
             lam,

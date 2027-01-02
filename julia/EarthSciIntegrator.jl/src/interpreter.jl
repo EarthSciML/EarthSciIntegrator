@@ -466,8 +466,11 @@ function build_run(
                         throw(ConfigError("operator '$(opname(op))' of solve node $(n.id) does not provide vjp_u, which the adjoint needs"))
                 end
             end
-            n isa LeafNode && n.scope !== nothing && throw(
-                UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell or shard leaf arrives with M4 (spec/partitioning.md §11)")
+            n isa LeafNode && n.scope !== nothing && n.scope.kind === :cell && throw(
+                UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell leaf is not implemented: its tape holds no steps (spec/partitioning.md §11)")
+            )
+            n isa LeafNode && n.scope !== nothing && any(name -> occursin('[', name), prob.pnames) && throw(
+                UnsupportedError("leaf $(n.id): a dt_scope shard adjoint with gridded parameters is not implemented (spec/partitioning.md §11)")
             )
             # The frozen sum depends on each step's start state; its adjoint
             # is not implemented (D145).
@@ -525,6 +528,11 @@ function build_run(
         end
         sort!(unique!(wrt_p))
         sort!(unique!(wrt_forcing))
+        isempty(wrt_forcing) || for n in nodes
+            n isa LeafNode && n.scope !== nothing && throw(
+                UnsupportedError("leaf $(n.id): a gradient with respect to forcing (adjoint.wrt \"forcing:\") is not implemented for a dt_scope shard leaf")
+            )
+        end
         # operator-interface.md §3: vjp_p is required when an adjoint is taken
         # with respect to p; a Rosenbrock adjoint needs hess_u, and hess_p with
         # respect to p, and ft_vjp_u, ft_vjp_p for operators that depend on t
@@ -829,8 +837,19 @@ function _advance!(
     end_value = needs_end_value(node, isroot)
     if node.scope !== nothing
         # spec/partitioning.md §2.3, §2.4: units with their own controllers.
-        mode isa ForwardMode ||
-            throw(UnsupportedError("leaf $(node.id): replaying a dt_scope cell or shard leaf from the tape arrives with M4 (spec/partitioning.md §11)"))
+        if !(mode isa ForwardMode)
+            mode.controllers === nothing ||
+                throw(UnsupportedError("leaf $(node.id): the tangents of moving steps are not implemented for a dt_scope shard leaf"))
+            rec = tape_record(mode.tape, path, LeafRecord, ta, tb)
+            units = recorded_shards(run, mode.tape, node.id, ctx.k, ctx.occ[node.id] - 1)
+            keep = mode.trace !== nothing
+            x, traces = scoped_replay(
+                node, node.scope, u, model, pinv, rec, units, stops, run.prob.pnames, run.tspan;
+                keep, visit = mode.visit, mode.qacc, qheld
+            )
+            keep && push!(mode.trace, (:shards, node, rec, copy(u), copy(model), units, stops, traces, run.prob.pnames, run.tspan))
+            return x
+        end
         out = scoped_forward(
             node, node.scope, collect(Float64, u), collect(Float64, model), pinv, ta, tb, path, ctx.Δmacro, stops, ctx.k,
             run.prob.pnames, run.tspan; sample = ctx.sample, end_value
@@ -842,6 +861,7 @@ function _advance!(
             run.accepted += out.record.accepted
             run.rejected += out.record.rejected
             run.nf += out.nf
+            run.q += qheld === nothing ? out.q : out.q + qheld
             out.record.retcode == "Success" && append!(run.pending_outputs, out.interior)
         end
         out.record.retcode == "Success" || throw(
@@ -1339,11 +1359,11 @@ function scope_checkpoint(run::Run)
     return out
 end
 
-"""A replay from the tape: refused for a run with a scoped leaf, whose tape holds no steps (M4, spec/partitioning.md §11)."""
+"""A replay from the tape: refused for a run with a `dt_scope: cell` leaf, whose tape holds no steps (spec/partitioning.md §11)."""
 function check_unscoped(run::Run)
     for (id, l) in run.leaves
-        l.scope === nothing || throw(
-            UnsupportedError("leaf $id: rerunning or replaying a dt_scope cell or shard leaf arrives with M4 (spec/partitioning.md §11)")
+        l.scope === nothing || l.scope.kind === :shard || throw(
+            UnsupportedError("leaf $id: a dt_scope cell leaf cannot be replayed: its tape holds no steps (spec/partitioning.md §11)")
         )
     end
     return nothing

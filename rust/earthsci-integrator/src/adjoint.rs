@@ -123,8 +123,8 @@ impl<T: Scalar> RunSpec<T> {
                 &mut every,
             )?;
             drop(room);
-            for rec in recs.iter().rev() {
-                match rec {
+            while let Some(rec) = recs.pop() {
+                match &rec {
                     CompactAdjRecord::Leaf {
                         leaf,
                         steps,
@@ -136,6 +136,21 @@ impl<T: Scalar> RunSpec<T> {
                         // The integrand's part over states the leaf does not
                         // advance (spec/adjoint.md §2.1).
                         l.psi_const_adjoint(&mut lam, *span);
+                    }
+                    CompactAdjRecord::Units { leaf, span, .. } => {
+                        let (leaf, span) = (*leaf, *span);
+                        let CompactAdjRecord::Units {
+                            units, background, ..
+                        } = rec
+                        else {
+                            unreachable!("matched above")
+                        };
+                        let l = &self.schedule.leaves[leaf];
+                        let plan = l.scope.as_ref().expect("a sharded leaf");
+                        crate::scope::adjoint(
+                            l, plan, units, background, &mut lam, &mut pbar, &bound,
+                        )?;
+                        l.psi_const_adjoint(&mut lam, span);
                     }
                     CompactAdjRecord::Other(AdjRecord::Map {
                         map,
@@ -224,7 +239,7 @@ impl<T: Scalar> RunSpec<T> {
                         )?;
                         accumulate(&mut pbar, &pc, &bound);
                     }
-                    CompactAdjRecord::Other(AdjRecord::Leaf { .. }) => {
+                    CompactAdjRecord::Other(AdjRecord::Leaf { .. } | AdjRecord::Units { .. }) => {
                         unreachable!("the scheduled adjoint records compact leaf steps");
                     }
                 }
@@ -352,7 +367,7 @@ fn map_adjoint<T: Scalar>(
 /// the invocation's start; the cotangents of the other states pass through
 /// unchanged, since the leaf leaves those states unchanged and (as its build
 /// checks) none of its operators reads them.
-fn leaf_adjoint<T: Scalar>(
+pub(crate) fn leaf_adjoint<T: Scalar>(
     leaf: &LeafSpec<T>,
     steps: &[CompactStepData<T>],
     background: Option<&[T]>,

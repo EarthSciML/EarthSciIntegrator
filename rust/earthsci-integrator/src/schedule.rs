@@ -3426,9 +3426,9 @@ fn scope_plan<T: Scalar>(
              (block_diagonal storage; spec/partitioning.md §2.1)"
         )));
     };
-    if x.needs.adjoint {
+    if x.needs.adjoint && kind == ScopeKind::Cell {
         return Err(Error::Unimplemented(format!(
-            "leaf {id}: the adjoint of a dt_scope {scope:?} leaf arrives with M4 (spec/partitioning.md §11)"
+            "leaf {id}: the adjoint of a dt_scope \"cell\" leaf is not implemented; dt_scope \"shard\" and \"global\" have one (spec/partitioning.md §11)"
         )));
     }
     if x.binds.iter().any(|b| b.1 == BindKind::Leaf) {
@@ -3487,7 +3487,7 @@ fn scope_plan<T: Scalar>(
             .and_then(|a| a.downcast_ref::<crate::planned::PlannedOperator>());
         sources.push(match planned {
             Some(p) => UnitSource::Lanes(Arc::new(
-                crate::lanes::LaneOps::new(p, &species, capacity)
+                crate::lanes::LaneOps::new(p, &species, capacity, x.needs.adjoint)
                     .map_err(|e| Error::Config(format!("leaf {id}: {e}")))?,
             )),
             None => UnitSource::Whole,
@@ -4072,6 +4072,13 @@ fn control<T: Scalar>(
 /// What the reverse pass needs from one invocation, recorded during replay.
 #[derive(Debug, Clone)]
 pub enum AdjRecord<T> {
+    /// Shards in invocation order, each with its model cells and local steps.
+    Units {
+        leaf: usize,
+        units: Vec<(Vec<usize>, Vec<StepData<T>>)>,
+        background: Vec<T>,
+        span: f64,
+    },
     Leaf {
         leaf: usize,
         steps: Vec<StepData<T>>,
@@ -4115,6 +4122,14 @@ pub(crate) enum CompactAdjRecord<T> {
         background: Option<Vec<T>>,
         span: f64,
     },
+    /// An invocation of a `dt_scope: shard` leaf: each shard's steps, in
+    /// shard order, over its own state vector.
+    Units {
+        leaf: usize,
+        units: Vec<crate::scope::UnitSteps<T>>,
+        background: Vec<T>,
+        span: f64,
+    },
     Other(AdjRecord<T>),
 }
 
@@ -4129,6 +4144,28 @@ impl<T> CompactAdjRecord<T> {
             } => AdjRecord::Leaf {
                 leaf,
                 steps: steps.into_iter().map(CompactStepData::into_full).collect(),
+                background,
+                span,
+            },
+            Self::Units {
+                leaf,
+                units,
+                background,
+                span,
+            } => AdjRecord::Units {
+                leaf,
+                units: units
+                    .into_iter()
+                    .map(|unit| {
+                        (
+                            unit.cells,
+                            unit.steps
+                                .into_iter()
+                                .map(CompactStepData::into_full)
+                                .collect(),
+                        )
+                    })
+                    .collect(),
                 background,
                 span,
             },
@@ -4203,6 +4240,21 @@ impl std::ops::Deref for ExecParams<'_> {
 pub(crate) fn has_array_parameters(names: &[String]) -> bool {
     // Planned array elements follow the scalar parameters in p.
     names.last().is_some_and(|n| n.ends_with(']'))
+}
+
+// Full records would copy every field element into every shard step.
+fn check_shard_recording<T: Scalar>(
+    schedule: &Schedule<T>,
+    param_names: &[String],
+) -> Result<(), Error> {
+    if has_array_parameters(param_names) {
+        if let Some(leaf) = schedule.leaves.iter().find(|leaf| leaf.scope.is_some()) {
+            return Err(Error::Unimplemented(format!(
+                "leaf {}: a dt_scope shard adjoint with gridded parameters is not implemented (spec/partitioning.md §11)", leaf.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What a group run on its own copy of the state takes from the run of its
@@ -6324,6 +6376,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // Replay takes the recorded steps and reproduces the recorded
                 // rejected count, which leaves no other trace (spec/tape.md §2).
                 let mut replayed_rejected = None;
+                let mut replay_shards = None;
                 let replay = match rec {
                     Some(TapeRecord::Leaf {
                         t,
@@ -6331,8 +6384,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         steps,
                         clips,
                         rejected,
+                        shards,
                         ..
                     }) => {
+                        replay_shards = shards.as_deref();
                         if t.to_bits() != t0.to_bits() || dt.to_bits() != delta.to_bits() {
                             return Err(Error::Run(format!(
                                 "replay: {path} was recorded at t = {t:?}, dt = {dt:?}, invoked at t = {t0:?}, dt = {delta:?}"
@@ -6364,6 +6419,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                     stops: &stops,
                     no_reuse: if is_root { &self.no_reuse } else { &[] },
                     replay,
+                    replay_shards,
                     record_stages: self.adj.is_some(),
                     tight_newton: self.tight_newton,
                     macro_step: self.macro_index,
@@ -6377,14 +6433,35 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let persist = &mut self.persist[*idx - self.persist_start];
                 let mut steps = Vec::new();
                 let compact_steps = call.record_stages.then_some(&mut steps);
-                let out = leaf.invoke_sampled(u, persist, &call, sample, compact_steps)?;
+                let mut units = Vec::new();
+                let out = match &leaf.scope {
+                    Some(plan) => crate::scope::invoke_sampled(
+                        leaf,
+                        plan,
+                        u,
+                        persist,
+                        &call,
+                        sample,
+                        call.record_stages.then_some(&mut units),
+                    )?,
+                    None => leaf.invoke_sampled(u, persist, &call, sample, compact_steps)?,
+                };
                 self.leaf_record(*idx, path, t0, delta, &out, replayed_rejected)?;
                 if let Some(adj) = &mut self.adj {
-                    adj.push(CompactAdjRecord::Leaf {
-                        leaf: *idx,
-                        steps,
-                        background: out.background,
-                        span: t1 - t0,
+                    let span = t1 - t0;
+                    adj.push(match out.background {
+                        Some(background) if leaf.scope.is_some() => CompactAdjRecord::Units {
+                            leaf: *idx,
+                            units,
+                            background,
+                            span,
+                        },
+                        background => CompactAdjRecord::Leaf {
+                            leaf: *idx,
+                            steps,
+                            background,
+                            span,
+                        },
                     });
                 }
             }
@@ -7409,6 +7486,7 @@ impl<T: Scalar> RunSpec<T> {
                     )));
                 }
             }
+            check_shard_recording(&schedule, &problem.param_names)?;
             wrt_forcing.sort();
             wrt_forcing.dedup();
             if wrt_p.iter().any(|&selected| selected) {
@@ -7429,6 +7507,12 @@ impl<T: Scalar> RunSpec<T> {
             }
             if !wrt_forcing.is_empty() {
                 for leaf in &schedule.leaves {
+                    if leaf.scope.is_some() {
+                        return Err(Error::Unimplemented(format!(
+                            "leaf {}: a gradient with respect to forcing (adjoint.wrt \"forcing:\") is not implemented for a dt_scope shard leaf",
+                            leaf.id
+                        )));
+                    }
                     for (k, op) in leaf.ops.iter().enumerate() {
                         let in_w = leaf.imex_implicit.get(k).copied().unwrap_or(true);
                         let missing = op
@@ -7931,6 +8015,24 @@ impl<T: Scalar> RunSpec<T> {
                     .store(whole, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    /// The reverse products of `dt_scope: shard` leaves that have no form per
+    /// cell, each with the reason: a unit evaluates these over the whole model
+    /// state, which costs the same for a shard as for the whole leaf.
+    pub fn unit_products_over_state(&self) -> Vec<String> {
+        self.schedule
+            .leaves
+            .iter()
+            .filter_map(|l| l.scope.as_ref())
+            .flat_map(|sc| &sc.template.sources)
+            .flat_map(|s| match s {
+                crate::scope::UnitSource::Lanes(l) => l.refused.clone(),
+                crate::scope::UnitSource::Whole | crate::scope::UnitSource::_T(_) => {
+                    vec!["an operator without lanes".into()]
+                }
+            })
+            .collect()
     }
 
     /// The initial state in `T`.
@@ -8564,6 +8666,9 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        if adj.is_some() {
+            check_shard_recording(&self.schedule, &self.problem.param_names)?;
+        }
         let mut compact = adj.as_ref().map(|_| Vec::new());
         let out = self.macro_step_compact(
             k,
