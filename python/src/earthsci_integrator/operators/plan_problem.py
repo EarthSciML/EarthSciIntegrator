@@ -927,7 +927,7 @@ def _windows(
         rank = len(shapes[name])
         boxes = [box_of(product, name) for product in products if name in product["vjp"]]
         first = np.min([offset for offset, _ in boxes] or [(0,) * rank], axis=0)
-        last = np.max([np.add(*box) for box in boxes] or [(0,) * rank], axis=0)
+        last = np.max([np.add(*box) for box in boxes] or [np.zeros(rank, dtype=int)], axis=0)
         if np.any(last > shapes[name]):
             raise ConfigError(f"the plan has derivatives outside the shape of {name!r}")
         windows.append(
