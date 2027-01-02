@@ -3800,7 +3800,9 @@ impl Document {
                 // The evaluation the group makes alone has the same bits.
                 if cfg!(debug_assertions) {
                     let mut same = false;
-                    let done = alone(&mut |du| same = results[k].matches(lane, cells, du));
+                    let done = crate::debug_checks::run(|| {
+                        alone(&mut |du| same = results[k].matches(lane, cells, du))
+                    });
                     if let Err(e) = done {
                         return Ok(Err(e));
                     }
