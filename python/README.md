@@ -58,12 +58,12 @@ with the groups and nothing goes to the host between stops. `Capacities.lanes` s
 together: 16 on a CPU and 256 on another device unless it is set. A group's documents are evaluated at its cells with
 EarthSciAST's programs for one cell. Where a document has none, it is evaluated over the whole domain, and a
 `RuntimeWarning` names it with the reason. Refused by name are the replay and the gradient of such a node, as in the
-Julia and Rust runtimes. So are three cases in which those runtimes fail or differ from each other: a `solve` whose
-Jacobian reads frozen observeds of other groups while its residual has a program for one cell, a located regime without
-a cell in each of the group's index sets that is not compared whole (one that no leaf holds and that has some of the
-sets, or one that a leaf holds and that has a switching function with some of them), and a switching function with only
-some of the sets of a regime that has them all. `underrelax_frozen` of an observed that a Jacobian reads of other groups
-is not implemented.
+Julia and Rust runtimes. Refused too is what those runtimes fail at or do differently from each other: a `solve` whose
+Jacobian reads frozen observeds of other groups while its residual has a program for one cell, and most located regimes
+of which the regime or a switching function does not have each of the group's index sets. Such a regime is supported if
+no leaf holds it and it has none of these sets, or if a leaf holds it, no switching function of it has one of them, and
+it is not read at every element beside a located regime that no leaf holds.
+`underrelax_frozen` of an observed that a Jacobian reads of other groups is not implemented.
 
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
