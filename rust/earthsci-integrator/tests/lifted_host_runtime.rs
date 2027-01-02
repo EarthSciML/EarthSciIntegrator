@@ -3,7 +3,9 @@
 //! with the lift written into its equations.
 
 use earthsci_integrator::forcing::DataOptions;
-use earthsci_integrator::lifted::{load_lifted_plan_files, test_host_columns, LiftedSpec};
+#[cfg(feature = "field-work-test")]
+use earthsci_integrator::lifted::test_host_columns;
+use earthsci_integrator::lifted::{load_lifted_plan_files, LiftedSpec};
 use earthsci_integrator::planned::load_plan_files;
 use earthsci_integrator::schedule::RunSpec;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -222,10 +224,12 @@ fn compare_of(case: &str, column: &Value, host: &Value, rc: impl Fn(bool) -> Val
     let files = planned_of(&format!("{case}-recorded"), column, host, &rc(true)).unwrap();
     let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
     let mut spec = LiftedSpec::new(plan, Some(&SAVE)).unwrap();
-    for (chunk, columns) in [(1, Some(1)), (3, Some(2)), (spec.cells(), None)] {
+    for (chunk, _columns) in [(1, Some(1)), (3, Some(2)), (spec.cells(), None)] {
         spec.set_chunk(chunk);
-        test_host_columns(columns);
+        #[cfg(feature = "field-work-test")]
+        test_host_columns(_columns);
         let got = recorded(&spec);
+        #[cfg(feature = "field-work-test")]
         test_host_columns(None);
         assert_eq!(
             got.keys().collect::<Vec<_>>(),
@@ -313,8 +317,13 @@ fn a_cells_own_parameter_is_its_own_in_a_shared_call() {
         let mut seen: Vec<States> = Vec::new();
         for given in 0..3 {
             let mut of_chunks: Vec<States> = Vec::new();
-            for columns in [1, 2, 5] {
+            #[cfg(feature = "field-work-test")]
+            let widths = [1, 2, 5];
+            #[cfg(not(feature = "field-work-test"))]
+            let widths = [5];
+            for columns in widths {
                 let mut spec = LiftedSpec::new(load(), Some(&SAVE)).unwrap();
+                #[cfg(feature = "field-work-test")]
                 test_host_columns(Some(columns));
                 let before = holding_calls();
                 let run = if given == 2 {
@@ -327,14 +336,16 @@ fn a_cells_own_parameter_is_its_own_in_a_shared_call() {
                     }
                     spec.forward().unwrap()
                 };
+                #[cfg(feature = "field-work-test")]
                 test_host_columns(None);
                 let held = holding_calls() > before;
                 assert_eq!(held, columns > 1, "{name}, {columns} columns");
                 let states = spec.run_json(&run)["states"].clone();
                 of_chunks.push(serde_json::from_value(states).unwrap());
             }
-            assert_eq!(of_chunks[1], of_chunks[0], "{name}, {given}");
-            assert_eq!(of_chunks[2], of_chunks[0], "{name}, {given}");
+            for other in &of_chunks[1..] {
+                assert_eq!(other, &of_chunks[0], "{name}, {given}");
+            }
             seen.push(of_chunks.swap_remove(0));
         }
         assert_ne!(seen[1], seen[0], "{name}");
@@ -372,12 +383,15 @@ fn a_column_that_only_a_shared_call_fails_for_ends_the_run() {
             assert!(failed.contains(what), "{what} in {failed}");
         }
         // One column a call has no shared call to fail.
-        test_host_columns(Some(1));
-        test_fail_together(Some((document, 1)));
-        let alone = spec.forward().map(|_| ());
-        test_fail_together(None);
-        test_host_columns(None);
-        alone.unwrap();
+        #[cfg(feature = "field-work-test")]
+        {
+            test_host_columns(Some(1));
+            test_fail_together(Some((document, 1)));
+            let alone = spec.forward().map(|_| ());
+            test_fail_together(None);
+            test_host_columns(None);
+            alone.unwrap();
+        }
     }
 }
 

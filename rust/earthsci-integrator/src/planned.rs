@@ -10408,7 +10408,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
             }
             return Err(disagrees(fault.place.unwrap_or(0), &fault.text));
         }
-        match self.values_together(&points, t) {
+        match self.values_together(&points, columns.capacity, t) {
             Some(together) => {
                 for (k, found) in together.into_iter().enumerate() {
                     match found {
@@ -12142,6 +12142,140 @@ mod tests {
     }
 
     #[test]
+    fn whole_columns_keep_the_host_width_after_a_held_refusal() {
+        use crate::algebraic::{Columns, FrozenEval, Taken};
+        use crate::profile;
+        use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
+        use earthsci_integrator_planner::kept::{KEPT_SOURCE, KEPT_STUB_URL};
+
+        // The kept value Z.k reads Z.p, which each column may set.
+        let rate = |name: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": rhs});
+        let output = format!("{FROZEN_COMPONENT}.frozen_1");
+        let kept = json!({
+            "esm": "2.4.0", "metadata": {"name": "host-refusal"},
+            "models": {
+                "Z": {"equations": [], "variables": {"p": {"type": "parameter", "default": 1.0}}},
+                (FROZEN_COMPONENT): {
+                    "variables": {"frozen_1": {"type": "unknown", "default": 0.0}},
+                    "equations": [rate(&output, json!("Z.p"))]
+                }
+            }
+        });
+        let mut reader = kept.clone();
+        reader["data_sources"] =
+            json!({(KEPT_SOURCE): {"kind": "static", "source": {"url_template": KEPT_STUB_URL}}});
+        reader["models"]["Z"] = json!({
+            "variables": {
+                "x": {"type": "unknown", "default": 0.0},
+                "k": {"type": "parameter", "default": 0.0, "update": {
+                    "kind": "data", "source": KEPT_SOURCE, "from": {"file_variable": "Z.k"}
+                }}
+            },
+            "equations": [rate("Z.x", json!(0.0))]
+        });
+        reader["models"][FROZEN_COMPONENT]["equations"][0] =
+            rate(&output, json!({"op": "+", "args": ["Z.x", "Z.k"]}));
+        let source = BTreeMap::from([
+            ("kept.esm".into(), serde_json::to_vec(&kept).unwrap()),
+            (
+                "host-refusal.esm".into(),
+                serde_json::to_vec(&reader).unwrap(),
+            ),
+        ]);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
+            test_builds(),
+            BTreeSet::from(["Z.k".into()]),
+        );
+        let tspan = (0.0, 1.0);
+        let timeline = Arc::new(ForcingTimeline::empty(0.0));
+        let params = ["Z.p".to_string()];
+        let (_, prog) = files.build_program("kept.esm", tspan).unwrap();
+        let layout = program_dofs(&prog, |_| false);
+        let doc =
+            Document::new(prog, &layout, &params, &BTreeMap::new(), timeline.clone()).unwrap();
+        let kept = Kept::new(
+            doc,
+            vec!["Z.k".into()],
+            vec![],
+            &BTreeSet::from(params.clone()),
+            layout.n,
+            0.0,
+        )
+        .unwrap();
+        timeline.set_kept(Arc::new(kept));
+        let frozen = PlannedFrozen::load(
+            &files,
+            tspan,
+            "host",
+            &json!({"frozen": ["observed"]}),
+            &Dofs::from_shapes([("Z.x".into(), vec![])]),
+            &params,
+            &BTreeMap::new(),
+            &timeline,
+            &[],
+            "host-refusal.esm",
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        let _profile = profile::TEST_PROFILE.lock().unwrap();
+        let enabled = profile::enabled();
+        profile::set_enabled(true);
+        let _context = profile::enter(Some(profile::register_nodes(vec![])));
+        for of in [18, 17] {
+            let params: Vec<_> = (0..of).map(|i| [1.0 + (i % 2) as f64]).collect();
+            let mut values = vec![f64::NAN; of];
+            for (k, batch) in params.chunks(16).enumerate() {
+                let first = k * 16;
+                let columns = Columns {
+                    of,
+                    first,
+                    u: (first..first + batch.len())
+                        .map(|i| vec![i as f64].into())
+                        .collect(),
+                    p: batch.iter().map(|p| &p[..]).collect(),
+                    given_u: &[],
+                    given_p: &[],
+                    own_p: &[0..1],
+                    arrays: false,
+                    capacity: 16,
+                };
+                crate::lanes::take_max_cells_together();
+                frozen
+                    .values_at(
+                        &columns,
+                        0.0,
+                        &mut [Taken {
+                            observed: 0,
+                            to: &mut values,
+                        }],
+                    )
+                    .map_err(|e| e.text)
+                    .unwrap();
+                assert_eq!(crate::lanes::take_max_cells_together(), 16);
+            }
+            for (i, p) in params.iter().enumerate() {
+                assert!(!ParamScope::has_binding_buffers(p));
+                assert_eq!(values[i], i as f64 + p[0]);
+            }
+        }
+        let report = profile::report();
+        profile::set_enabled(enabled);
+        let reads = files.builds.tally().summary().host_reads;
+        let reason = "a value kept between evaluations reads what the columns differ in";
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].columns, Err(reason.to_string()));
+        assert!(report["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["document"] == reads[0].document && row["host_reason"] == reason));
+    }
+
+    #[test]
     fn grouped_relax_cells_share_frozen_layout_map() {
         use crate::algebraic::RelaxCells;
         use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
@@ -12241,41 +12375,6 @@ mod tests {
                 wide::SOURCE_VISITS.get(),
                 frozen.resid.prog.read_slots().count()
             );
-        }
-
-        // Columns whose inputs no program holds share the calls of a program
-        // for whole columns.
-        use crate::algebraic::{Columns, FrozenEval, Taken};
-        let params = [[1.0]; 16];
-        let columns = Columns {
-            of: params.len(),
-            first: 0,
-            u: (0..params.len())
-                .map(|i| vec![i as f64; 4].into())
-                .collect(),
-            p: params.iter().map(|p| &p[..]).collect(),
-            given_u: &[],
-            given_p: &[],
-            own_p: &[],
-            arrays: false,
-            capacity: 1, // Decline the held program.
-        };
-        let mut values = vec![f64::NAN; 4 * columns.of];
-        let mut to = [Taken {
-            observed: 0,
-            to: &mut values,
-        }];
-        crate::lanes::take_max_cells_together();
-        frozen
-            .values_at(&columns, 0.0, &mut to)
-            .map_err(|e| e.text)
-            .unwrap();
-        assert_eq!(crate::lanes::take_max_cells_together(), 16);
-        for (i, p) in params.iter().enumerate() {
-            assert!(!ParamScope::has_binding_buffers(p));
-            for row in values.chunks_exact(columns.of) {
-                assert_eq!(row[i], i as f64);
-            }
         }
 
         for dofs in [[0, 1], [2, 3]] {

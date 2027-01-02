@@ -25,6 +25,10 @@ pub(crate) const FORMAT_VERSION: u64 = 1;
 /// 0: not decided yet (the environment is read on first use), 1: off, 2: on.
 static STATE: AtomicU8 = AtomicU8::new(0);
 
+// Tests that switch the process-wide profile on must restore it in order.
+#[cfg(test)]
+pub(crate) static TEST_PROFILE: Mutex<()> = Mutex::new(());
+
 /// Whether the profile is on.
 #[inline]
 pub fn enabled() -> bool {

@@ -9469,6 +9469,7 @@ mod tests {
         };
         let expected = rhs();
 
+        let _profile = profile::TEST_PROFILE.lock().unwrap();
         let was_enabled = profile::enabled();
         profile::set_enabled(true);
         let context = profile::register_nodes(Vec::new());

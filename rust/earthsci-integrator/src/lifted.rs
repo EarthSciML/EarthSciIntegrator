@@ -484,12 +484,14 @@ impl<T: Scalar> CellsAtState<T> {
 /// together ([`LiftedSpec::set_chunk`]) do not change it.
 const HOST_COLUMNS: usize = 16;
 
+#[cfg(feature = "field-work-test")]
 thread_local! {
     static TEST_HOST_COLUMNS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Another number of columns than [`HOST_COLUMNS`] on this thread: how the
 /// tests compare shared calls with one column alone.
+#[cfg(feature = "field-work-test")]
 #[doc(hidden)]
 pub fn test_host_columns(columns: Option<usize>) {
     TEST_HOST_COLUMNS.with(|c| c.set(columns));
@@ -513,7 +515,9 @@ impl Calls<'_> {
         t: f64,
         to: &mut [Taken<'_>],
     ) -> Result<(), (usize, PointFault)> {
-        let most = TEST_HOST_COLUMNS.with(|c| c.get()).unwrap_or(HOST_COLUMNS);
+        let most = HOST_COLUMNS;
+        #[cfg(feature = "field-work-test")]
+        let most = TEST_HOST_COLUMNS.with(|c| c.get()).unwrap_or(most);
         let capacity = most.min(cells.len());
         for (k, some) in cells.chunks(most).enumerate() {
             let first = k * most;

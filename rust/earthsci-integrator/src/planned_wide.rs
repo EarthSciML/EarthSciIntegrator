@@ -356,14 +356,15 @@ impl PlannedFrozen {
 
     /// The values at each of `points`, a state and its parameters, in calls
     /// that take the whole model as a lane, or why a point has none. `None`
-    /// for one point, and where the document has no such program: a rule that
-    /// a lane does not hold, or a value that follows another run.
+    /// for a single-column lift or where the document has no such program:
+    /// a rule that a lane does not hold, or a value that follows another run.
     pub(super) fn values_together(
         &self,
         points: &[(&[f64], &[f64])],
+        capacity: usize,
         t: f64,
     ) -> Option<Vec<Result<Vec<Vec<f64>>, String>>> {
-        if points.len() < 2 {
+        if capacity < 2 {
             return None;
         }
         let doc = self.observeds.as_ref().unwrap_or(&self.resid);
@@ -402,7 +403,13 @@ impl PlannedFrozen {
                 step: None,
             })
             .collect();
-        let found = wide.evaluate_on(Arc::clone(&whole.lanes), &whole.kept, &lanes, None, None)?;
+        let found = wide.evaluate_on(
+            Arc::clone(&whole.lanes),
+            &whole.kept,
+            &lanes,
+            Some(capacity),
+            None,
+        )?;
         let of_lane = |l: usize| match found.failure(l) {
             Some(e) => Err(e.to_string()),
             None if crate::lanes::fails_together(&doc.label, l) => {
