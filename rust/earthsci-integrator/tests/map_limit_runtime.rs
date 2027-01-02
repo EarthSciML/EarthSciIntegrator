@@ -238,7 +238,9 @@ fn every_map_samples_at_the_current_firing() {
                 dt,
                 eval_time,
                 ..
-            } if path.starts_with("6/capture_substep_time") => Some((*t, *dt, *eval_time)),
+            } if path.to_string().starts_with("6/capture_substep_time") => {
+                Some((*t, *dt, *eval_time))
+            }
             _ => None,
         })
         .collect();
