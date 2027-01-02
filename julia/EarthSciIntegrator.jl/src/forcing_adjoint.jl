@@ -48,6 +48,9 @@ function forcing_box(box, full, len, bad)
     return isempty(jumps) ? nothing : ForcingBox(base, jumps)
 end
 
+"""The buffer element (from 0) of the box's element `l` (from 0)."""
+box_element(bx::ForcingBox, l::Int) = bx.base + l + sum((l ÷ period * skip for (period, skip) in bx.jumps); init = 0)
+
 """
     ForcingProduct
 
@@ -214,6 +217,91 @@ compared with the pass's time.
 forcing_completion_work() = (FORCING_WORK.completions[], FORCING_WORK.checks[])
 
 """
+    ForcingShare
+
+What one shard of a leaf adds to a forcing gradient (spec/partitioning.md §11):
+per parameter and record anchor, the elements the shard contributes to. Shards
+run on any task, so each keeps its own, and [`merge_share!`](@ref) adds them in
+shard order. `slots` is a call's parameters: the number of records, and where
+the epoch's records are in `records`; zeros for one the gradient does not want.
+"""
+mutable struct ForcingShare
+    A::Union{Nothing, ForcingAdjoint}
+    records::Vector{Tuple{String, Float64, Dict{Int, Float64}}}
+    slots::Vector{NTuple{3, Int}}
+end
+ForcingShare() = ForcingShare(nothing, Tuple{String, Float64, Dict{Int, Float64}}[], NTuple{3, Int}[])
+
+# The share of the shard whose adjoint this task takes, if any.
+const FORCING_SHARE_KEY = :esi_forcing_share
+forcing_share() = get(task_local_storage(), FORCING_SHARE_KEY, nothing)::Union{Nothing, ForcingShare}
+
+"""Where the share keeps the record of parameter `n` with anchor `a`."""
+function share_record!(s::ForcingShare, n::String, a::Float64)
+    for (i, (m, b, _)) in enumerate(s.records)
+        m == n && b == a && return i
+    end
+    push!(s.records, (n, a, Dict{Int, Float64}()))
+    return length(s.records)
+end
+
+function _add_share!(s::ForcingShare, i::Int, e::Int, v::Float64)
+    iszero(v) && return nothing
+    acc = s.records[i][3]
+    acc[e] = get(acc, e, 0.0) + v
+    return nothing
+end
+
+"""
+    add_contributions!(product, A, outputs, t)
+
+Adds a lane product's contributions to the task's [`ForcingShare`](@ref):
+`outputs` lists its parameters and whether each has two records, and `product(add)`
+hands `add(f, e, v)` each contribution `v` to element `e` (from 0) of the buffer
+of output `f` of a call at `t` (spec/operator-interface.md §8.4.6).
+"""
+function add_contributions!(product, A::ForcingAdjoint, outputs, t)
+    s = forcing_share()::ForcingShare
+    s.A = A
+    empty!(s.slots)
+    ks, kt = forcing_key(A.F, t)
+    for (n, two) in outputs
+        if insorted(n, A.names)
+            ts = A.anchors[(n, two ? kt : ks)]
+            push!(s.slots, (length(ts), share_record!(s, n, ts[1]), share_record!(s, n, ts[end])))
+        else
+            push!(s.slots, (0, 0, 0))
+        end
+    end
+    scale = forcing_scale()
+    count = Ref(0)
+    product() do f, e, v
+        R, first, second = s.slots[f]
+        R == 0 && return nothing
+        count[] += 1
+        _add_share!(s, e % R == 0 ? first : second, e ÷ R + 1, scale * v)
+    end
+    Threads.atomic_add!(FORCING_WORK.outputs, length(s.slots))
+    Threads.atomic_add!(FORCING_WORK.elements, count[])
+    return nothing
+end
+
+"""Adds a shard's contributions to the gradient's records."""
+function merge_share!(s::ForcingShare)
+    A = s.A
+    A === nothing && return nothing
+    lock(A.lock) do
+        for (n, a, values) in s.records
+            acc = get!(() -> zeros(record_length(A.F, n)), A.acc[n], a)
+            for (e, v) in values
+                acc[e] += v
+            end
+        end
+    end
+    return nothing
+end
+
+"""
 Adds the slot cotangent of parameter `n` of a call at `t`, its `len`
 elements at `du[perm[off + e]]`, into the records of the epoch whose buffer
 the call took (spec/operator-interface.md §8.4.1, §8.4.6), times `scale`:
@@ -230,6 +318,15 @@ function accumulate_forcing!(A::ForcingAdjoint, n::String, t, du, perm, off::Int
     k = R == 2 ? kt : ks
     ts = A.anchors[(n, k)]
     m = record_length(F, n)
+    s = forcing_share()
+    if s !== nothing
+        s.A = A
+        for l in 0:(len - 1)
+            e = bx === nothing ? l : box_element(bx, l)
+            _add_share!(s, share_record!(s, n, ts[e % R + 1]), e ÷ R + 1, scale * du[perm[off + l + 1]])
+        end
+        return nothing
+    end
     lock(A.lock)
     try
         accs = A.acc[n]

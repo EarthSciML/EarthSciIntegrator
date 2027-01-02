@@ -525,11 +525,6 @@ function build_run(
         end
         sort!(unique!(wrt_p))
         sort!(unique!(wrt_forcing))
-        isempty(wrt_forcing) || for n in nodes
-            n isa LeafNode && n.scope !== nothing && throw(
-                UnsupportedError("leaf $(n.id): a gradient with respect to forcing (adjoint.wrt \"forcing:\") is not implemented for a dt_scope shard leaf")
-            )
-        end
         # operator-interface.md §3: vjp_p is required when an adjoint is taken
         # with respect to p; a Rosenbrock adjoint needs hess_u, and hess_p with
         # respect to p, and ft_vjp_u, ft_vjp_p for operators that depend on t

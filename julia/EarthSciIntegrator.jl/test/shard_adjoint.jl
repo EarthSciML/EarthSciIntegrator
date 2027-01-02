@@ -8,6 +8,7 @@
 using EarthSciIntegrator: plan, write_plan, plan_problem, build_run, build_plan_run, forward!, gradient
 
 @isdefined(RESULTS_DIR) || include("conformance.jl")
+@isdefined(forcing_dot_mismatch) || include("forcing_dot.jl")
 
 function shard_adjoint_run(fixture, adjoint, dir; threads = 1, whole_state = false, tspan = (82500.0, 83400.0))
     fx = joinpath(PFIX, "reseact_mini")
@@ -26,14 +27,18 @@ function shard_adjoint_run(fixture, adjoint, dir; threads = 1, whole_state = fal
     return build_plan_run(pd; adjoint = adj, model = rc["model"], threads, whole_state)[1]
 end
 
-same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
+same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3]) && isequal(a[4:end], b[4:end])
 
 @testset "the adjoint of a shard leaf" begin
     dir = mktempdir()
     # Neither Mini.dtrec nor Mini.omega (m4.jl).
     scalars = ["params:Mini.$x" for x in ("dx", "e0", "j0", "k0", "kmix", "u", "vd")]
-    for (fixture, fields) in (("adjoint_rosenbrock", []), ("adjoint_params", []), ("adjoint_fields", ["fields:Mini.escale"]))
-        adjoint = Dict{String, Any}("wrt" => ["u0"; scalars; fields])
+    cases = (
+        ("adjoint_rosenbrock", []), ("adjoint_params", []), ("adjoint_fields", ["fields:Mini.escale"]),
+        ("adjoint_forcing_rosenbrock", ["forcing:Mini.TS"]),
+    )
+    for (fixture, arrays) in cases
+        adjoint = Dict{String, Any}("wrt" => ["u0"; scalars; arrays])
         @testset "$fixture" begin
             run = forward!(shard_adjoint_run(fixture, adjoint, dir))
             @test run.retcode == "Success"
@@ -45,7 +50,7 @@ same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
             grad = gradient(run)
             @test all(isfinite, grad[2]) && all(isfinite, grad[3][run.wrt_p])
             check_kept_steps(run, grad)
-            if !isempty(fields)
+            if fixture == "adjoint_fields"
                 # The source is e0·escale with escale ≡ 1.
                 names = run.prob.pnames
                 e0 = findfirst(==("Mini.e0"), names)
@@ -58,7 +63,13 @@ same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
             @test length(scopes) == 1 && !isempty(only(scopes).lanes[1].products)
             @test isempty(EarthSciIntegrator.products_over_state(only(scopes)))
             case = Dict{String, Any}("id" => "shard.$fixture")
-            check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
+            if length(grad) == 4
+                # The identity with directions in the forcing's records too.
+                @test first.(grad[4]["Mini.TS"]) == [79200.0, 82800.0, 86400.0]
+                @test forcing_dot_mismatch("shard.$fixture", run, grad) <= 1.0e-11
+            else
+                check_dot_product(case, run, Dict("rtol" => 1.0e-12), grad)
+            end
             check_replay(case, run, Dict())
             check_fd_gradient(case, run, Dict("rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]), grad)
             for threads in (2, 5)
@@ -70,6 +81,9 @@ same_gradient(a, b) = a[1] === b[1] && a[2] == b[2] && isequal(a[3], b[3])
             g = gradient(whole)
             @test g[2] ≈ grad[2] rtol = 1.0e-11
             @test g[3][run.wrt_p] ≈ grad[3][run.wrt_p] rtol = 1.0e-11
+            for (x, records) in (length(grad) == 4 ? grad[4] : Dict()), (a, b) in zip(records, g[4][x])
+                @test a[1] === b[1] && isapprox(a[2], b[2]; rtol = 1.0e-11)
+            end
         end
     end
 end
