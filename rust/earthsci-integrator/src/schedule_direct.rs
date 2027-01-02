@@ -184,18 +184,25 @@ impl<T: Scalar> Lanes<'_, '_, T> {
         };
         self.lanes[l].handed = handed;
         self.lanes[l].runs += 1;
-        SERVED.set(SERVED.get() + take_taken());
-        let repeated = take_repeated() > 0;
-        match take_broken() {
-            Some(e) => Err(Error::Run(e)),
-            None => match from.iter().find_map(|d| d.failure(k)) {
-                Some(e) if r.is_ok() && !repeated => Err(Error::Run(format!(
-                    "a document's evaluation failed in a call shared by groups ({e}) and the group's node run did not evaluate it"
-                ))),
-                _ => r,
-            },
-        }
+        shared_fault(from, k, r.is_ok()).map_or(r, Err)
     }
+}
+
+/// The error of a node run, of lane `k` of the results `from`, whose shared
+/// call was at fault: an evaluation that failed there and not alone, or one
+/// that failed there and that the run, which is `ok`, did not evaluate.
+pub(in crate::schedule) fn shared_fault(from: &[WideResults], k: usize, ok: bool) -> Option<Error> {
+    SERVED.set(SERVED.get() + take_taken());
+    let repeated = take_repeated() > 0;
+    if let Some(e) = take_broken() {
+        return Some(Error::Run(e));
+    }
+    let e = from.iter().find_map(|d| d.failure(k))?;
+    (ok && !repeated).then(|| {
+        Error::Run(format!(
+            "a document's evaluation failed in a call shared by groups ({e}) and the group's node run did not evaluate it"
+        ))
+    })
 }
 
 thread_local! {
@@ -289,6 +296,18 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
         .chain(std::iter::once(Pos::Limits))
         .chain((after..len).map(Pos::Rest))
         .collect();
+    // The width of a relaxation's masked calls, per child: the cells of all
+    // the batch's groups, those that ended or never pause included.
+    let mut widths = (!compact).then(|| vec![None; len]);
+    let mut relax_width = |i: usize| -> Option<usize> {
+        let cells = |&(_, g): &(usize, usize)| {
+            let SNode::Solve { idx, .. } = &child_of(g).0[i] else {
+                return None;
+            };
+            Some(sched.solves[*idx].info.relax_cells.as_ref()?.0.n_cells())
+        };
+        cached_width(&mut widths, i, || batch.iter().filter_map(cells).sum())
+    };
     // The spans that open at a child's entry and are evaluated at the
     // group's cells.
     let spans = |i: usize| {
@@ -450,19 +469,7 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                     let mut jobs: Vec<_> = (run.execs.iter_mut())
                         .filter_map(|ex| ex.started.as_mut()?.job())
                         .collect();
-                    // Include groups that ended or finished without pausing.
-                    let width = (!compact).then(|| {
-                        batch
-                            .iter()
-                            .filter_map(|&(_, g)| {
-                                let SNode::Solve { idx, .. } = &child_of(g).0[i] else {
-                                    unreachable!("the groups' children are alike");
-                                };
-                                Some(sched.solves[*idx].info.relax_cells.as_ref()?.0.n_cells())
-                            })
-                            .sum()
-                    });
-                    crate::algebraic::relax_lanes(&mut jobs, width);
+                    crate::algebraic::relax_lanes(&mut jobs, relax_width(i));
                 }
             }
             let docs = match &children[i] {
@@ -575,7 +582,7 @@ fn leaf_docs<'a, T: Scalar>(
 
 /// The invariant observeds of a solve of the operators `ops` at the state
 /// `u`, evaluated in the calling lane's scope; `None` when that fails.
-fn invariants_at<T: Scalar>(
+pub(in crate::schedule) fn invariants_at<T: Scalar>(
     ops: &[Arc<dyn crate::operator::Operator<T>>],
     u: &[T],
     p: &[f64],
@@ -606,4 +613,21 @@ fn next_substep<'g, 'm, T: Scalar>(
     lane.a = lane.b;
     lane.progress.substeps += 1;
     start(run, l);
+}
+
+fn cached_width(
+    widths: &mut Option<Vec<Option<usize>>>,
+    i: usize,
+    count: impl FnOnce() -> usize,
+) -> Option<usize> {
+    Some(*widths.as_mut()?[i].get_or_insert_with(count))
+}
+
+#[test]
+fn masked_width_is_counted_once_per_child() {
+    let mut widths = Some(vec![None; 2]);
+    assert_eq!(cached_width(&mut widths, 0, || 3), Some(3));
+    assert_eq!(cached_width(&mut widths, 1, || 5), Some(5));
+    assert_eq!(cached_width(&mut widths, 0, || unreachable!()), Some(3));
+    assert_eq!(cached_width(&mut None, 0, || unreachable!()), None);
 }

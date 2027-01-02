@@ -7,7 +7,7 @@
 
 use earthsci_integrator::planned::load_plan;
 use earthsci_integrator::profile;
-use earthsci_integrator::schedule::RunSpec;
+use earthsci_integrator::schedule::{NodeRounds, RunSpec};
 use earthsci_integrator_planner::astdiff::AstDiffBands;
 use earthsci_integrator_planner::{plan, Options};
 use serde_json::{json, Value};
@@ -18,6 +18,11 @@ use std::path::Path;
 /// below, which is no evaluation at the group's cells.
 #[test]
 fn a_group_says_why_a_document_covers_the_whole_domain() {
+    check(false);
+    check(true);
+}
+
+fn check(tolerance: bool) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("whole_in_groups");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -40,7 +45,8 @@ fn a_group_says_why_a_document_covers_the_whole_domain() {
         "models": {"M": {
             "operators": {"inverse": {"params": ["x", "k"],
                 "body": {"op": "/", "args": [1.0, ix("x", "k")]}}},
-            "variables": {"a": state, "own": state, "other": state},
+            "variables": {"a": state, "own": state, "other": state,
+                "tol": {"type": "parameter", "units": "1", "shape": ["lev"], "default": 1.0}},
             "equations": [
                 d("a", json!({"op": "*", "args": [-0.1, ix("a", "k")]})),
                 d("own", inverse(json!("k"))),
@@ -52,7 +58,7 @@ fn a_group_says_why_a_document_covers_the_whole_domain() {
     std::fs::write(dir.join("model.esm"), model.to_string()).unwrap();
     let leaf = |name: &str| json!({"leaf": name, "alg": "ForwardEuler", "dt": "step"});
     let select = |name: &str| json!({"select": {"variables": format!("M.{name}")}});
-    let config = json!({
+    let mut config = json!({
         "esm_integrator": "0.1.0", "model": "model.esm",
         "operators": {"a": select("a"), "own": select("own"), "other": select("other")},
         "step": {"dt": 0.5},
@@ -62,6 +68,15 @@ fn a_group_says_why_a_document_covers_the_whole_domain() {
              "subcycle": {"sequence": [leaf("own"), leaf("other")]}}
         ]}
     });
+    if tolerance {
+        let node = &mut config["schedule"]["sequence"][1];
+        node["tolerance"] = json!({"reltol": 1e-3, "abstol": {"M.own": "M.tol", "M.other": 1.0}});
+        for leaf in node["subcycle"]["sequence"].as_array_mut().unwrap() {
+            leaf["alg"] = json!("ROS2");
+            leaf["linsolve"] = json!("dense_lu");
+            leaf["control"] = json!({"dt_scope": "global"});
+        }
+    }
     std::fs::write(dir.join("run.json"), config.to_string()).unwrap();
     plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
         .unwrap_or_else(|e| panic!("plan: {e}"))
@@ -71,6 +86,12 @@ fn a_group_says_why_a_document_covers_the_whole_domain() {
     let passes = lp.passes.clone();
     let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
+    if tolerance {
+        spec.set_node_rounds(NodeRounds::Direct);
+        spec.set_min_lockstep_lanes(2);
+        spec.set_lanes(3);
+        spec.set_threads(1);
+    }
     profile::reset();
     profile::set_enabled(true);
     let done = spec.forward(&spec.u0(), &spec.problem.p);
@@ -91,7 +112,6 @@ fn a_group_says_why_a_document_covers_the_whole_domain() {
     assert_eq!(summary.to_json()["whole_in_groups"], listed);
     assert_eq!(summary.to_string().matches(why.as_str()).count(), 1);
 
-    // The profile: two macro steps of two substeps in each of three groups.
     let report = profile::report();
     let row = |name: &str| {
         let rows = report["documents"].as_array().unwrap().iter();
@@ -99,17 +119,32 @@ fn a_group_says_why_a_document_covers_the_whole_domain() {
         assert_eq!(rows.len(), 1, "{rows:?}");
         rows[0]
     };
-    let (own, other) = (row("own.rhs"), row("other.rhs"));
-    assert_eq!((&own["at"], own.get("reason")), (&json!("cells"), None));
+    let count = if tolerance {
+        // Six invocations take two pairs each. Each pair evaluates the
+        // named tolerance once and shares three runs of two ROS2 stages.
+        assert!(report["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["document"] == "own.rhs" && r["at"] == "lanes" && r["served"] == 72));
+        assert_eq!(row("M.tol.abstol")["evaluations"], 12);
+        // Two more RHS evaluations per invocation estimate the first pair.
+        72 + 2 * 6
+    } else {
+        let own = row("own.rhs");
+        assert_eq!((&own["at"], own.get("reason")), (&json!("cells"), None));
+        12
+    };
+    let other = row("other.rhs");
     assert_eq!(other["at"], "domain");
     assert_eq!(other["reason"], json!(why));
     assert_eq!(
         (&other["in_groups"], &other["evaluations"]),
-        (&json!(12), &json!(12))
+        (&json!(count), &json!(count))
     );
     let table = profile::format_table(&report);
     assert!(
-        table.contains(&format!("12 inside groups: {why}")),
+        table.contains(&format!("{count} inside groups: {why}")),
         "{table}"
     );
 }

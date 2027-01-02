@@ -3556,7 +3556,25 @@ impl Document {
             }
         }
         let round = crate::lanes::in_round();
-        let lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
+        let mut lanes = round.then(|| self.cell_lanes(sc, cells)).flatten();
+        // The document's places of the parameters each lane has its own
+        // value of. Programs that cannot hold them are shared by lanes whose
+        // parameters are equal.
+        let mut own: Vec<usize> = Vec::new();
+        if let Some(of) = &lanes {
+            let bound = crate::lanes::round_own();
+            if !bound.is_empty() {
+                own.extend((self.p_index.iter().enumerate()).filter_map(|(k, s)| {
+                    matches!(s, ParamSource::P(i) if bound.contains(i)).then_some(k)
+                }));
+            }
+            if !own.is_empty() {
+                match of.holding(&own) {
+                    Some(holding) => lanes = Some(holding),
+                    None => own.clear(),
+                }
+            }
+        }
         if round && lanes.is_none() && crate::lanes::round_collecting() {
             return Ok(crate::lanes::with_collect_output(
                 self.prog.program().n_states(),
@@ -3596,7 +3614,7 @@ impl Document {
                     cells,
                     |uu, pp, du| {
                         lanes
-                            .round_eval(uu, pp, t, fs, cells, du)
+                            .round_eval(uu, pp, t, fs, cells, &own, du)
                             .expect("inside a round")
                     },
                     g,
