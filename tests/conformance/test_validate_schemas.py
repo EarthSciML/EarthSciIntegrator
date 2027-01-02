@@ -35,6 +35,33 @@ class ResultFilesTest(unittest.TestCase):
         self.assertEqual(checked, len(results))
         return failures
 
+    def test_device_stepper(self):
+        result = {"case": "a", "t": [0], "u": [[1]], "stats": {"accepted": 0, "rejected": 0}}
+
+        def failures(metadata, producer="python"):
+            return self.check(
+                {"a.json": {**result, "producer": producer, "device_stepper": metadata}}
+            )
+
+        self.assertTrue(failures({"device": "gpu"}, producer="reference"))
+        for metadata in (
+            {"device": "gpu"},
+            {"device": "cpu", "configuration": "reference_order"},
+            {"device": "gpu", "configuration": "fast-v1.0"},
+        ):
+            with self.subTest(metadata=metadata):
+                self.assertEqual(failures(metadata), [])
+        for metadata in (
+            {},
+            {"device": "other"},
+            {"device": "cpu", "configuration": ""},
+            {"device": "cpu", "configuration": "two words"},
+            {"device": "cpu", "configuration": 1},
+            {"device": "gpu", "extra": True},
+        ):
+            with self.subTest(metadata=metadata):
+                self.assertTrue(failures(metadata))
+
     def test_every_producer_and_what_is_rejected(self):
         result = {"case": "a", "t": [0], "u": [[1]], "stats": {"accepted": 0, "rejected": 0}}
         for producer in ("julia", "rust", "python", "reference"):

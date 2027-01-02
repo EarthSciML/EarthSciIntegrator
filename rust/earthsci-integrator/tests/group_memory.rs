@@ -20,10 +20,18 @@ struct Counting;
 
 static ALLOCATED: AtomicIsize = AtomicIsize::new(0);
 static HELD: AtomicIsize = AtomicIsize::new(0);
+static FACTOR_ALLOCS: AtomicIsize = AtomicIsize::new(0);
+// One remainder lane keeps the full blocks distinct in size from
+// other arrays sized to the entire batch.
+const CELLS: usize = 98;
+const FACTOR_BYTES: usize = CELLS / 2 / 16 * 16 * 9 * size_of::<f64>();
 
 // SAFETY: every call goes to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() == FACTOR_BYTES {
+            FACTOR_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
         ALLOCATED.fetch_add(layout.size() as isize, Ordering::Relaxed);
         HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
         System.alloc(layout)
@@ -94,6 +102,7 @@ fn bytes_per_group(cells: usize) -> (f64, f64) {
 fn what_a_group_holds_does_not_grow_with_the_domain() {
     static_lanes_reuse_storage();
     state_product_reuses_storage();
+    scoped_workers_reuse_factors();
     let ((small, built_small), (large, built_large)) = (bytes_per_group(30), bytes_per_group(120));
     println!("bytes per group: {small} over 30 cells, {large} over 120");
     // One number more for each cell of the domain would be 720 bytes more.
@@ -190,4 +199,49 @@ fn state_product_reuses_storage() {
     let bytes = ALLOCATED.load(Ordering::Relaxed) - start;
     assert!(op.fault().is_none(), "{:?}", op.fault());
     assert!(bytes < (u.len() * 8) as isize, "allocated {bytes} bytes");
+}
+
+/// Two equal batches of three-species cells, each with nine LU slots.
+/// Count the full-width LU allocations across all worker threads.
+fn scoped_workers_reuse_factors() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("group_memory/photo");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut model: Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/toys/photostationary_cells.esm"
+    ))
+    .unwrap();
+    model["index_sets"]["cell"]["size"] = json!(CELLS);
+    model["solver"]["time_span"]["end"] = json!(1);
+    let rc = json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "operators": {"chem": {"select": {"components": "Photo"}}},
+        "step": {"dt": 1},
+        "schedule": {"subcycle": {
+            "leaf": "chem", "alg": "KPP_Rodas3", "jacobian": "symbolic",
+            "linsolve": "static_block_lu",
+            "control": {"controller": "KPP", "dt0": 0.01, "reltol": 1e-4,
+                "abstol": 1e-9, "dt_scope": "global"}
+        }, "group": ["cell"], "limits": [{"max": 1}], "resolution": "none"}
+    });
+    std::fs::write(dir.join("model.esm"), serde_json::to_vec(&model).unwrap()).unwrap();
+    std::fs::write(dir.join("run.json"), serde_json::to_vec(&rc).unwrap()).unwrap();
+    plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&dir.join("plan")))
+        .unwrap();
+    let lp = load_plan_with::<f64>(&dir.join("plan"), &DataOptions::default()).unwrap();
+    let spec = RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None).unwrap();
+    spec.set_threads(2);
+    spec.set_lanes(CELLS / 2);
+    spec.set_min_lockstep_lanes(2);
+    spec.set_lockstep_nodes(false);
+    let run = || {
+        FACTOR_ALLOCS.store(0, Ordering::Relaxed);
+        spec.forward_with_history(&spec.u0(), &spec.problem.p)
+            .unwrap();
+        FACTOR_ALLOCS.load(Ordering::Relaxed)
+    };
+    // The first batch makes the factors of both workers, whether or not their
+    // batches overlap in that run.
+    assert_eq!([run(), run(), run()], [2, 0, 0]);
 }

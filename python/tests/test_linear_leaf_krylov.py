@@ -168,8 +168,11 @@ def test_the_fallback_solves_what_the_first_preconditioner_does_not(first, fallb
     agrees(whole, b, x)
     agrees(whole.T, b, y)
     # It starts from zero with all of its iterations: nothing of the first solve is in its result.
-    named = attempt(solver_of(layout, precond=fallback, **options), entries, b)[0]
-    np.testing.assert_array_equal(attempt(rescued, entries, b)[0], named)
+    # The two programs may fuse operations differently, so they agree to rounding.
+    named, own, _ = attempt(solver_of(layout, precond=fallback, **options), entries, b)
+    found, together, _ = attempt(rescued, entries, b)
+    np.testing.assert_allclose(found, named, rtol=0, atol=1e-14 * np.max(np.abs(named)))
+    assert together[0] == own[0] + attempt(alone, entries, b)[1][0]
 
 
 def test_fallback_ilu_is_factored_only_on_a_miss(monkeypatch):
