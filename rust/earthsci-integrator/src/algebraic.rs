@@ -2139,7 +2139,8 @@ impl<B: Refilled + Clone> Clone for Lent<B> {
     fn clone(&self) -> Self {
         Lent {
             of: self.of.clone(),
-            home: self.home.clone(),
+            // A checkpoint copy took nothing from the node.
+            home: None,
         }
     }
 }
@@ -3211,7 +3212,7 @@ impl Evals {
                 (f.values(&r.state_f64(z), p, r.t)?, None)
             };
             let v = Values::filled(self.spare.as_ref(), |v| {
-                v.observeds.clone_from(&vals);
+                v.observeds = vals;
                 Ok::<_, String>(())
             })?;
             (v, g)
@@ -6170,10 +6171,9 @@ fn solve_from<T: Scalar>(
         }
     }
     (o.ok, o.iterations, o.recover) = (ok, it, actions);
-    refill(&mut o.z, z.iter().copied());
-    ev.z = z;
+    ev.z = std::mem::replace(&mut o.z, z);
     if ok {
-        refill_each(&mut o.last_pass, last.iter());
+        std::mem::swap(&mut o.last_pass, &mut last);
         match (&ev.held, m.relax.as_ref(), fz) {
             (Some(held), Some(rx), Some(f)) => {
                 let out = o.last_pass_elements.get_or_insert_default();
@@ -7912,14 +7912,34 @@ mod kept_buffers {
         assert_eq!(spare(), 2);
     }
 
+    #[test]
+    fn resuming_checkpoints_keeps_one_spare_run() {
+        let node = SolveEntries::new(1);
+        for _ in 0..8 {
+            let mut run = Lent::of(Some(&node.runs));
+            refill(&mut run.z, [1.0]);
+            let saved = RelaxSaved::Done(run, RelaxEnd::Stopped);
+            drop(saved.clone());
+            drop(saved);
+            assert_eq!(node.runs.0.lock().unwrap().len(), 1);
+        }
+    }
+
     /// A capacity of 3 for the one unknown, except beyond `p[1]`, where the
     /// evaluation fails.
-    struct Capacity([String; 1]);
+    struct Capacity([String; 1], std::sync::atomic::AtomicUsize);
 
     impl FrozenEval for Capacity {
         fn values(&self, x: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
             (x[0] <= p[1])
-                .then(|| vec![vec![3.0]])
+                .then(|| {
+                    let vals = vec![vec![3.0]];
+                    self.1.store(
+                        vals[0].as_ptr() as usize,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    vals
+                })
                 .ok_or_else(|| "beyond".to_string())
         }
 
@@ -7947,18 +7967,38 @@ mod kept_buffers {
     }
 
     #[test]
+    fn whole_evaluation_keeps_the_observed_buffer() {
+        let f = Capacity(["capacity".into()], Default::default());
+        let r = SolveResidual::<f64> {
+            ops: &[Arc::new(crate::toy::Source)],
+            dofs: &[0],
+            u: SolveState::Values(&[0.0]),
+            t: 0.0,
+            team: None,
+        };
+        let vals = Evals::default().vals(&r, &f, &[1.0], &[1.0, 9.0]).unwrap();
+        assert_eq!(
+            vals[0].as_ptr() as usize,
+            f.1.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[test]
     fn what_a_solve_works_in_returns_to_the_node_however_it_ends() {
         let info = AlgebraicInfo {
             dofs: vec![0],
             names: vec!["z".into()],
             lower: vec![Some(Bound::Const(0.0))],
             upper: vec![Some(Bound::Const(2.0))],
-            frozen: Some(Frozen(Arc::new(Capacity(["capacity".into()])))),
+            frozen: Some(Frozen(Arc::new(Capacity(
+                ["capacity".into()],
+                Default::default(),
+            )))),
             extents: [("z".to_string(), vec![1])].into(),
             ..AlgebraicInfo::concat(&[])
         };
         let method = |maxiter: usize, recover: Value| {
-            let m = serde_json::json!({"relax": {"capacity": {"z": "capacity"}},
+            let m = serde_json::json!({"relax": {"capacity": {"z": "capacity"}, "last_pass": {"out": "capacity"}},
                 "maxiter": maxiter, "recover": recover});
             SolveMethod::from_json(&m, "kept").unwrap()
         };
@@ -8009,6 +8049,18 @@ mod kept_buffers {
             assert_eq!((kept, run()), ([1; 4], first), "{how}");
         };
         check("solved");
+        // The next successful solve hands both completed buffers to the outcome.
+        solve(&method(9, none()), 9.0).unwrap();
+        let buffers = || {
+            let ev = node.evals.0.lock().unwrap();
+            (ev[0].z.as_ptr(), ev[0].last_pass[0].as_ptr())
+        };
+        let before = buffers();
+        solve(&method(9, none()), 9.0).unwrap();
+        {
+            let o = node.outcomes.0.lock().unwrap();
+            assert_eq!(before, (o[0].z.as_ptr(), o[0].last_pass[0].as_ptr()));
+        }
         assert!(!solve(&method(1, none()), 9.0).unwrap().0);
         check("not converged");
         assert!(solve(&method(9, none()), 1.0).is_err());
