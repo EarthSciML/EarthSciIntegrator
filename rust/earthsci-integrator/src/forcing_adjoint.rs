@@ -345,14 +345,15 @@ impl ShardShare {
         })
     }
 
-    /// Adds the array elements' totals to `pbar`, for the parameters `bound`.
+    /// Adds the array elements' totals to `pbar`, except for the parameters
+    /// `bound` by the step, which get no cotangent.
     pub(crate) fn merge_fields(&self, pbar: &mut [f64], bound: &[bool]) {
         crate::planned::field_work::add(
             &crate::planned::field_work::SHARD_ELEMENTS,
             self.fields.len(),
         );
         for (&q, &v) in &self.fields {
-            if bound[q] {
+            if !bound[q] {
                 pbar[q] += v;
             }
         }
