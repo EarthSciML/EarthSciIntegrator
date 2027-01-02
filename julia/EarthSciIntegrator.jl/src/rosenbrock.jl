@@ -374,7 +374,6 @@ function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace, kept = nothing
     fresh(clear = true) = workspace === nothing ? jacobian_storage(ctx.ls, ctx.structure, T, N) :
         workspace_jacobian(ctx.structure, workspace, ctx.ls.pattern, clear)
     held = kept !== nothing && kept.held
-    J = held && workspace === nothing ? kept.J : fresh(!held)
     # D219: within a grouped trial, a Jacobian formed at the same point.
     reuse = _trial_reuse(u)
     # D273: every step of the trial uses the start's Jacobian and the
@@ -383,6 +382,7 @@ function _rosenbrock_linearization(m, ctx, u, p, t, h, workspace, kept = nothing
         out = _trial_linearization(m, ctx, reuse, u, p, t, h, workspace)
         out === nothing || return (out..., true)
     end
+    J = held && workspace === nothing ? kept.J : fresh(!held)
     cached = reuse === nothing ? nothing : _trial_jacobian(reuse, u, t)
     if held
         # Formed by the attempt just rejected.
@@ -473,6 +473,22 @@ function _trial_linearization(m::RosenbrockMethod, ctx::RosenbrockContext, reuse
         ft!(ctx.ops, ft, u, p, t)
     end
     return start.J, ft, F
+end
+
+# Whether the first run of a pair left the factors `F` for the second (D273).
+function _trial_keeps(F)
+    role = get(task_local_storage(), :esi_trial_role, nothing)
+    (role === nothing || role[1] !== :first) && return false
+    cache = get(task_local_storage(), :esi_jac_reuse, nothing)
+    cache === nothing && return false
+    leaf = get(task_local_storage(), :esi_jac_leaf, nothing)
+    leaf === nothing && return false
+    id = first(leaf)
+    kept = get(cache.factors, id, nothing)
+    kept === nothing && return false
+    # _trial_role_step has advanced this leaf's counter past the current step.
+    entry = get(kept, (role[2], get(role[3], id, 0) - 1), nothing)
+    return entry !== nothing && first(entry) === F
 end
 
 _stage_violation(ctx::RosenbrockContext, U) = any(j -> U[j] < 0, ctx.check_stages)
@@ -616,6 +632,12 @@ function rosenbrock_step(
         ψ = nothing, estimate::Bool = adaptive, workspace = nothing, end_value::Bool = true, kept = nothing
     )
     st = rosenbrock_stages(m, ctx, u, p, t, h, k1; tk1, workspace, kept)
+    result = _rosenbrock_result(m, ctx, st, u, p, t, h, adaptive, tol, ψ, estimate, workspace, end_value)
+    _trial_keeps(st.F) || release_factors!(ctx.ls, st.F)
+    return result
+end
+
+function _rosenbrock_result(m, ctx, st, u, p, t, h, adaptive, tol, ψ, estimate, workspace, end_value)
     if st.singular
         return StepResult(u, 2.0, nothing, st.nf, true, false)
     end

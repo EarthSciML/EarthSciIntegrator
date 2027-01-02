@@ -1012,7 +1012,7 @@ function _block_residuals!(g, du, blocks, sel, perm, dofs)
 end
 
 """The entries of [`residual_jacobian`](@ref) in the rows of the blocks `sel`, evaluated at their cells only (D256)."""
-function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, dofs, u, z, p, t)
+function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, dofs, u, z, p, t; any_order = false)
     op = only(ops)::PlannedOperator
     J = EntryJacobian(Dict{Int, Int}(), Dict{Tuple{Int, Int}, Float64}())
     entries = lock(bc.lock) do
@@ -1027,6 +1027,7 @@ function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, 
             ]
         end
     end
+    any_order && sizehint!(J.A, sum(length, entries; init = 0))
     with_z(u, dofs, z) do x
         _evaluate_blocks(bc, op, 2, sel, x, p, t) do du
             for e in entries, (s, r, c) in e
@@ -1485,11 +1486,20 @@ _scaled_residual(g::Vector{Float64}, d::Vector{Float64}) = g .* d
 _trial_iterate(len, z, s, on, grp, l, h) =
     Float64[on[grp[i]] ? _mid(l[i], z[i] + len(i) * s[i], h[i]) : z[i] for i in eachindex(z)]
 # Whether each row of R is the identity's: `mid` takes a bound (§15.3).
-_bound_held(z, g, l, h) = BitVector([z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i] for i in eachindex(z)])
-_bound_held_changed(held, z, g, l, h) =
-    any(i -> held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]), eachindex(z))
+_takes_bound(z, g, l, h, i) = z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]
+_bound_held(z, g, l, h) = _bits_of(i -> _takes_bound(z, g, l, h, i), length(z))
+# Whether `_bound_held` would differ from `held`; it makes no list of its own.
+_bound_held_changed(held, z, g, l, h) = any(i -> held[i] != _takes_bound(z, g, l, h, i), eachindex(z))
 # Whether an outward rate holds each component at its bound (§15.4).
-_rate_held(z, g, l, h) = BitVector([(z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0) for i in eachindex(z)])
+_rate_held(z, g, l, h) = _bits_of(i -> (z[i] <= l[i] && g[i] <= 0) || (z[i] >= h[i] && g[i] >= 0), length(z))
+# `BitVector` of a list or a generator makes an array of `Bool`s on the way.
+function _bits_of(test::F, n) where {F}
+    bits = BitVector(undef, n)
+    for i in 1:n
+        bits[i] = test(i)
+    end
+    return bits
+end
 
 
 """The model state `u` with the unknowns `dofs` set to `z`."""
@@ -1670,6 +1680,9 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     # newton.chord (D220): the last formed Jacobian (scaled), and whether
     # this iteration forms a new one.
     chord = m.chord !== :off && m.kind === :newton
+    # A direct solve places each entry by its position; a Krylov step sums
+    # them in the table's order, which its size changes.
+    any_order = m.gmres === nothing && !m.inexact
     kept = nothing
     fresh = true
     # D256: a block can stop independently only when its residual reads
@@ -1733,7 +1746,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
             if any(need)
                 _profile_solve_count(:jacobians)
                 formed = bc === nothing ? residual_jacobian(ops, dofs, u, z, p, t) :
-                    block_residual_jacobian(bc, info.blocks, findall(need), ops, dofs, u, z, p, t)
+                    block_residual_jacobian(bc, info.blocks, findall(need), ops, dofs, u, z, p, t; any_order)
                 bc === nothing && filter!(e -> need[grp[e[1][1]]], formed)
                 chord && chord_node !== nothing && keep_chords!(chord_node, grp, need, formed)
                 for (rc, v) in formed
@@ -1972,7 +1985,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
                 nb = gmax(r)
                 moved = falses(ng)
                 for i in eachindex(z)
-                    held[i] != (z[i] + g[i] <= l[i] || z[i] + g[i] >= h[i]) && (moved[grp[i]] = true)
+                    held[i] != _takes_bound(z, g, l, h, i) && (moved[grp[i]] = true)
                 end
                 for b in 1:ng
                     fresh_b[b] = chord && on[b] && (α[b] != 1.0 || nb[b] > CHORD_RATE * nb_prev[b] || moved[b])

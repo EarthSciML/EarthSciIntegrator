@@ -471,6 +471,7 @@ fn public_leaf_steps_expose_owned_parameter_vectors() {
         stops: &[],
         no_reuse: &[],
         replay: None,
+        replay_shards: None,
         record_stages: true,
         tight_newton: false,
         macro_step: 0,

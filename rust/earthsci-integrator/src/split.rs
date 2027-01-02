@@ -732,6 +732,7 @@ impl<T: Scalar> SplitSpec<T> {
                         stops: &[],
                         no_reuse: &[],
                         replay: None,
+                        replay_shards: None,
                         record_stages: false,
                         tight_newton: cx.tight_newton,
                         macro_step: cx.macro_step,
