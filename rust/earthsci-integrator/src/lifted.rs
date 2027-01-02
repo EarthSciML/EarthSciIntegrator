@@ -1594,8 +1594,11 @@ impl<T: Scalar> LiftedSpec<T> {
     }
 
     fn states<'a>(&'a self, outputs: &'a [(f64, Vec<f64>)]) -> States<'a> {
-        let names = self.spec.problem.extents.keys();
-        let blocks = names.filter_map(|v| Some((v.as_str(), self.field(v)?.0)));
+        let cells = self.cells();
+        let blocks = self.spec.problem.extents.iter().map(|(v, (start, own))| {
+            let n = own.iter().product::<usize>();
+            (v.as_str(), start * cells..(start + n) * cells)
+        });
         States::of_blocks(blocks, outputs)
     }
 
