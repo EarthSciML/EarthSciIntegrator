@@ -20,7 +20,7 @@ def plain_ilu0(matrix, entries=None):
     a = np.array(matrix, float)
     size = len(a)
     if entries is None:
-        entries = (a != 0) | np.eye(size, dtype=bool)
+        entries = _stored(a)
     for i in range(size):
         for k in range(i):
             if entries[i, k]:
@@ -39,15 +39,32 @@ def plain_ilu0_solve(factors, b, *, transposed=False):
     return np.linalg.solve(second, np.linalg.solve(first, b))
 
 
+def plain_total(terms):
+    """Return the sum as a balanced tree: each term of even number is added to the one after it,
+    a last one without a partner is kept, and the sums are added in the same way."""
+    terms = list(terms)
+    while len(terms) > 1:
+        paired = [terms[i] + terms[i + 1] for i in range(0, len(terms) - 1, 2)]
+        terms = paired + terms[2 * len(paired) :]
+    return terms[0] if terms else 0.0
+
+
 def _dot(x, y):
-    total = 0.0
-    for a, b in zip(x, y, strict=True):
-        total += a * b
-    return total
+    return plain_total(a * b for a, b in zip(x, y, strict=True))
 
 
-def _product(matrix, x):
-    return np.array([_dot(row, x) for row in matrix])
+def plain_product(matrix, x, entries=None):
+    """Return the matrix times `x`, each row the sum of the terms that the storage holds.
+
+    `entries` is as in `plain_ilu0`.
+    """
+    if entries is None:
+        entries = _stored(matrix)
+    return np.array([_dot(row[own], x[own]) for row, own in zip(matrix, entries, strict=True)])
+
+
+def _stored(matrix):
+    return (matrix != 0) | np.eye(len(matrix), dtype=bool)
 
 
 def plain_gmres(
@@ -63,7 +80,7 @@ def plain_gmres(
     restart = min(restart or size, maxiter)
     x, total = np.zeros(size), 0
     while True:
-        r = b - _product(matrix, x)
+        r = b - plain_product(matrix, x)
         norm = np.sqrt(_dot(r, r))
         if norm <= tolerance:
             return PlainSolution(x, total, True)
@@ -71,7 +88,7 @@ def plain_gmres(
             return PlainSolution(x, total, False)
         basis, columns, turns, g = [r / norm], [], [], [norm]
         while True:
-            w = _product(matrix, precondition(basis[-1]))
+            w = plain_product(matrix, precondition(basis[-1]))
             h = []
             for v in basis:
                 h.append(_dot(w, v))
@@ -94,11 +111,15 @@ def plain_gmres(
         upper = np.zeros((count, count))
         for j, column in enumerate(columns):
             upper[: j + 1, j] = column
+        right, correction = np.array(g[:count]), np.zeros(size)
         y = np.zeros(count)
         for i in reversed(range(count)):
             if upper[i, i] != 0:
-                y[i] = (g[i] - _dot(upper[i, i + 1 :], y[i + 1 :])) / upper[i, i]
-        x = x + precondition(_product(np.array(basis).T, y))
+                y[i] = right[i] / upper[i, i]
+            right = right - y[i] * upper[:, i]
+        for weight, v in zip(y, basis, strict=True):
+            correction = correction + weight * v
+        x = x + precondition(correction)
         if by_residual and radius == 0:
             return PlainSolution(x, total, False)
         if ended and not by_residual:
