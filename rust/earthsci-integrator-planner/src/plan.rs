@@ -3641,11 +3641,6 @@ fn solve_invariants(
             &solved.scaled,
             &params,
         );
-        // D269: inside a grouped subcycle, only observeds read at their own
-        // group's elements.
-        let group = solved.groups.iter().flatten().cloned().collect();
-        let candidates =
-            crate::invariant::local_to_groups(&planned.model, name, &candidates, &group)?;
         let mut docs: Vec<(&str, &mut Vec<u8>)> = vec![(d.rhs_kind, &mut d.rhs)];
         for (kind, bytes) in d.extra.iter_mut() {
             docs.push((kind, bytes));

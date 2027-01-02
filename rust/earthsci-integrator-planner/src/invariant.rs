@@ -12,7 +12,7 @@
 //! that from the definitions alone, and moves definitions whole, as the
 //! pass of kept observeds does (§6.12), whose helpers it uses.
 
-use crate::kept::{definitions, frontier};
+use crate::kept::{definitions, equation_values, frontier, wire_defined};
 use crate::model::{defined_observed, differentiated, ModelInfo};
 use crate::operator_refs::for_each_read_string;
 use serde_json::Value;
@@ -128,7 +128,21 @@ pub fn solved_operators(schedule: &Value) -> BTreeMap<String, Solved> {
 /// frozen_m` reading a column that holds a group set at an index that is
 /// not the row's own index on that set (shifted, fixed or contracted, or a
 /// set the row lacks) leaves out the `m`-th candidate. A definition read
-/// through another observed's shows in the reader's row as well.
+/// through another observed's shows in the reader's row as well. Each
+/// candidate is judged by its own row, so leaving one out changes the
+/// answer for no other.
+///
+/// With no group sets every candidate passes.
+///
+/// ```
+/// use earthsci_integrator_planner::{invariant::local_to_groups, model::ModelInfo};
+/// use std::collections::BTreeSet;
+///
+/// fn ungrouped(info: &ModelInfo) {
+///     let names = BTreeSet::from(["Box.q".to_string()]);
+///     assert_eq!(local_to_groups(info, "eq", &names, &BTreeSet::new()).unwrap(), names);
+/// }
+/// ```
 pub fn local_to_groups(
     info: &ModelInfo,
     op: &str,
@@ -139,6 +153,8 @@ pub fn local_to_groups(
         return Ok(candidates.clone());
     }
     let names: Vec<&String> = candidates.iter().collect();
+    #[cfg(test)]
+    tests::ASKED.with(|asked| asked.borrow_mut().extend(candidates.iter().cloned()));
     let doc = invariant_document(info, op, candidates);
     let entries = crate::astdiff::document_structure(doc)?;
     let mut out = candidates.clone();
@@ -260,8 +276,11 @@ fn invariant_document(info: &ModelInfo, op: &str, names: &BTreeSet<String>) -> V
 pub type InvariantOutcome = (Vec<String>, Vec<u8>);
 
 /// The pass for the operator `op` (§6.13), on its documents `docs` (kind,
-/// bytes): finds the frontier of the candidates `candidates` in each
-/// reader, and when the union is not empty rewrites the readers to read it
+/// bytes), `groups` being its solves' group sets: of the candidates
+/// `candidates`, those a reader defines are tested against the group sets
+/// (the rest of the model is never asked about, so the work does not grow
+/// with what the solve does not read). It finds the frontier of those that
+/// pass in each reader, and when the union is not empty rewrites the readers to read it
 /// from the invariant document and returns it with that document's bytes.
 /// `None` when nothing is read from it.
 pub fn apply(
@@ -275,12 +294,31 @@ pub fn apply(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut parsed: Vec<(usize, Value, BTreeSet<String>)> = Vec::new();
+    let mut readers: Vec<(usize, Value)> = Vec::new();
     for (i, (kind, bytes)) in docs.iter().enumerate() {
-        if !READERS.contains(kind) {
-            continue;
+        if READERS.contains(kind) {
+            readers.push((i, serde_json::from_slice(bytes).map_err(|e| e.to_string())?));
         }
-        let doc: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    }
+    // Not the frontiers alone: when one of them fails the test, its
+    // definition stays in the reader, and what that reads joins the frontier.
+    let group: BTreeSet<_> = groups.iter().flatten().cloned().collect();
+    let local;
+    let candidates = if group.is_empty() {
+        candidates
+    } else {
+        let defined = readers
+            .iter()
+            .flat_map(|(_, doc)| equation_values(doc))
+            .filter_map(|eq| wire_defined(&eq["lhs"]))
+            .filter_map(|name| candidates.get(name))
+            .cloned()
+            .collect();
+        local = local_to_groups(info, op, &defined, &group)?;
+        &local
+    };
+    let mut parsed: Vec<(usize, Value, BTreeSet<String>)> = Vec::new();
+    for (i, doc) in readers {
         let f = frontier(info, &doc, candidates);
         if !f.is_empty() {
             parsed.push((i, doc, f));
@@ -330,4 +368,96 @@ pub fn apply(
         used.into_iter().collect(),
         crate::derived::to_bytes(&doc),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::astdiff::AstDiffBands;
+    use crate::plan::{plan_in_memory, Options};
+    use serde_json::{json, Value};
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        /// The observeds whose structure the pass asked for on this thread.
+        pub(super) static ASKED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    }
+
+    /// A solve in a grouped subcycle beside a component with many observeds
+    /// that the solve neither changes nor reads: the pass asks for the
+    /// structure of those alone that the residual document defines. It
+    /// reads `q` and `s`, which fail the test: `q` reads another cell
+    /// through `r`, and `s` reads one itself. What those two read, `p` and
+    /// `r`, is asked for too, and `p` passes. Nothing is held, because a
+    /// residual that reads another cell has no program at cells.
+    #[test]
+    fn only_observeds_of_the_solve_s_documents_are_tested() {
+        let faq = |e: Value| json!({"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "k"}}, "expr": e});
+        let ix = |x: &str| json!({"op": "index", "args": [x, "i"]});
+        let first = json!({"op": "index", "args": ["x", 1]});
+        let d = |x: &str| faq(json!({"op": "D", "args": [ix(x)], "wrt": "t"}));
+        let array = json!({"type": "unknown", "shape": ["k"]});
+        let box_ = json!({
+            "variables": {
+                "x": {"type": "unknown", "shape": ["k"], "default": 0.5},
+                "z": {"type": "unknown", "shape": ["k"], "default": 0.5},
+                "p": array, "q": array, "r": array, "s": array
+            },
+            "equations": [
+                {"lhs": d("x"), "rhs": faq(json!({"op": "*", "args": [-0.5, ix("x")]}))},
+                {"lhs": "p", "rhs": faq(json!({"op": "exp", "args": [ix("x")]}))},
+                {"lhs": "r", "rhs": faq(json!({"op": "*", "args": [first, ix("x")]}))},
+                {"lhs": "q", "rhs": faq(json!({"op": "+", "args": [1.0, ix("r")]}))},
+                {"lhs": "s", "rhs": faq(json!({"op": "*", "args": [first, ix("p")]}))},
+                {"lhs": faq(json!({"op": "-", "args": [{"op": "*", "args": [ix("q"), ix("z")]}, ix("s")]})), "rhs": 0.0}
+            ]
+        });
+        let unread = 50;
+        let mut air = json!({
+            "variables": {"a": {"type": "unknown", "shape": ["k"], "default": 1.0}},
+            "equations": [{"lhs": d("a"), "rhs": faq(json!({"op": "*", "args": [-0.5, ix("a")]}))}]
+        });
+        for m in 0..unread {
+            air["variables"][format!("o{m}")] = array.clone();
+            let eq = json!({"lhs": format!("o{m}"), "rhs": faq(json!({"op": "exp", "args": [ix("a")]}))});
+            air["equations"].as_array_mut().unwrap().push(eq);
+        }
+        let model = json!({
+            "esm": "2.1.0", "metadata": {"name": "beside"},
+            "index_sets": {"k": {"kind": "interval", "size": 3}},
+            "models": {"Box": box_, "Air": air},
+            "solver": {"time_span": {"start": 0, "end": 1}}
+        });
+        let config = json!({
+            "esm_integrator": "0.1.0", "model": "beside.esm",
+            "operators": {"eq": {"select": {"variables": ["Box.z"]}}},
+            "step": {"dt": 0.25},
+            "schedule": {"sequence": [
+                {"leaf": "default_pointwise", "alg": "ForwardEuler", "dt": "step"},
+                {"subcycle": {"solve": "eq", "unknowns": ["Box.z"], "method": {"newton": {}}},
+                 "group": ["k"], "limits": [{"max": 0.25}]}
+            ]}
+        });
+        ASKED.with(|asked| asked.borrow_mut().clear());
+        let planned = plan_in_memory(
+            "beside.run.json",
+            config.to_string().as_bytes(),
+            model.to_string().as_bytes(),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .unwrap();
+        let asked: Vec<String> = ASKED.with(|asked| asked.borrow().iter().cloned().collect());
+        assert_eq!(asked, ["Box.p", "Box.q", "Box.r", "Box.s"]);
+        let passed = super::local_to_groups(
+            &planned.model,
+            "eq",
+            &asked.into_iter().collect(),
+            &BTreeSet::from(["k".to_string()]),
+        );
+        assert_eq!(passed.unwrap(), BTreeSet::from(["Box.p".to_string()]));
+        assert!(planned.plan_json()["operators"]["eq"]
+            .get("invariant")
+            .is_none());
+    }
 }

@@ -244,6 +244,54 @@ using Test
         @test k === nothing && run.outputs == baseline.outputs
     end
 
+    # `s` reads another cell itself beside `p`, which reads its own; `q` reads
+    # another cell through `r`. Only `p` passes the test, and nothing is held,
+    # because a residual that reads another cell has no program at cells. Of a
+    # model with many more observeds only those the residual document defines
+    # are asked about.
+    @testset "a definition reading another cell through a second is not invariant in a group" begin
+        below = deepcopy(model)
+        box = below["models"]["Box"]
+        array = Dict("type" => "unknown", "shape" => ["k"])
+        for name in ("p", "r")
+            box["variables"][name] = array
+        end
+        first_x = op("index", "x", 1)
+        box["equations"][2]["rhs"] = faq(op("+", "c", ix("r")))
+        box["equations"][3]["rhs"] = faq(op("*", first_x, ix("p")))
+        push!(box["equations"], Dict("lhs" => "p", "rhs" => faq(op("*", "c", ix("x")))))
+        push!(box["equations"], Dict("lhs" => "r", "rhs" => faq(op("*", first_x, ix("x")))))
+        method = Dict("newton" => Dict(), "converged" => Dict("residual" => 1.0e-13), "maxiter" => 50)
+        (k, run, _), (_, baseline, _) = both(config(method), below)
+        @test k == ["Box.q", "Box.s"] && run.outputs == baseline.outputs
+        cfg = config(method)
+        seq = cfg["schedule"]["sequence"]
+        seq[2] = Dict("subcycle" => seq[2], "group" => ["k"], "limits" => [Dict("max" => 0.25)])
+        (k, run, _), (_, baseline, _) = both(cfg, below)
+        @test k === nothing && run.outputs == baseline.outputs
+        below["models"]["Air"] = Dict(
+            "variables" => Dict("a" => Dict("type" => "unknown", "shape" => ["k"], "default" => 1.0), ("o$(i)" => array for i in 1:50)...),
+            "equations" => Any[
+                Dict("lhs" => faq(Dict("op" => "D", "args" => Any[ix("a")], "wrt" => "t")), "rhs" => faq(op("*", -0.5, ix("a")))),
+                (Dict("lhs" => "o$(i)", "rhs" => faq(op("exp", ix("a")))) for i in 1:50)...,
+            ]
+        )
+        mktempdir() do dir
+            write(joinpath(dir, "model.esm"), JSON.json(below))
+            write(joinpath(dir, "case.run.json"), JSON.json(cfg))
+            logs, _ = Test.collect_test_logs(; min_level = Test.Logging.Debug) do
+                MP.plan(joinpath(dir, "case.run.json"))
+            end
+            asked = only(
+                log.kwargs[:names] for log in logs if
+                    log.message == "Checking solve-invariant observeds for group locality" && log.kwargs[:op] == "eq"
+            )
+            @test asked == ["Box.p", "Box.q", "Box.r", "Box.s"]
+            m = MP.plan_context(MP.read_inputs(joinpath(dir, "case.run.json")), MP.DiffBackend()).model
+            @test MP.invariant_local_to_groups(m, "eq", Set(asked), Set(["k"])) == Set(["Box.p"])
+        end
+    end
+
     @testset "toy_subcycle_groups with invariant observeds (D269)" begin
         cell(e) = Dict("op" => "faq", "output_idx" => ["i"], "args" => Any[], "ranges" => Dict("i" => Dict("from" => "cell")), "expr" => e)
         toy = JSON.parsefile(joinpath(CONF, "toys", "subcycle_groups.esm"))

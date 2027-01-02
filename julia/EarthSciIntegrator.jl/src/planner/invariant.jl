@@ -100,11 +100,14 @@ end
 The candidates of `candidates` whose definitions read no state at another
 element along a set of `group` (§6.13, D269), from the structure of the
 invariant document of all of them (§5.2.2): a row `FrozenEval.frozen_m`
-that reads a column at another element leaves out the `m`-th candidate.
+that reads a column at another element leaves out the `m`-th candidate. Each
+candidate is judged by its own row, so leaving one out changes the answer for
+no other.
 """
 function invariant_local_to_groups(m::PlanModel, op, candidates::Set{String}, group::Set{String})
     (isempty(group) || isempty(candidates)) && return candidates
     names = sort!(collect(candidates))
+    @debug "Checking solve-invariant observeds for group locality" op names
     bands, _ = document_structure(observed_document(m, op, names), "the invariant document of $op")
     out = copy(candidates)
     prefix = "$(FROZEN_COMPONENT).frozen_"
@@ -164,6 +167,16 @@ function invariant_observeds(m::PlanModel, unknowns::Set{String}, scaled::Set{St
 end
 
 """
+The candidates of `candidates` that one of the documents `readers` defines:
+those whose structure the pass asks for (§6.13), so that the work does not grow
+with what the solve does not read. Not the frontiers alone: when an observed of
+one fails the test, its definition stays in the reader, and what that reads
+joins the frontier.
+"""
+invariant_defined(readers, candidates::Set{String}) =
+    Set{String}(o for doc in readers for o in keys(kept_definitions(doc, candidates)))
+
+"""
     solve_invariants!(b, ctx, derived, schedule)
 
 §6.13 (D251): rewrites each solved algebraic operator's residual and frozen
@@ -180,19 +193,19 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
         op = get(ctx.ops, o, nothing)
         (op === nothing || !is_algebraic(op) || !haskey(b.ops, o)) && continue
         candidates = invariant_observeds(m, Set{String}(op.writes), scaled, params)
-        # D269: inside a grouped subcycle, only observeds read at their own
-        # group's elements.
-        group = Set{String}(s for sets in groups for s in sets)
-        candidates = invariant_local_to_groups(m, o, candidates, group)
         isempty(candidates) && continue
         docs = Any[("derived/$o.residual.esm", () -> b.ops[o].rhs, d -> (b.ops[o].rhs = d))]
         if haskey(b.frozen, o)
             i = findfirst(x -> x[1] == "frozen_residual", b.frozen[o])
             i === nothing || push!(docs, ("derived/$o.frozen_residual.esm", () -> b.frozen[o][i][2], d -> (b.frozen[o][i] = ("frozen_residual", d))))
         end
+        readers = Any[(path, JSON.parse(get_doc().bytes), set_doc) for (path, get_doc, set_doc) in docs]
+        # D269: inside a grouped subcycle, only observeds read at their own
+        # group's elements.
+        group = Set{String}(s for sets in groups for s in sets)
+        candidates = invariant_local_to_groups(m, o, invariant_defined((r[2] for r in readers), candidates), group)
         parsed = Any[]
-        for (path, get_doc, set_doc) in docs
-            doc = JSON.parse(get_doc().bytes)
+        for (path, doc, set_doc) in readers
             f = kept_frontier(m, doc, candidates)
             isempty(f) || push!(parsed, (path, doc, f, set_doc))
         end
@@ -210,16 +223,16 @@ function solve_invariants!(b::DiffBackend, ctx, derived::AbstractDict, schedule,
         # D269: each reader declares its frontier observeds as states with
         # the zero right-hand side, set at every evaluation, as handed values
         # are (§6.14).
-        readers = map(filter(p -> !isempty(p[3]), parsed)) do (path, doc, f, set_doc)
+        rewritten = map(filter(p -> !isempty(p[3]), parsed)) do (path, doc, f, set_doc)
             handed_rewrite!(m, doc, f)
             (path, DerivedDocument(doc), set_doc)
         end
         d = observed_document(m, o, names)
         all(
             sets -> supports_cells(d, ctx.time, sets) &&
-                all(r -> supports_cells(r[2], ctx.time, sets), readers), groups
+                all(r -> supports_cells(r[2], ctx.time, sets), rewritten), groups
         ) || continue
-        for (path, reader, set_doc) in readers
+        for (path, reader, set_doc) in rewritten
             set_doc(reader)
             derived[path]["sha256"] = bytes2hex(sha256(Vector{UInt8}(reader.bytes)))
         end
