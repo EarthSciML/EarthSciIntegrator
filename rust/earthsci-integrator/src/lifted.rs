@@ -28,7 +28,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// One lift axis and its extent.
@@ -323,9 +322,6 @@ struct CellsAtState<T: Scalar> {
     shared: Vec<Shared>,
     /// Whether the cell's parameter vector holds arrays.
     arrays: bool,
-    /// The number of cells whose values are evaluated together
-    /// ([`LiftedSpec::set_chunk`]).
-    chunk: AtomicUsize,
     /// The first cell that a shared call failed for and that has values alone.
     /// A node may take a failed evaluation back, by a shorter step; the piece
     /// of the host ends with this one.
@@ -464,7 +460,6 @@ impl<T: Scalar> CellsAtState<T> {
             given_p: &given_p,
             own_p: &own_p,
             arrays: self.arrays,
-            chunk: self.chunk.load(Ordering::Relaxed),
         };
         calls
             .evaluate(&*step.outputs, cells, t, &mut taken.collect::<Vec<_>>())
@@ -481,13 +476,34 @@ impl<T: Scalar> CellsAtState<T> {
     }
 }
 
+/// The most columns that one call evaluates for the host (spec/partitioning.md
+/// §3.6); a lift of fewer has them all in one. In the coupled CONUS case (651
+/// columns of 40 levels) the calls take the same number of instructions from
+/// 16 columns to 128, and 128 take 1.4 GB more: 16 is the smallest of them, and
+/// its 640 values of a field fit in one block of EarthSciAST's fused kernels
+/// (1024). It is no option: the cells that a run takes through the schedule
+/// together ([`LiftedSpec::set_chunk`]) do not change it.
+const HOST_COLUMNS: usize = 16;
+
+#[cfg(feature = "field-work-test")]
+thread_local! {
+    static TEST_HOST_COLUMNS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Another number of columns than [`HOST_COLUMNS`] on this thread: how the
+/// tests compare shared calls with one column alone.
+#[cfg(feature = "field-work-test")]
+#[doc(hidden)]
+pub fn test_host_columns(columns: Option<usize>) {
+    TEST_HOST_COLUMNS.with(|c| c.set(columns));
+}
+
 /// The calls that evaluate a document in every cell.
 struct Calls<'a> {
     given_u: &'a [Given<'a>],
     given_p: &'a [Given<'a>],
     own_p: &'a [Range<usize>],
     arrays: bool,
-    chunk: usize,
 }
 
 impl Calls<'_> {
@@ -500,8 +516,12 @@ impl Calls<'_> {
         t: f64,
         to: &mut [Taken<'_>],
     ) -> Result<(), (usize, PointFault)> {
-        for (k, some) in cells.chunks(self.chunk).enumerate() {
-            let first = k * self.chunk;
+        let most = HOST_COLUMNS;
+        #[cfg(feature = "field-work-test")]
+        let most = TEST_HOST_COLUMNS.with(|c| c.get()).unwrap_or(most);
+        let capacity = most.min(cells.len());
+        for (k, some) in cells.chunks(most).enumerate() {
+            let first = k * most;
             let columns = Columns {
                 of: cells.len(),
                 first,
@@ -516,7 +536,7 @@ impl Calls<'_> {
                 given_p: self.given_p,
                 own_p: self.own_p,
                 arrays: self.arrays,
-                capacity: self.chunk,
+                capacity,
             };
             let done = document.values_at(&columns, t, to);
             done.map_err(|e| (first + e.place, e))?;
@@ -1124,7 +1144,6 @@ fn join<T: Scalar>(
                 documents,
                 shared: shared.clone(),
                 arrays: crate::schedule::has_array_parameters(names),
-                chunk: AtomicUsize::new(DEFAULT_CHUNK),
                 disagreed: Mutex::default(),
                 own: RwLock::default(),
                 lending: Mutex::new(()),
@@ -1896,10 +1915,6 @@ impl<T: Scalar> LiftedSpec<T> {
     /// solves and grouped subcycles.
     pub fn set_chunk(&mut self, cells: usize) {
         self.chunk = cells.max(1);
-        let host = self.host.as_ref().and_then(|h| h.cells.as_ref());
-        if let Some(at_state) = host {
-            at_state.chunk.store(self.chunk, Ordering::Relaxed);
-        }
     }
 
     /// The number of cells of the lift.
@@ -2375,7 +2390,6 @@ impl<T: Scalar> LiftedSpec<T> {
             given_p: &[],
             own_p: own,
             arrays: crate::schedule::has_array_parameters(&self.spec.problem.param_names),
-            chunk: self.chunk,
         };
         calls
             .evaluate(&*feed.eval, now, t, &mut taken.collect::<Vec<_>>())
@@ -2637,7 +2651,6 @@ mod tests {
             invariant: HashMap::new(),
             shared: vec![],
             arrays: false,
-            chunk: AtomicUsize::new(2),
             disagreed: Mutex::default(),
             own: RwLock::default(),
             lending: Mutex::new(()),

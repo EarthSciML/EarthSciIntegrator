@@ -115,6 +115,16 @@ A lane that has ended, or whose blocks have stopped, is masked: it takes a place
 
 In Rust the direct driver is the default. It leaves masked lanes out of its calls, because on a processor a lane that is not read costs as much as one that is; `RunSpec::set_node_rounds` (`run_plan --node-rounds`) also gives the calls with the masked lanes (`masked`), every group alone (`off`) and lock-step batches of nodes (`rerun`). None changes a result. The programs of the call sizes it uses are built once per process, the first time each size is called.
 
+### 3.6 Columns of a lift as lanes of the host's reads
+
+A lift beside a host (spec/plan.md §7.8) evaluates documents of the lifted component in every column for the host: the values the host takes between two pieces, and those of the steps that follow its state. A runtime may evaluate several whole columns in one call, each a lane with its own state, its own values of the parameters that may differ between columns, and what the host gives it. Rules 1 to 5 of §3.1 hold: each column has the value it has when evaluated alone, bit for bit, whatever the number of columns in a call and whichever columns share one.
+
+The number is fixed for a run and never follows from the data. In Rust a call takes 16 columns, or all of them where the lift has fewer; the last call of a field repeats its first column in the spare lanes, and their results are not read. So a document has one program of one size. The number is no option. It is not the number of cells that a run takes through the schedule together (`LiftedSpec::set_chunk`), which stays 1 unless set, and not one of the sizes of the calls of §3.5: those serve groups whose number changes in a run, while the columns of a field are always all evaluated.
+
+Two kinds of document have no such program: one that reads values of another evaluation (a kept value that depends on what the columns differ in, a held value, a value handed on between nodes, a value that follows the state of the other side), and one with a rule for which EarthSciAST's lanes cannot hold what differs. Such a document shares a call that takes whole columns where it has that one, each column's inputs then being formed before the call, and is otherwise evaluated one column after another. None of this changes a result.
+
+The runtime says for each document which it is: the pass summary lists it in `host_reads` with the `columns` of its calls or the `reason` why no program holds the inputs of several columns (spec/operator-interface.md §8.1), and so does its row of the run profile (spec/profile.md §3.5). A lift of one column has no entry.
+
 ## 4. Executors (D99)
 
 An executor runs one unit of work: under `cell`, the lane pool of one shard over the invocation; under `shard`, the integration of one shard; under `global`, the evaluation of one shard's or tile's part of one stage, Jacobian or factorization. It is **stateless** (architecture §7.3):
