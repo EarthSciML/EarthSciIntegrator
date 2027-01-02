@@ -27,7 +27,7 @@ use std::path::Path;
 
 /// The most calls of a step after the first, for each of [`Substeps`], with one
 /// column at a time and with all of them together.
-const STILL_MADE: [[usize; 2]; 3] = [[3340, 3233], [7876, 7772], [21636, 21485]];
+const STILL_MADE: [[usize; 2]; 3] = [[3329, 3233], [7866, 7772], [21623, 21485]];
 
 /// How the levels' substeps are made.
 #[derive(Clone, Copy, PartialEq)]
