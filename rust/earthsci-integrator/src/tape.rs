@@ -4,6 +4,7 @@ use crate::{Error, Scalar};
 use earthsci_integrator_solvers::controller::ControllerState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -21,6 +22,226 @@ pub enum Retcode {
     DomainViolation,
 }
 
+/// A node of the schedule: its id (spec/plan.md §3), and its number among the
+/// schedule's nodes, by which a run counts the node's invocations. Two are
+/// equal when their ids are.
+#[derive(Debug, Clone)]
+pub struct NodeId {
+    name: Arc<str>,
+    number: usize,
+}
+
+impl NodeId {
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn numbered(&self, number: usize) -> NodeId {
+        NodeId {
+            name: Arc::clone(&self.name),
+            number,
+        }
+    }
+}
+
+impl<S: Into<Arc<str>>> From<S> for NodeId {
+    /// The id alone: the schedule numbers its nodes when it is built.
+    fn from(name: S) -> NodeId {
+        NodeId {
+            name: name.into(),
+            number: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for NodeId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl PartialEq for NodeId {
+    fn eq(&self, other: &NodeId) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for NodeId {}
+
+impl PartialEq<str> for NodeId {
+    fn eq(&self, other: &str) -> bool {
+        *self.name == *other
+    }
+}
+
+impl std::hash::Hash for NodeId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
+/// What one record of the tape is of (spec/tape.md §1): an invocation of a
+/// node in a macro step, or the macro step itself. Its text, the path, is
+/// written where a tape or an error is. Two are equal when their texts are.
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    macro_index: usize,
+    /// The node, and how often the macro step has invoked it before.
+    of: Option<(NodeId, usize)>,
+}
+
+impl Invocation {
+    /// Macro step `macro_index` itself.
+    pub fn macro_step(macro_index: usize) -> Invocation {
+        Invocation {
+            macro_index,
+            of: None,
+        }
+    }
+
+    /// The invocation of `node` in macro step `macro_index` that follows
+    /// `occurrence` others there.
+    pub fn of_node(macro_index: usize, node: &NodeId, occurrence: usize) -> Invocation {
+        Invocation {
+            macro_index,
+            of: Some((node.clone(), occurrence)),
+        }
+    }
+
+    pub fn macro_index(&self) -> usize {
+        self.macro_index
+    }
+
+    /// The node invoked; `None` for a macro step.
+    pub fn node(&self) -> Option<&NodeId> {
+        self.of.as_ref().map(|(node, _)| node)
+    }
+
+    /// The same invocation where its macro step invoked its node as often as
+    /// `before` says before those this one counts.
+    pub(crate) fn after(&mut self, before: &Occurrences) {
+        if let Some((node, occurrence)) = &mut self.of {
+            *occurrence += before.of(node);
+        }
+    }
+}
+
+impl Invocation {
+    /// What its text says, as it is read back.
+    fn read(&self) -> (usize, Option<(&str, usize)>) {
+        let of = self.of.as_ref().map(|(node, occurrence)| match occurrence {
+            0 => counted(node),
+            _ => (node.as_str(), *occurrence),
+        });
+        (self.macro_index, of)
+    }
+}
+
+impl PartialEq for Invocation {
+    fn eq(&self, other: &Invocation) -> bool {
+        self.read() == other.read()
+    }
+}
+
+impl Eq for Invocation {}
+
+impl std::hash::Hash for Invocation {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.read().hash(state);
+    }
+}
+
+impl fmt::Display for Invocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.macro_index)?;
+        match &self.of {
+            None => Ok(()),
+            Some((node, 0)) => write!(f, "/{node}"),
+            Some((node, occurrence)) => write!(f, "/{node}#{occurrence}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Invocation {
+    type Err = String;
+
+    fn from_str(path: &str) -> Result<Invocation, String> {
+        let (k, node) = match path.split_once('/') {
+            Some((k, node)) => (k, Some(node)),
+            None => (path, None),
+        };
+        let macro_index = (k.parse::<usize>().ok())
+            .filter(|i| i.to_string() == k)
+            .ok_or_else(|| format!("{path:?} is not an invocation path (spec/tape.md §1)"))?;
+        let of = node.map(|node| {
+            let (node, occurrence) = counted(node);
+            (node.into(), occurrence)
+        });
+        Ok(Invocation { macro_index, of })
+    }
+}
+
+/// `text`, which follows the macro step of a path, as a node and its
+/// occurrence. An id may itself end as an occurrence does.
+fn counted(text: &str) -> (&str, usize) {
+    text.rsplit_once('#')
+        .and_then(|(node, k)| Some((node, k, k.parse::<usize>().ok()?)))
+        .filter(|(_, k, n)| *n > 0 && n.to_string() == *k)
+        .map_or((text, 0), |(node, _, n)| (node, n))
+}
+
+impl Serialize for Invocation {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Invocation {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Invocation, D::Error> {
+        let path = std::borrow::Cow::<str>::deserialize(d)?;
+        path.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// How often each node of a schedule has been invoked, by its number.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Occurrences(Vec<usize>);
+
+impl Occurrences {
+    pub(crate) fn new() -> Occurrences {
+        Occurrences::default()
+    }
+
+    pub(crate) fn of(&self, node: &NodeId) -> usize {
+        self.0.get(node.number).copied().unwrap_or(0)
+    }
+
+    /// Counts an invocation of `node`, and gives how many there were before.
+    pub(crate) fn count(&mut self, node: &NodeId) -> usize {
+        if self.0.len() <= node.number {
+            self.0.resize(node.number + 1, 0);
+        }
+        let before = self.0[node.number];
+        self.0[node.number] += 1;
+        before
+    }
+
+    pub(crate) fn add(&mut self, other: &Occurrences) {
+        if self.0.len() < other.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        self.0.iter_mut().zip(&other.0).for_each(|(a, b)| *a += b);
+    }
+}
+
 /// One record of the tape: one invocation of one schedule node, or a macro
 /// step (spec/tape.md §2, §5).
 ///
@@ -30,7 +251,7 @@ pub enum Retcode {
 #[serde(tag = "node", rename_all = "lowercase", deny_unknown_fields)]
 pub enum TapeRecord {
     Leaf {
-        path: String,
+        path: Invocation,
         #[serde(with = "num")]
         t: f64,
         #[serde(with = "num")]
@@ -58,7 +279,7 @@ pub enum TapeRecord {
         shards: Option<Vec<ShardRecord>>,
     },
     Subcycle {
-        path: String,
+        path: Invocation,
         #[serde(with = "num")]
         t: f64,
         #[serde(with = "num")]
@@ -71,7 +292,7 @@ pub enum TapeRecord {
         groups: Option<Vec<usize>>,
     },
     Map {
-        path: String,
+        path: Invocation,
         #[serde(with = "num")]
         t: f64,
         #[serde(with = "num")]
@@ -83,7 +304,7 @@ pub enum TapeRecord {
         eval_time: Option<f64>,
     },
     Macro {
-        path: String,
+        path: Invocation,
         #[serde(with = "num")]
         t: f64,
         #[serde(with = "num")]
@@ -95,7 +316,7 @@ pub enum TapeRecord {
     /// the plan's DOF order, the iterations of the attempt that converged,
     /// the `recover` actions taken, and the active set per bounded unknown.
     Solve {
-        path: String,
+        path: Invocation,
         #[serde(with = "num")]
         t: f64,
         #[serde(with = "num")]
@@ -128,8 +349,18 @@ pub struct ActiveSet {
 }
 
 impl TapeRecord {
-    /// The invocation path (spec/tape.md §1).
-    pub fn path(&self) -> &str {
+    /// What the record is of (spec/tape.md §1).
+    pub fn path(&self) -> &Invocation {
+        match self {
+            TapeRecord::Leaf { path, .. }
+            | TapeRecord::Subcycle { path, .. }
+            | TapeRecord::Map { path, .. }
+            | TapeRecord::Macro { path, .. }
+            | TapeRecord::Solve { path, .. } => path,
+        }
+    }
+
+    pub(crate) fn path_mut(&mut self) -> &mut Invocation {
         match self {
             TapeRecord::Leaf { path, .. }
             | TapeRecord::Subcycle { path, .. }
@@ -452,22 +683,21 @@ impl Tape {
     }
 
     /// Records by path.
-    pub fn index(&self) -> HashMap<&str, &TapeRecord> {
+    pub fn index(&self) -> HashMap<&Invocation, &TapeRecord> {
         self.records.iter().map(|r| (r.path(), r)).collect()
     }
 
     /// The records of macro step `k`, the macro record last.
     pub fn macro_segment(&self, k: usize) -> &[TapeRecord] {
-        let prefix = format!("{k}/");
-        let key = k.to_string();
+        let key = Invocation::macro_step(k);
         let start = self
             .records
             .iter()
-            .position(|r| r.path().starts_with(&prefix) || r.path() == key)
+            .position(|r| r.path().macro_index() == k)
             .unwrap_or(self.records.len());
         let end = self.records[start..]
             .iter()
-            .position(|r| r.path() == key)
+            .position(|r| *r.path() == key)
             .map(|i| start + i + 1)
             .unwrap_or(self.records.len());
         &self.records[start..end]
@@ -716,12 +946,39 @@ impl FileCheckpoints {
 mod tests {
     use super::*;
 
+    /// An invocation and its path say the same, whatever the id is made of.
+    #[test]
+    fn an_invocation_is_its_path() {
+        let of = |id: &str, k| Invocation::of_node(3, &id.into(), k);
+        for (i, path) in [
+            (Invocation::macro_step(3), "3"),
+            (of("root.0", 0), "3/root.0"),
+            (of("root.0", 12), "3/root.0#12"),
+            (of("a/b", 1), "3/a/b#1"),
+            (of("a#1", 0), "3/a#1"),
+            (of("a#1", 2), "3/a#1#2"),
+            (of("a#0", 0), "3/a#0"),
+            (of("a#01", 0), "3/a#01"),
+            (of("#", 0), "3/#"),
+        ] {
+            assert_eq!(i.to_string(), path);
+            let back: Invocation = path.parse().unwrap();
+            assert_eq!(back, i);
+            assert_eq!(back.to_string(), path);
+        }
+        assert_ne!(of("a", 0), of("a", 1));
+        assert_ne!(of("a", 0), of("b", 0));
+        for bad in ["", "x", "-1", "03/a", "/a", "epochs"] {
+            assert!(bad.parse::<Invocation>().is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn jsonl_round_trip_is_bitwise() {
         let tape = Tape {
             records: vec![
                 TapeRecord::Leaf {
-                    path: "0/root.0".into(),
+                    path: "0/root.0".parse().unwrap(),
                     t: 0.0,
                     dt: 0.1,
                     steps: vec![[0.0, 0.1 / 3.0], [0.1 / 3.0, 0.1 - 0.1 / 3.0]],
@@ -733,21 +990,21 @@ mod tests {
                     shards: None,
                 },
                 TapeRecord::Map {
-                    path: "0/root.1".into(),
+                    path: "0/root.1".parse().unwrap(),
                     t: 0.0,
                     dt: 0.1,
                     mask: vec![],
                     eval_time: Some(0.1 / 3.0),
                 },
                 TapeRecord::Subcycle {
-                    path: "0/root.2".into(),
+                    path: "0/root.2".parse().unwrap(),
                     t: 0.0,
                     dt: 0.1,
                     n: 4,
                     groups: None,
                 },
                 TapeRecord::Macro {
-                    path: "0".into(),
+                    path: "0".parse().unwrap(),
                     t: 0.0,
                     dt: 0.1,
                     reason: "step.dt".into(),
@@ -760,7 +1017,7 @@ mod tests {
         // spec/tape.md §2: [[k, [i, ...]], ...], omitted when nothing clipped.
         assert!(s.lines().next().unwrap().contains("\"clips\":[[1,[0,3]]]"));
         let no_clip = TapeRecord::Leaf {
-            path: "0/root".into(),
+            path: "0/root".parse().unwrap(),
             t: 0.0,
             dt: 1.0,
             steps: vec![[0.0, 1.0]],
@@ -786,7 +1043,7 @@ mod tests {
         let tape = Tape {
             records: vec![
                 TapeRecord::Leaf {
-                    path: "0/root".into(),
+                    path: "0/root".parse().unwrap(),
                     t: 0.0,
                     dt: f64::INFINITY,
                     steps: vec![[0.0, f64::NAN], [-0.0, f64::NEG_INFINITY]],
@@ -798,7 +1055,7 @@ mod tests {
                     shards: None,
                 },
                 TapeRecord::Macro {
-                    path: "0".into(),
+                    path: "0".parse().unwrap(),
                     t: f64::NAN,
                     dt: f64::NEG_INFINITY,
                     reason: "step.dt".into(),

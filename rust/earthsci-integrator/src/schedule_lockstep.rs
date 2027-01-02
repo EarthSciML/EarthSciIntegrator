@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "schedule_direct.rs"]
 mod direct;
 pub use direct::direct_served;
-pub(super) use direct::{direct_batch, BatchColumn};
+pub(super) use direct::{direct_batch, invariants_at, shared_fault, BatchColumn};
 
 impl<T: Scalar> Exec<'_, '_, T> {
     /// The leaf (id and index) of each group of a grouped subcycle when
@@ -40,7 +40,7 @@ impl<T: Scalar> Exec<'_, '_, T> {
         after: usize,
         limits: &Option<usize>,
         tolerance: Option<&GroupTolerance>,
-    ) -> Option<Vec<(String, usize)>> {
+    ) -> Option<Vec<(NodeId, usize)>> {
         if tolerance.is_some()
             || limits.is_none()
             || after != 0
@@ -96,7 +96,7 @@ struct Lane {
     b: f64,
     progress: crate::profile::GroupProgress,
     /// The current invocation's tape path.
-    path: String,
+    path: Option<Invocation>,
     /// The group's result, once it has one.
     res: Option<Result<usize, Error>>,
     /// Step attempts, the lane's share of the batch's cost (D216).
@@ -119,7 +119,7 @@ struct Lane {
 pub(super) fn batch<'m, T: Scalar>(
     seed: &'m ExecSeed<'m, T>,
     groups: &[GroupRun],
-    leaves: &[(String, usize)],
+    leaves: &[(NodeId, usize)],
     batch: &[usize],
     sets: &Arc<[String]>,
     spec: &LimitSpec,
@@ -159,7 +159,7 @@ pub(super) fn batch<'m, T: Scalar>(
             a: t0,
             b: t0,
             progress: crate::profile::GroupProgress::new(g),
-            path: String::new(),
+            path: None,
             res: skipped[l].then_some(Ok(0)),
             attempts: 0,
         });
@@ -220,12 +220,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     &owns[l],
                     model,
                     ex.persist[0].clone(),
-                    // The run's vector itself when the lane's is it (D260).
-                    if ex.p.as_ptr() == seed.p.as_ptr() && ex.p.len() == seed.p.len() {
-                        std::borrow::Cow::Borrowed(seed.p)
-                    } else {
-                        std::borrow::Cow::Owned(ex.p.to_vec())
-                    },
+                    ex.p.of_run(seed.p),
                     lane.a,
                     b,
                     ex.macro_dt,
@@ -237,7 +232,7 @@ pub(super) fn batch<'m, T: Scalar>(
             match started {
                 Ok((b, path, run)) => {
                     lane.b = b;
-                    lane.path = path;
+                    lane.path = Some(path);
                     runs[l] = Some(run);
                 }
                 Err(e) => fail(lane, e),
@@ -261,7 +256,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     let idx = leaves[lane.g].1;
                     let (out, persist) = run.end(&mut owns[l]);
                     ex.persist[0] = persist;
-                    let path = std::mem::take(&mut lane.path);
+                    let path = lane.path.take().expect("running");
                     let _faults = LeafFaultScope::enter(l);
                     match ex.leaf_record(idx, path, lane.a, lane.b - lane.a, &out, None) {
                         Ok(()) => {
@@ -286,6 +281,8 @@ pub(super) fn batch<'m, T: Scalar>(
             stages: &stages,
             group: &|l| (batch[l], &groups[batch[l]].cells),
             broken: None,
+            direct: false,
+            batch: None,
         };
         earthsci_integrator_solvers::ros_lanes::attempt(m, &mut host, &attempting);
         if let Some((l, e)) = host.broken {
@@ -340,9 +337,15 @@ fn with_own<T: Scalar, R>(
 /// groups whose children are made of nodes [`Exec::lockstep_nodes`] takes,
 /// or the direct driver's, of the same groups.
 pub(super) enum Lockstep {
-    Leaves(Vec<(String, usize)>),
+    Leaves(Vec<(NodeId, usize)>),
     Nodes,
-    Direct { compact: bool },
+    Direct {
+        compact: bool,
+    },
+    /// Groups under `tolerance`, by the direct driver of trials.
+    Trials {
+        compact: bool,
+    },
 }
 
 /// Whether a lane of a lock-step batch of nodes (D252) can run `node`: a
@@ -400,7 +403,7 @@ enum Pos {
 }
 
 /// Copy the group's contiguous leaf entries, keeping their schedule offset.
-fn node_persist(persist: &[LeafPersist], leaves: &[usize]) -> (usize, Vec<LeafPersist>) {
+pub(super) fn node_persist(persist: &[LeafPersist], leaves: &[usize]) -> (usize, Vec<LeafPersist>) {
     let start = leaves.first().copied().unwrap_or(0);
     (start, persist[start..start + leaves.len()].to_vec())
 }
@@ -428,7 +431,7 @@ struct NodeLaneState {
 /// stopped at an evaluation gives back.
 struct Before<'a> {
     tape: usize,
-    occ: HashMap<String, usize>,
+    occ: Occurrences,
     p: ExecParams<'a>,
     rhs_calls: u64,
     integral: f64,
