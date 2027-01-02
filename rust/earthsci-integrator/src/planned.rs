@@ -2472,6 +2472,8 @@ impl ArrayInputs {
     }
 }
 
+#[path = "planned_columns.rs"]
+mod columns;
 #[path = "planned_wide.rs"]
 pub(crate) mod wide;
 
@@ -3816,7 +3818,9 @@ impl Document {
                 // The evaluation the group makes alone has the same bits.
                 if cfg!(debug_assertions) {
                     let mut same = false;
-                    let done = alone(&mut |du| same = results[k].matches(lane, cells, du));
+                    let done = crate::debug_checks::run(|| {
+                        alone(&mut |du| same = results[k].matches(lane, cells, du))
+                    });
                     if let Err(e) = done {
                         return Ok(Err(e));
                     }
@@ -4301,6 +4305,34 @@ fn scan_scoped_entries(all: usize, count: usize, groups: usize) -> bool {
     groups > 1 && count.saturating_mul(groups.ilog2() as usize) >= all
 }
 
+/// Where `index` has the entries of a cell, given by its 1-based indices:
+/// its column-major position over the axes.
+fn cell_position(index: &crate::operator::CellEntries, cell: &[i32]) -> Option<usize> {
+    let (mut pos, mut stride) = (0usize, 1usize);
+    for (&i, &n) in cell.iter().zip(&index.extents) {
+        pos += (i as usize).checked_sub(1)? * stride;
+        stride *= n;
+    }
+    Some(pos)
+}
+
+/// The entries at a scope's cells.
+enum ScopedEntries<'a> {
+    /// Those of one cell, at its position in the index.
+    Cell(Arc<crate::operator::CellEntries>, usize),
+    Cells(Cow<'a, [JacobianEntry]>),
+}
+
+impl std::ops::Deref for ScopedEntries<'_> {
+    type Target = [JacobianEntry];
+    fn deref(&self) -> &[JacobianEntry] {
+        match self {
+            Self::Cell(index, pos) => index.cells.get(pos).map_or(&[], Vec::as_slice),
+            Self::Cells(entries) => entries,
+        }
+    }
+}
+
 /// Select the entries at these cells in point order. The cell buckets are
 /// disjoint and each is already in point order.
 fn entries_at_cells<'a>(
@@ -4313,12 +4345,7 @@ fn entries_at_cells<'a>(
     let mut groups = Vec::new();
     let mut count = 0;
     for cell in cells.chunks(d) {
-        // The cell's 1-based indices, column-major over the axes.
-        let (mut pos, mut stride) = (0usize, 1usize);
-        for (&i, &n) in cell.iter().zip(&index.extents) {
-            pos += (i as usize).checked_sub(1)? * stride;
-            stride *= n;
-        }
+        let pos = cell_position(index, cell)?;
         if let Some(entries) = index.cells.get(&pos) {
             // Repeated cells overwrite the same slots in the document.
             if cells.len() <= d || seen.insert(pos) {
@@ -4908,7 +4935,7 @@ impl PlannedOperator {
         all: &'a [JacobianEntry],
         kept: Option<&crate::operator::EntrySelection>,
         (scope, cells): &ResolvedScope,
-    ) -> Option<Cow<'a, [JacobianEntry]>> {
+    ) -> Option<ScopedEntries<'a>> {
         let sets = &scope.sets;
         let build = || -> Option<Arc<crate::operator::CellEntries>> {
             let extents = self.cell_extents(sets)?;
@@ -4936,7 +4963,11 @@ impl PlannedOperator {
             }
             None => build(),
         }?;
-        entries_at_cells(all, &index, cells)
+        if cells.len() == index.extents.len() {
+            let pos = cell_position(&index, cells)?;
+            return Some(ScopedEntries::Cell(index, pos));
+        }
+        entries_at_cells(all, &index, cells).map(ScopedEntries::Cells)
     }
 
     /// The extents along the cell axes `axes` of the operator's states that
@@ -9009,8 +9040,16 @@ pub(crate) struct PlannedFrozen {
     /// Per cell sets, each frozen observed's elements by cell, built once
     /// ([`PlannedFrozen::cell_elements`]).
     cell_elements: Mutex<Vec<(Vec<String>, Arc<CellElements>)>>,
+    /// Per cell sets and list of cells, the observeds' elements there
+    /// ([`PlannedFrozen::group_elements`]).
+    groups: Mutex<Vec<(Vec<String>, GroupsElements)>>,
     /// The inverse, by element, found at the first located trial.
     element_cells: Mutex<Vec<(Vec<String>, ElementCells)>>,
+    /// The programs that evaluate the document at several columns in one call.
+    columns: columns::ColumnLanes,
+    /// Those of a document that has none of the former: what depends on a
+    /// column's inputs alone is computed for one column after another.
+    whole: wide::WholeLanes,
 }
 
 /// Per cell (its indices on some cell sets), each frozen observed's
@@ -9020,6 +9059,10 @@ struct CellElements {
     by_cell: HashMap<Vec<i32>, Vec<(usize, usize)>>,
     whole: Vec<usize>,
 }
+
+/// By list of cells, the observeds' elements there; `None` where an observed
+/// is not over the cells.
+type GroupsElements = HashMap<Vec<i32>, Option<Arc<crate::handed::GroupElements>>>;
 
 /// Per frozen observed, the cell of each element; `None` for one that lacks
 /// one of the sets.
@@ -9066,29 +9109,9 @@ impl PlannedFrozen {
 
         let at_cells = crate::algebraic::FrozenEval::at_cells(self);
         let at = if at_cells { cell_scope() } else { None };
-        let by = at
-            .as_ref()
-            .map(|(sets, _)| self.cell_elements(sets))
-            .filter(|by| by.whole.is_empty());
-        self.eval_by(x, p, t, |du| match (&at, &by) {
-            (Some((sets, cells)), Some(by)) => {
-                if !matches!(vals, Buffers::Cells(_)) {
-                    *vals = Buffers::Cells(Vec::new());
-                }
-                let Buffers::Cells(active) = vals else {
-                    unreachable!()
-                };
-                active.resize_with(self.fslots.len(), Vec::new);
-                for v in active.iter_mut() {
-                    v.clear();
-                }
-                for cell in cells.chunks_exact(sets.len().max(1)) {
-                    for &(m, e) in by.by_cell.get(cell).map_or(&[][..], Vec::as_slice) {
-                        active[m].push((e, du[self.fslots[m][e]]));
-                    }
-                }
-            }
-            _ => {
+        let at = at.and_then(|(sets, cells)| self.group_elements(&sets, &cells));
+        let Some(at) = at else {
+            self.eval_by(x, p, t, |du| {
                 if !matches!(vals, Buffers::Whole(_)) {
                     *vals = Buffers::Whole(Vec::new());
                 }
@@ -9100,8 +9123,28 @@ impl PlannedFrozen {
                     v.clear();
                     v.extend(s.iter().map(|&k| du[k]));
                 }
-            }
-        })?;
+            })?;
+            return Ok(at_cells);
+        };
+        let mut values = match std::mem::take(vals) {
+            Buffers::Cells(_, values) => values,
+            Buffers::Whole(_) => Vec::new(),
+        };
+        values.clear();
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let served = cell_scope()
+            .is_some_and(|(_, cells)| wide::served_elements(doc, &cells, &at, &mut values));
+        // The group's own evaluation has the same bits ([`Document::eval_by`]
+        // checks them where the shared call's are not taken here).
+        if !served || cfg!(debug_assertions) {
+            let taken = served.then(|| std::mem::take(&mut values));
+            self.eval_by(x, p, t, |du| {
+                values.extend(at.slots.iter().map(|&k| du[k]));
+            })?;
+            let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
+            assert!(taken.is_none_or(|v| v.iter().zip(&values).all(same)));
+        }
+        *vals = Buffers::Cells(at, values);
         Ok(at_cells)
     }
 
@@ -9348,9 +9391,46 @@ impl PlannedFrozen {
             layout: lf,
             scratch: Mutex::new(Vec::new()),
             cell_elements: Mutex::new(Vec::new()),
+            groups: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
+            columns: Default::default(),
+            whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
+    }
+
+    /// The elements of the observeds at `cells` of `sets`, found once per
+    /// list; `None` when an observed lacks a set.
+    fn group_elements(
+        &self,
+        sets: &[String],
+        cells: &[i32],
+    ) -> Option<Arc<crate::handed::GroupElements>> {
+        let mut found = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        let of = match found.iter().position(|(s, _)| s[..] == *sets) {
+            Some(k) => &mut found[k].1,
+            None => {
+                found.push((sets.to_vec(), HashMap::new()));
+                &mut found.last_mut().expect("just pushed").1
+            }
+        };
+        if let Some(at) = of.get(cells) {
+            return at.clone();
+        }
+        let by = self.cell_elements(sets);
+        let at = by.whole.is_empty().then(|| {
+            let mut at = crate::handed::GroupElements::default();
+            at.of.resize_with(self.fslots.len(), Vec::new);
+            for cell in cells.chunks_exact(sets.len().max(1)) {
+                for &(m, e) in by.by_cell.get(cell).into_iter().flatten() {
+                    at.of[m].push((e, at.slots.len()));
+                    at.slots.push(self.fslots[m][e]);
+                }
+            }
+            Arc::new(at)
+        });
+        of.insert(cells.to_vec(), at.clone());
+        at
     }
 
     /// Each frozen observed's elements by cell of `sets`, built once.
@@ -9619,6 +9699,7 @@ const RELAX_CELL_CAPACITY: usize = 16;
 
 #[cfg(test)]
 thread_local! {
+    static HANDED_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RELAX_CELL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -9634,9 +9715,81 @@ struct DocCells {
     /// (D252), built on first use and shared with the other groups' solves
     /// (the source document's slot); `None` inside when it has none.
     lanes: LaneSlot,
+    /// Per list of cells, where each cell's request takes the values of the
+    /// handed and invariant states from ([`DocCells::handed_at`]).
+    handed_at: Mutex<HashMap<Vec<i32>, HandedAt>>,
 }
 
+/// Where the requests of some cells take their handed values from.
+struct HandedAt {
+    /// Per source state of the document, the layout of its values.
+    of: Vec<Arc<crate::handed::GroupElements>>,
+    at: Arc<CellPlaces>,
+}
+
+/// Per cell and handed state, `(position in the column, place of the value)`.
+type CellPlaces = Vec<Vec<Vec<(usize, usize)>>>;
+
 impl DocCells {
+    /// Per cell of `cells` and handed state, the positions in the column of
+    /// the elements it holds and the places of their values in `keep`, found
+    /// once; `None` where the values are not a group's or lack one.
+    fn handed_at(
+        &self,
+        lanes: &crate::lanes::CellLanes,
+        cells: &[i32],
+        keep: &[Arc<crate::handed::Values>],
+    ) -> Option<Arc<CellPlaces>> {
+        use crate::handed::Buffers;
+
+        let of = |v: &Arc<crate::handed::Values>| match &v.vals {
+            Buffers::Cells(at, _) => Some(Arc::clone(at)),
+            Buffers::Whole(_) => None,
+        };
+        let mut found = self.handed_at.lock().expect("handed places");
+        if let Some(h) = found.get(cells) {
+            let same = |(a, v): (&_, &Arc<crate::handed::Values>)| matches!(&v.vals, Buffers::Cells(b, _) if Arc::ptr_eq(a, b));
+            if h.of.iter().zip(keep).all(same) {
+                return Some(Arc::clone(&h.at));
+            }
+        }
+        let of: Vec<_> = keep.iter().map(of).collect::<Option<_>>()?;
+        let maps: Vec<_> = self
+            .doc
+            .handed
+            .slots
+            .iter()
+            .zip(&of)
+            .map(|(&(_, m, off, len), of)| {
+                #[cfg(test)]
+                HANDED_MAP_BUILDS.set(HANDED_MAP_BUILDS.get() + 1);
+                let places: HashMap<usize, usize> = of.of[m].iter().copied().collect();
+                (off, len, places)
+            })
+            .collect();
+        let mut at = Vec::new();
+        for cell in cells.chunks_exact(self.sets.len()) {
+            let (held, _) = lanes.positions(cell);
+            let mut states = Vec::new();
+            for &(off, len, ref places) in &maps {
+                let in_state = held.iter().filter(|(s, _)| (off..off + len).contains(s));
+                let mut places: Vec<(usize, usize)> = in_state
+                    .map(|(s, &k)| Some((k, *places.get(&(s - off))?)))
+                    .collect::<Option<_>>()?;
+                places.sort_unstable();
+                states.push(places);
+            }
+            at.push(states);
+        }
+        let at = Arc::new(at);
+        let h = HandedAt {
+            of,
+            at: Arc::clone(&at),
+        };
+        found.insert(cells.to_vec(), h);
+        Some(at)
+    }
+
     /// The document's lane programs over the cell sets (D252), built on
     /// first use, when every cell of `cells` lies in their range.
     fn lane_programs(&self, cells: &[i32]) -> Option<Arc<crate::lanes::CellLanes>> {
@@ -9669,8 +9822,18 @@ impl DocCells {
         let extra = d.handed.extra(&[], &keep);
         let popped = self.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
-        d.handed.fill_cells(&keep, &mut s);
-        let mut out = Vec::new();
+        // The handed values go straight into the requests where their places
+        // are known, and by the document's whole state elsewhere.
+        let handed = if keep.is_empty() {
+            None
+        } else {
+            let at = self.handed_at(lanes, cells, &keep);
+            if at.is_none() {
+                d.handed.fill_cells(&keep, &mut s);
+            }
+            at
+        };
+        let mut out = Vec::with_capacity(cells.len() / self.sets.len());
         let r = d.prog.eval_cells_by(
             &mut s,
             read,
@@ -9689,7 +9852,17 @@ impl DocCells {
             |_| (),
         );
         self.pool.lock().expect("cell pool").push(s);
-        r.map(|()| out)
+        r?;
+        let Some(handed) = handed else { return Ok(out) };
+        for (r, states) in out.iter_mut().zip(handed.iter()) {
+            for (v, at) in keep.iter().zip(states) {
+                let crate::handed::Buffers::Cells(_, vals) = &v.vals else {
+                    unreachable!("a group's values")
+                };
+                at.iter().for_each(|&(k, place)| r.set(k, vals[place]));
+            }
+        }
+        Ok(out)
     }
 
     /// Evaluates at `cells` (`[D, n]`, 1-based), taking canonical state
@@ -9847,6 +10020,7 @@ impl Document {
                 pool: Mutex::new(Vec::new()),
                 sets: sets.to_vec(),
                 lanes: self.relax_lane_slot(sets),
+                handed_at: Mutex::default(),
             }))
         });
         built.push((sets.to_vec(), c.clone()));
@@ -10324,28 +10498,47 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<crate::algebraic::ValuesWithResidual, String> {
-        let gather = |du: &[f64]| -> Vec<Vec<f64>> {
-            held.elements
-                .iter()
-                .zip(&self.fslots)
-                .map(|(es, slots)| es.iter().map(|&e| du[slots[e]]).collect())
-                .collect()
+        let (mut vals, mut g) = (Vec::new(), Vec::new());
+        let given = self.values_held_into(held, x, residual, p, t, &mut vals, &mut g)?;
+        Ok((vals, given.then_some(g)))
+    }
+
+    fn values_held_into(
+        &self,
+        held: &crate::algebraic::HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+        vals: &mut Vec<Vec<f64>>,
+        g: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        let n = held.elements.len().min(self.fslots.len());
+        // Lists no longer than those held before keep their buffers.
+        vals.resize_with(n, Vec::new);
+        let mut gather = |du: &[f64]| {
+            for ((v, es), slots) in vals.iter_mut().zip(&held.elements).zip(&self.fslots) {
+                v.clear();
+                v.extend(es.iter().map(|&e| du[slots[e]]));
+            }
         };
         if let (Some(dofs), Some(gs)) = (residual, &self.gslots) {
             let read = |j| read_frozen_state(&self.fromf, j, x);
             let out = self
                 .resid
                 .eval_by(read, self.nf, &self.scratch, p, t, |du| {
+                    gather(du);
                     // As the residual operator accumulates its rows.
-                    let g = dofs.iter().map(|&d| 0.0 + du[gs[d]]).collect();
-                    (gather(du), Some(g))
+                    g.clear();
+                    g.extend(dofs.iter().map(|&d| 0.0 + du[gs[d]]));
                 });
             // As `values_with_residual`: the observeds alone may succeed.
             if out.is_ok() {
-                return out;
+                return Ok(true);
             }
         }
-        Ok((self.eval_by(x, p, t, gather)?, None))
+        self.eval_by(x, p, t, gather)?;
+        Ok(false)
     }
 
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
@@ -10376,6 +10569,67 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         });
         *self.scratch.lock().unwrap_or_else(|e| e.into_inner()) = uf;
         out
+    }
+
+    fn values_at(
+        &self,
+        columns: &crate::algebraic::Columns<'_>,
+        t: f64,
+        to: &mut [crate::algebraic::Taken<'_>],
+    ) -> Result<(), crate::algebraic::PointFault> {
+        use crate::algebraic::PointFault;
+        let fault = match self.values_held(columns, t, to) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(fault)) => Some(fault),
+            None => None,
+        };
+        let mut points = vec![Default::default(); columns.p.len()];
+        let points: Vec<(&[f64], &[f64])> = (points.iter_mut().enumerate())
+            .map(|(k, buf)| columns.at(k, buf))
+            .collect();
+        let params: Vec<_> = points
+            .iter()
+            .map(|x| ParamCache::new(x.1, columns.arrays, 1))
+            .collect();
+        let _scope = ParamScope::enter_columns(params.iter());
+        let one = |k: usize| {
+            let (x, p) = points[k];
+            (self.values(x, p, t)).map_err(|e| PointFault::alone(k, e))
+        };
+        let label = &self.observeds.as_ref().unwrap_or(&self.resid).label;
+        // A column is evaluated alone for its own message only: values alone
+        // are never a result, but the fault that the two ways of evaluating
+        // it disagree.
+        let disagrees = |place: usize, text: &str| PointFault {
+            place,
+            text: crate::lanes::shared_columns_fault(label, text),
+            disagrees: true,
+        };
+        if let Some(fault) = fault {
+            for k in fault.place.map_or(0..points.len(), |k| k..k + 1) {
+                one(k)?;
+            }
+            return Err(disagrees(fault.place.unwrap_or(0), &fault.text));
+        }
+        match self.values_together(&points, t) {
+            Some(together) => {
+                for (k, found) in together.into_iter().enumerate() {
+                    match found {
+                        Ok(values) => columns.put(k, &values, to),
+                        Err(text) => {
+                            one(k)?;
+                            return Err(disagrees(k, &text));
+                        }
+                    }
+                }
+            }
+            None => {
+                for k in 0..points.len() {
+                    columns.put(k, &one(k)?, to);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn gives_residual(&self) -> bool {
@@ -10553,19 +10807,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         t: f64,
         points: &[(usize, usize, usize)],
     ) -> Result<crate::algebraic::Entries, String> {
-        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
-        let held_dofs: HashMap<_, _> = held
-            .elements
-            .iter()
-            .zip(&self.fdofs)
-            .zip(frozen)
-            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
-            .collect();
-        let read = |j| match self.fromf[j] {
-            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
-            i => x(i),
-        };
-        jac.eval_by(read, self.nf, &self.scratch, p, t, |du| {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| {
             let mut a = crate::algebraic::Entries::new();
             for &(s, r, c) in points {
                 *a.entry((r, c)).or_insert(0.0) += du[s];
@@ -10586,6 +10828,85 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<crate::algebraic::Entries, String> {
+        self.eval_jacobian_at(x, frozen, p, t, |du| {
+            let mut a = crate::algebraic::Entries::new();
+            for &(s, r, c) in &self.points {
+                *a.entry((r, c)).or_insert(0.0) += du[s];
+            }
+            a
+        })
+    }
+
+    fn jacobian_into(
+        &self,
+        at: crate::algebraic::FrozenJacobian<'_>,
+        p: &[f64],
+        t: f64,
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        use crate::algebraic::FrozenJacobian;
+        let FrozenJacobian::Full(x, frozen) = at else {
+            return Err("the frozen Jacobian has no evaluation at the group's elements".into());
+        };
+        let values;
+        let o = match frozen {
+            Some(o) => o,
+            None => {
+                values = self.values(x, p, t)?;
+                &values
+            }
+        };
+        self.eval_jacobian_at(x, o, p, t, |du| out.points(&self.points, du))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn jacobian_selected_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        points: &[(usize, usize, usize)],
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| out.points(points, du))
+    }
+}
+
+impl PlannedFrozen {
+    fn eval_jacobian_selected<R>(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
+        let held_dofs: HashMap<_, _> = held
+            .elements
+            .iter()
+            .zip(&self.fdofs)
+            .zip(frozen)
+            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
+            .collect();
+        let read = |j| match self.fromf[j] {
+            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
+            i => x(i),
+        };
+        jac.eval_by(read, self.nf, &self.scratch, p, t, emit)
+    }
+
+    fn eval_jacobian_at<R>(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
         let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
         let mut uf = self.state(x);
         for (ds, v) in self.fdofs.iter().zip(frozen.iter().cloned()) {
@@ -10593,13 +10914,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
                 uf[d] = y;
             }
         }
-        jac.eval(&uf, p, t, |du| {
-            let mut a = crate::algebraic::Entries::new();
-            for &(s, r, c) in &self.points {
-                *a.entry((r, c)).or_insert(0.0) += du[s];
-            }
-            a
-        })
+        jac.eval(&uf, p, t, emit)
     }
 }
 
@@ -11755,15 +12070,18 @@ mod tests {
         assert_eq!(full[0].len(), 2);
         let expected = full[0][1].to_bits();
         // Reuse a buffer from a different cell, as successive lanes do.
-        let mut active = Buffers::Cells(vec![vec![(0, f64::NAN)]]);
+        let spare = vec![f64::NAN];
+        let ptr = spare.as_ptr();
+        let mut active = Buffers::Cells(Default::default(), spare);
         let _scope = CellScope::enter(Arc::from(["cell".into()]), Arc::from([2]));
         assert!(values(&mut active), "cell-scoped values");
-        let Buffers::Cells(active) = active else {
+        let Buffers::Cells(at, active) = active else {
             panic!("expected compact cell buffers");
         };
+        assert_eq!(active.as_ptr(), ptr);
+        assert_eq!(at.of, [[(1, 0)]]);
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].len(), 1);
-        assert_eq!((active[0][0].0, active[0][0].1.to_bits()), (1, expected));
+        assert_eq!(active[0].to_bits(), expected);
     }
 
     #[cfg(target_os = "linux")]
@@ -11858,6 +12176,15 @@ mod tests {
 
     thread_local! {
         pub(super) static SCANNED_SCOPED_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn single_cell_without_a_bucket_has_no_entries() {
+        let index = Arc::new(crate::operator::CellEntries {
+            extents: vec![2],
+            cells: HashMap::from([(0, vec![(0, 0, 0)])]),
+        });
+        assert!(ScopedEntries::Cell(index, 1).is_empty());
     }
 
     #[test]
@@ -12122,9 +12449,7 @@ mod tests {
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 
-    #[test]
-    fn grouped_relax_cells_share_frozen_layout_map() {
-        use crate::algebraic::RelaxCells;
+    fn grouped_relax_fixture() -> (PlannedOperator, PlannedFrozen) {
         use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
         let state = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
@@ -12197,6 +12522,91 @@ mod tests {
         )
         .unwrap();
 
+        (op, frozen)
+    }
+
+    #[test]
+    fn requests_build_one_map_per_handed_state_and_none_without_inputs() {
+        use crate::handed::{Buffers, GroupElements, Store, StoreScope, Values};
+
+        let (op, _) = grouped_relax_fixture();
+        let sets = ["cell".into()];
+        let cells = [1, 2, 3, 4];
+        let request = |doc: &Document| {
+            let cp = doc.relax_cell_program(&sets).unwrap();
+            let lanes = cp.lane_programs(&cells).unwrap();
+            cp.requests(&lanes, |_| 0.0, &[], 0.0, &cells).unwrap();
+            cp
+        };
+        assert!(request(&op.rhs).handed_at.lock().unwrap().is_empty());
+
+        let mut doc = op.rhs.plain_copy().unwrap();
+        doc.bind_handed(&[(0, 0, "Z.x".into())]).unwrap();
+        let mut store = Store::default();
+        let _scope = StoreScope::enter(&mut store);
+        let layout = GroupElements {
+            of: vec![(0..4).map(|i| (i, i)).collect()],
+            slots: (0..4).collect(),
+            ..Default::default()
+        };
+        crate::handed::open(
+            0,
+            Values {
+                vals: Buffers::Cells(Arc::new(layout), vec![1.0; 4]),
+                at_cells: true,
+            },
+            false,
+        );
+        HANDED_MAP_BUILDS.set(0);
+        request(&doc);
+        assert_eq!(HANDED_MAP_BUILDS.get(), 1);
+    }
+
+    #[test]
+    fn wide_resolves_each_handed_source_once() {
+        use crate::handed::{Buffers, Store, StoreScope, Values};
+
+        let (_, mut frozen) = grouped_relax_fixture();
+        frozen.resid.bind_handed(&[(0, 0, "Z.x".into())]).unwrap();
+        let mut store = Store::default();
+        {
+            let _scope = StoreScope::enter(&mut store);
+            crate::handed::open(
+                0,
+                Values {
+                    vals: Buffers::Whole(vec![vec![1.0; 4]]),
+                    at_cells: false,
+                },
+                false,
+            );
+        }
+        let point = wide::WidePoint {
+            column: 0,
+            group: 0,
+            u: wide::WideState::Whole(&[0.0; 4]),
+            cell: &[1],
+            p: &[],
+            t: 0.0,
+            store: &store,
+            invariants: None,
+            own: &[],
+            step: None,
+        };
+        for _ in 0..2 {
+            wide::VALUE_LOOKUPS.set(0);
+            let result = frozen
+                .wide()
+                .evaluate(&["cell".into()], std::slice::from_ref(&point), None, None)
+                .unwrap();
+            assert_eq!(result.failure(0), None);
+            assert_eq!(wide::VALUE_LOOKUPS.get(), 1);
+        }
+    }
+
+    #[test]
+    fn grouped_relax_cells_share_frozen_layout_map() {
+        use crate::algebraic::RelaxCells;
+        let (op, frozen) = grouped_relax_fixture();
         // Cold cache, singleton batches. Doubling the groups must not
         // expand the full document's read blocks a second time.
         let store = crate::handed::Store::default();
@@ -12222,6 +12632,40 @@ mod tests {
                 wide::SOURCE_VISITS.get(),
                 frozen.resid.prog.read_slots().count()
             );
+        }
+
+        // A whole-column fallback spans a full batch and a singleton tail.
+        use crate::algebraic::{Columns, FrozenEval, Taken};
+        let params = [[1.0]; 65];
+        let columns = Columns {
+            of: params.len(),
+            first: 0,
+            u: (0..params.len())
+                .map(|i| vec![i as f64; 4].into())
+                .collect(),
+            p: params.iter().map(|p| &p[..]).collect(),
+            given_u: &[],
+            given_p: &[],
+            own_p: &[],
+            arrays: false,
+            capacity: 1, // Decline the held program.
+        };
+        let mut values = vec![f64::NAN; 4 * columns.of];
+        let mut to = [Taken {
+            observed: 0,
+            to: &mut values,
+        }];
+        crate::lanes::take_max_cells_together();
+        frozen
+            .values_at(&columns, 0.0, &mut to)
+            .map_err(|e| e.text)
+            .unwrap();
+        assert_eq!(crate::lanes::take_max_cells_together(), 64);
+        for (i, p) in params.iter().enumerate() {
+            assert!(!ParamScope::has_binding_buffers(p));
+            for row in values.chunks_exact(columns.of) {
+                assert_eq!(row[i], i as f64);
+            }
         }
 
         for dofs in [[0, 1], [2, 3]] {

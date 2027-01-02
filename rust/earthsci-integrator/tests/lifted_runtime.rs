@@ -807,3 +807,30 @@ fn a_request_can_supply_missing_initial_states() {
         .unwrap();
     spec.forward().unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "common/counting.rs"]
+mod counting;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lifted_states_allocate_only_the_same_descriptors_as_plain_states() {
+    use counting::BYTES;
+    use earthsci_integrator::serve::States;
+
+    let files = lifted_files("state_blocks");
+    let plan = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
+    let spec = LiftedSpec::new(plan, None).unwrap();
+    let run = spec.forward().unwrap();
+    let dofs = ["Column.T", "Column.q", "Column.w"]
+        .into_iter()
+        .map(|v| (v.to_string(), spec.field(v).unwrap().0.collect()))
+        .collect();
+    let before = BYTES.get();
+    let plain = States::of(&dofs, &run.outputs);
+    let middle = BYTES.get();
+    let lifted = spec.run_states(&run);
+    let after = BYTES.get();
+    assert_eq!(lifted.json(), plain.json());
+    assert_eq!(after - middle, middle - before);
+}

@@ -241,6 +241,25 @@ fn adaptive_leaf_inputs() -> (Value, Value) {
     (rc, model)
 }
 
+/// The tape's file where groups are merged: two groups of two substeps in two
+/// macro steps, each group counting its invocations from those before it
+/// (spec/tape.md §1). The expected text is the one written when a record held
+/// its path as text.
+#[test]
+fn merged_groups_write_the_same_tape() {
+    let (mut rc, model) = fixture_inputs("limits");
+    rc["step"]["dt"] = json!(0.5);
+    let node = &mut rc["schedule"]["sequence"][0];
+    node["limits"] = json!([{"max": 0.25}]);
+    node.as_object_mut().unwrap().remove("after");
+    let path = write_inputs("merged_tape", rc, model);
+    let (run, _) = run(&path, &path.with_file_name("plan"));
+    let text = run.tape.to_jsonl();
+    assert_eq!(text, include_str!("data/merged_groups.tape.jsonl"));
+    let back = earthsci_integrator::tape::Tape::from_jsonl(&text).unwrap();
+    assert_eq!(back, run.tape);
+}
+
 /// An adaptive leaf in a group sizes its steps from its own cell's error,
 /// and the step size and error it carries into the next macro step are its
 /// own too: over several macro steps each cell takes the steps, and has the
@@ -253,7 +272,9 @@ fn an_adaptive_leaf_keeps_its_groups_step_control() {
             .records
             .iter()
             .filter_map(|r| match r {
-                TapeRecord::Leaf { path, steps, .. } if path.contains("x_decay") => {
+                TapeRecord::Leaf { path, steps, .. }
+                    if path.node().is_some_and(|id| id.as_str() == "x_decay") =>
+                {
                     Some(steps.clone())
                 }
                 _ => None,

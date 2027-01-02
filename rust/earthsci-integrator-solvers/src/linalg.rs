@@ -782,7 +782,7 @@ impl Structure {
 }
 
 /// Storage `jac` accumulates into (spec/operator-interface.md §4).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum MatrixStorage<T> {
     /// An `N × N` column-major matrix: entry `(i, j)` at `j·N + i`.
     Dense { n: usize, data: Vec<T> },
@@ -819,6 +819,102 @@ pub enum MatrixStorage<T> {
     /// Sparse independent cell blocks, including lane-innermost storage for a
     /// certified pattern.
     SparseBlock(SparseBlockMatrix<T>),
+}
+
+impl<T: Clone> Clone for MatrixStorage<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Dense { n, data } => Self::Dense {
+                n: *n,
+                data: data.clone(),
+            },
+            Self::BlockDiagonal { ncells, n, data } => Self::BlockDiagonal {
+                ncells: *ncells,
+                n: *n,
+                data: data.clone(),
+            },
+            Self::Banded { layout, data } => Self::Banded {
+                layout: Arc::clone(layout),
+                data: data.clone(),
+            },
+            Self::CellBlock { layout, data } => Self::CellBlock {
+                layout: Arc::clone(layout),
+                data: data.clone(),
+            },
+            Self::StaticBlock {
+                ncells,
+                pattern,
+                data,
+            } => Self::StaticBlock {
+                ncells: *ncells,
+                pattern: Arc::clone(pattern),
+                data: data.clone(),
+            },
+            Self::SparseBlock(a) => Self::SparseBlock(a.clone()),
+        }
+    }
+
+    /// `of`, in the memory this matrix has where it is of the same kind and
+    /// that is enough: a solve that takes a kept matrix back in every step
+    /// asks the allocator for nothing. A new kind of storage needs its line
+    /// here.
+    fn clone_from(&mut self, of: &Self) {
+        match (&mut *self, of) {
+            (Self::Dense { n, data }, Self::Dense { n: m, data: from }) => {
+                *n = *m;
+                data.clone_from(from);
+            }
+            (
+                Self::BlockDiagonal { ncells, n, data },
+                Self::BlockDiagonal {
+                    ncells: cells,
+                    n: m,
+                    data: from,
+                },
+            ) => {
+                (*ncells, *n) = (*cells, *m);
+                data.clone_from(from);
+            }
+            (
+                Self::Banded { layout, data },
+                Self::Banded {
+                    layout: l,
+                    data: from,
+                },
+            ) => {
+                layout.clone_from(l);
+                data.clone_from(from);
+            }
+            (
+                Self::CellBlock { layout, data },
+                Self::CellBlock {
+                    layout: l,
+                    data: from,
+                },
+            ) => {
+                layout.clone_from(l);
+                data.clone_from(from);
+            }
+            (
+                Self::StaticBlock {
+                    ncells,
+                    pattern,
+                    data,
+                },
+                Self::StaticBlock {
+                    ncells: cells,
+                    pattern: p,
+                    data: from,
+                },
+            ) => {
+                *ncells = *cells;
+                pattern.clone_from(p);
+                data.clone_from(from);
+            }
+            (Self::SparseBlock(a), Self::SparseBlock(b)) => a.clone_from(b),
+            (to, _) => *to = of.clone(),
+        }
+    }
 }
 
 impl<T: Scalar> MatrixStorage<T> {
@@ -891,41 +987,6 @@ impl<T: Scalar> MatrixStorage<T> {
         match self {
             MatrixStorage::SparseBlock(a) => a.clear(),
             _ => self.data_mut().fill(T::zero()),
-        }
-    }
-
-    /// Copies a matrix, reusing storage for a matching layout.
-    pub fn copy_from(&mut self, source: &Self) {
-        use MatrixStorage::*;
-        let compatible = match (&mut *self, source) {
-            (Dense { n, .. }, Dense { n: m, .. }) => n == m,
-            (
-                BlockDiagonal { ncells, n, .. },
-                BlockDiagonal {
-                    ncells: cells,
-                    n: m,
-                    ..
-                },
-            ) => ncells == cells && n == m,
-            (Banded { layout, .. }, Banded { layout: other, .. }) => layout == other,
-            (CellBlock { layout, .. }, CellBlock { layout: other, .. }) => layout == other,
-            (
-                StaticBlock {
-                    ncells, pattern, ..
-                },
-                StaticBlock {
-                    ncells: cells,
-                    pattern: other,
-                    ..
-                },
-            ) => ncells == cells && pattern == other,
-            (SparseBlock(a), SparseBlock(b)) => return a.copy_from(b),
-            _ => false,
-        };
-        if compatible && self.data().len() == source.data().len() {
-            self.data_mut().copy_from_slice(source.data());
-        } else {
-            *self = source.clone();
         }
     }
 
@@ -1364,6 +1425,8 @@ pub struct DenseLu<T> {
     /// The row scales (D194).
     rs: Vec<T>,
     original: Vec<T>,
+    /// What the row scales are found from.
+    ranges: Vec<RowRange>,
     solve_buffer: SolveBuffer<T>,
     /// Row interchanges: row `k` was swapped with row `piv[k] ≥ k`.
     piv: Vec<usize>,
@@ -1379,10 +1442,25 @@ impl<T: Scalar> DenseLu<T> {
             lu: vec![T::zero(); n * n],
             rs: vec![T::from_f64(1.0); n],
             original: Vec::new(),
+            ranges: Vec::new(),
             solve_buffer: SolveBuffer::default(),
             piv: (0..n).collect(),
             ok: false,
         }
+    }
+
+    /// Makes this an empty factorization for `n × n` matrices, in the memory
+    /// it has when that is enough.
+    pub fn reset(&mut self, n: usize) {
+        self.n = n;
+        self.lu.clear();
+        self.lu.resize(n * n, T::zero());
+        self.rs.clear();
+        self.rs.resize(n, T::from_f64(1.0));
+        self.original.clear();
+        self.piv.clear();
+        self.piv.extend(0..n);
+        self.ok = false;
     }
 
     /// Factors the column-major `n × n` matrix `a`. Returns `false` (and the
@@ -1407,13 +1485,15 @@ impl<T: Scalar> DenseLu<T> {
         // Row equilibration (D194).
         self.rs.fill(T::from_f64(1.0));
         if equilibrate {
-            let mut amax = vec![RowRange::default(); n];
+            let amax = &mut self.ranges;
+            amax.clear();
+            amax.resize(n, RowRange::default());
             for j in 0..n {
                 for i in 0..n {
                     amax[i].add(m[j * n + i]);
                 }
             }
-            for (r, &x) in self.rs.iter_mut().zip(&amax) {
+            for (r, &x) in self.rs.iter_mut().zip(&*amax) {
                 *r = row_scale(x);
             }
             for j in 0..n {
@@ -2888,7 +2968,7 @@ impl<T: Scalar> LinearSolver<T> {
             std::mem::size_of_val(v)
         }
         fn dense<T>(lu: &DenseLu<T>) -> usize {
-            of(&lu.lu) + of(&lu.rs) + of(&lu.original) + of(&lu.piv)
+            of(&lu.lu) + of(&lu.rs) + of(&lu.original) + of(&lu.piv) + of(&lu.ranges)
         }
         match self {
             Self::Dense(lu) => dense(lu),

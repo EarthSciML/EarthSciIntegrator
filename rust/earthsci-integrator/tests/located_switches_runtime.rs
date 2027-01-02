@@ -275,7 +275,7 @@ fn leading_nodes_at_the_interval_end() {
                 continue;
             };
             solves += 1;
-            let k: f64 = path.split('/').next().unwrap().parse().unwrap();
+            let k: f64 = path.macro_index() as f64;
             assert!(
                 *t < k + 1.0 && *dt > 0.0 && *t + *dt <= k + 1.0 + 1e-12,
                 "{case}: {path} at t = {t} with dt = {dt}"

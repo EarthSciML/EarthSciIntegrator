@@ -18,7 +18,7 @@
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
 use earthsci_integrator::planned::load_plan_files_with_array_inputs_and_options;
-use earthsci_integrator::serve::Server;
+use earthsci_integrator::serve::{Server, States};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -91,6 +91,12 @@ pub extern "C" fn esi_answer_ptr() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn esi_answer_len() -> usize {
     STATE.with(|s| s.borrow().answer.len())
+}
+
+fn bytes(states: &States) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    states.write(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 fn answer(result: Result<Vec<u8>, String>) -> i32 {
@@ -260,8 +266,8 @@ pub extern "C" fn esi_run() -> i32 {
         let steps = STATE.with(|s| s.borrow_mut().steps.take());
         let result = spec
             .forward_steps(&steps)
-            .map(|out| spec.run_json(&out).to_string().into_bytes())
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())
+            .and_then(|out| bytes(&spec.run_states(&out)));
         STATE.with(|s| s.borrow_mut().lifted = Some(spec));
         return answer(result);
     };
@@ -275,7 +281,7 @@ pub extern "C" fn esi_run() -> i32 {
                 r.path, r.t, r.recover, r.iterations
             ));
         }
-        Ok(server.states_json(&out.outputs).to_string().into_bytes())
+        bytes(&States::of(&server.dofs, &out.outputs))
     })();
     STATE.with(|s| s.borrow_mut().server = Some(server));
     answer(result)

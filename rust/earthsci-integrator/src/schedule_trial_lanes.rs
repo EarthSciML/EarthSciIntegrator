@@ -171,7 +171,6 @@ struct Places<'t, 'p: 't, 'm, T: Scalar> {
     u0: &'t [T],
     first_failed: &'m AtomicUsize,
     compact: bool,
-    factors: StaticLanes<T>,
     lanes: Vec<Option<Lane<'t, 'p, T>>>,
     parked: Vec<RefCell<Parked>>,
     done: Vec<(usize, GroupDone<T>, u64)>,
@@ -191,12 +190,13 @@ struct LeafLists<'m, T: Scalar> {
     trying: Vec<usize>,
     /// One lane's leaf state.
     x: Vec<T>,
+    factors: StaticLanes<T>,
 }
 
 /// One lane's invocation of a leaf.
 struct LeafRun {
     idx: usize,
-    path: String,
+    path: Invocation,
     t: f64,
     to: f64,
 }
@@ -211,6 +211,7 @@ impl<T: Scalar> Default for LeafLists<'_, T> {
             attempting: Vec::new(),
             trying: Vec::new(),
             x: Vec::new(),
+            factors: StaticLanes::default(),
         }
     }
 }
@@ -500,6 +501,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             attempting,
             trying,
             x,
+            factors,
         } = &mut lists;
         gs.clear();
         gs.extend(places.iter().map(|&p| self.lane(p).g));
@@ -512,13 +514,14 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         of.clear();
         for (n, &place) in places.iter().enumerate() {
             let lane = self.lanes[place].as_mut().expect("a lane at the position");
-            let SNode::Leaf { idx, .. } = lane.trials.set.nodes().0[i] else {
+            let SNode::Leaf { id, idx } = &lane.trials.set.nodes().0[i] else {
                 unreachable!("the groups' children are alike");
             };
+            let idx = *idx;
             let leaf = &seed.sched.leaves[idx];
             let (t, to) = lane.trials.d.span();
             let ex = &mut lane.ex;
-            let path = ex.path(&leaf.id);
+            let path = ex.path(id);
             crate::profile::invoked(&leaf.id);
             let _a = scope(n);
             x.clear();
@@ -568,7 +571,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             while !trying.is_empty() {
                 let host = &mut HostLanes {
                     lanes: runs,
-                    factors: &mut self.factors,
+                    factors,
                     scope: &scope,
                     stages: &stages,
                     group: &|n| (gs[n], &groups[gs[n]].cells),
@@ -657,12 +660,14 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         u0,
         first_failed,
         compact,
-        factors,
         lanes: (0..places).map(|_| None).collect(),
         parked: (0..places).map(|_| RefCell::default()).collect(),
         done: Vec::with_capacity(batch.len()),
         here: Vec::with_capacity(places),
-        leaf: LeafLists::default(),
+        leaf: LeafLists {
+            factors,
+            ..LeafLists::default()
+        },
     };
     loop {
         // An empty place takes the next group.
