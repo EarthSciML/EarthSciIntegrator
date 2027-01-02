@@ -25,7 +25,6 @@ HOUR = 3600.0
 def test_data_that_changes_within_the_run(tmp_path, ranges):
     """Each cell reads its own data, and every change of it ends a macro step. EarthSciAST has a
     program for one cell only where a rate is written over the index set."""
-    pytest.importorskip("netCDF4")
     forcing.write_files(tmp_path)
     model = forcing.model()
     (equation,) = model["models"]["M"]["equations"]
