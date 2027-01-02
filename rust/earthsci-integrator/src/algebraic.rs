@@ -5607,9 +5607,13 @@ pub fn active_sets(info: &AlgebraicInfo, o: &SolveOutcome) -> BTreeMap<String, A
     let mut out: BTreeMap<String, ActiveSet> = BTreeMap::new();
     for (set, k) in [(&o.lower, 0), (&o.upper, 1), (&o.degenerate, 2)] {
         for &i in set {
-            let z = &info.names[i];
-            let e = out.entry(z.clone()).or_default();
-            let pos = i - first[z.as_str()];
+            let z = info.names[i].as_str();
+            let pos = i - first[z];
+            // The name is copied once for an unknown, not for each element.
+            let e = match out.get_mut(z) {
+                Some(e) => e,
+                None => out.entry(z.to_owned()).or_default(),
+            };
             match k {
                 0 => e.lower.push(pos),
                 1 => e.upper.push(pos),

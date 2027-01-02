@@ -37,12 +37,50 @@
 #   first; a transposed solve scales its result by `D` last. The scales are
 #   powers of two, so the scaling is exact.
 
+# The arrays of one sparse factorization (sparse_block.jl, `SparseBlockLU`).
+struct FactorArrays{T, R}
+    rs::Vector{R}
+    perm::Vector{Int}
+    diag::Vector{T}
+    lptr::Vector{Int}
+    lidx::Vector{Int}
+    lval::Vector{T}
+    uptr::Vector{Int}
+    uidx::Vector{Int}
+    uval::Vector{T}
+end
+FactorArrays{T, R}() where {T, R} = FactorArrays{T, R}(R[], Int[], T[], Int[], Int[], T[], Int[], Int[], T[])
+
+# What a factorization needs only while it runs: the rows' ranges, and by
+# position in a block's order of elimination the rows and columns.
+struct FactorScratch
+    ranges::Vector{Tuple{Float64, Float64}}
+    rowat::Vector{Int}
+    rows::Vector{Int}
+    cols::Vector{Int}
+end
+FactorScratch() = FactorScratch(Tuple{Float64, Float64}[], Int[], Int[], Int[])
+
+# The arrays of a leaf's sparse Jacobians and factors that nothing reads any
+# more, for its next step. An array belongs to one matrix from the time it is
+# taken until it is given back, so the lanes of a grouped subcycle, each a task
+# of its own, share them; each grows to the largest size met and stays.
+struct SpareArrays
+    entries::Vector{Vector{Float64}}     # of Jacobians while entries are added
+    matrices::Vector{Vector{Float64}}    # the stored entries of a W
+    factors::Vector{FactorArrays{Float64, Float64}}
+    scratch::Vector{FactorScratch}
+end
+SpareArrays() = SpareArrays(Vector{Float64}[], Vector{Float64}[], FactorArrays{Float64, Float64}[], FactorScratch[])
+
 # The stored patterns a leaf's `sparse_block_lu` has met, with their orders of
 # elimination (D276, `SparseBlockPattern`), shared by its factorizations.
 struct SparseBlockOrderCache
     lock::ReentrantLock
     patterns::Vector{Any}
+    spare::SpareArrays
 end
+SparseBlockOrderCache() = SparseBlockOrderCache(ReentrantLock(), Any[], SpareArrays())
 
 _owned_bytes(::SparseBlockOrderCache) = 0
 
@@ -56,7 +94,7 @@ struct LinsolveSpec
     sparse_order::Union{Nothing, SparseBlockOrderCache}
 end
 LinsolveSpec(kind::Symbol, pivot::Bool, pattern) =
-    LinsolveSpec(kind, pivot, pattern, kind === :sparse_block_lu ? SparseBlockOrderCache(ReentrantLock(), Any[]) : nothing)
+    LinsolveSpec(kind, pivot, pattern, kind === :sparse_block_lu ? SparseBlockOrderCache() : nothing)
 LinsolveSpec(kind::Symbol, pivot::Bool) = LinsolveSpec(kind, pivot, nothing)
 
 """

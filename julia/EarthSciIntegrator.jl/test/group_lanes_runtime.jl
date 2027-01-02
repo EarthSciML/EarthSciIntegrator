@@ -259,6 +259,14 @@ end
         @test GL._lane_parts(c, lanes) == [lanes[[1, 4]], lanes[[2]], lanes[[3]]]
         c.uniform = true
         @test GL._lane_parts(c, lanes) == [[l] for l in lanes]
+
+        fragmented = [GL.GroupLane(nothing, i) for i in 1:512]
+        resize!(c.P, length(fragmented))
+        for l in fragmented
+            c.P[l.index] = [1.0]
+            l.time = mod(l.index, 256)
+        end
+        @test GL._lane_parts(c, fragmented) == [[fragmented[i], fragmented[i + 256]] for i in 1:256]
     end
 
     @testset "later arrivals rejoin in lane order before a long tail" begin
