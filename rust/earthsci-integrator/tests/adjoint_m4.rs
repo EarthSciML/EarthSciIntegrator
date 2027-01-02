@@ -959,13 +959,37 @@ fn toy_gridded_field() {
         "schedule": pj["schedule"], "step": pj["step"], "adjoint": rc["adjoint"],
     }))
     .unwrap();
+    let mut config = serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"],
+    });
+    config["schedule"]["control"]["dt_scope"] = "shard".into();
+    // Explicit recording is possible even without an adjoint in the run config.
+    let loaded = load_plan_with::<f64>(&dir, &data).unwrap();
+    let shard = RunConfig::from_value(&config).unwrap();
+    let forward = RunSpec::with_problem(loaded.problem, &shard, lp.tspan, None).unwrap();
+    let mut u = forward.u0();
+    let err = forward
+        .macro_step(
+            0,
+            &mut u,
+            &mut forward.schedule.initial_persist(),
+            &forward.problem.p,
+            lp.tspan.0,
+            lp.tspan.1,
+            2.0,
+            None,
+            Some(&mut Vec::new()),
+            &mut Default::default(),
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("gridded parameters"), "{err}");
+    assert_eq!(u, forward.u0());
+
     // Even an unselected field would allocate a full cotangent per shard.
+    config["adjoint"] = rc["adjoint"].clone();
     for wrt in [rc["adjoint"]["wrt"].clone(), serde_json::json!(["u0"])] {
-        let mut config = serde_json::json!({
-            "esm_integrator": "0.1.0", "model": "model.esm",
-            "schedule": pj["schedule"], "step": pj["step"], "adjoint": rc["adjoint"],
-        });
-        config["schedule"]["control"]["dt_scope"] = "shard".into();
         config["adjoint"]["wrt"] = wrt;
         let shard = RunConfig::from_value(&config).unwrap();
         let loaded = load_plan_with::<f64>(&dir, &data).unwrap();

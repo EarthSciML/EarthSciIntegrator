@@ -4241,6 +4241,21 @@ pub(crate) fn has_array_parameters(names: &[String]) -> bool {
     names.last().is_some_and(|n| n.ends_with(']'))
 }
 
+// Full records would copy every field element into every shard step.
+fn check_shard_recording<T: Scalar>(
+    schedule: &Schedule<T>,
+    param_names: &[String],
+) -> Result<(), Error> {
+    if has_array_parameters(param_names) {
+        if let Some(leaf) = schedule.leaves.iter().find(|leaf| leaf.scope.is_some()) {
+            return Err(Error::Unimplemented(format!(
+                "leaf {}: a dt_scope shard adjoint with gridded parameters is not implemented (spec/partitioning.md §11)", leaf.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// What a group run on its own copy of the state takes from the run of its
 /// grouped subcycle ([`ExecSeed::exec`]).
 struct ExecSeed<'a, T: Scalar> {
@@ -7468,13 +7483,7 @@ impl<T: Scalar> RunSpec<T> {
                     )));
                 }
             }
-            if has_array_parameters(&problem.param_names) {
-                if let Some(leaf) = schedule.leaves.iter().find(|leaf| leaf.scope.is_some()) {
-                    return Err(Error::Unimplemented(format!(
-                        "leaf {}: a dt_scope shard adjoint with gridded parameters is not implemented (spec/partitioning.md §11)", leaf.id
-                    )));
-                }
-            }
+            check_shard_recording(&schedule, &problem.param_names)?;
             wrt_forcing.sort();
             wrt_forcing.dedup();
             if wrt_p.iter().any(|&selected| selected) {
@@ -8654,6 +8663,9 @@ impl<T: Scalar> RunSpec<T> {
         adj: Option<&mut Vec<AdjRecord<T>>>,
         every: &mut HashMap<String, f64>,
     ) -> Result<MacroOut<T>, Error> {
+        if adj.is_some() {
+            check_shard_recording(&self.schedule, &self.problem.param_names)?;
+        }
         let mut compact = adj.as_ref().map(|_| Vec::new());
         let out = self.macro_step_compact(
             k,
