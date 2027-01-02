@@ -49,8 +49,18 @@ number of terms (`spec/device.md` §6.1). It is not the order of the Julia and R
 tolerance.
 
 A `subcycle` with `tolerance.locate` ends its substeps where the regimes that it names switch, and `ForwardRun.locations`
-counts what that took. Refused by name are its replay, as in the Julia and Rust runtimes, its gradient, `group` and
+counts what that took. Refused by name are its replay, as in the Julia and Rust runtimes, its gradient and
 `reuse_jacobian: "trial"`.
+
+A `subcycle` with `group` advances every group by substeps of its own (`spec/methods.md` §18). The groups are the lanes
+of one compiled loop, and a lane whose group has reached the end takes the next group, so the program does not grow
+with the groups and nothing goes to the host between stops. `Capacities.lanes` says how many groups are advanced
+together: 16 on a CPU and 256 on another device unless it is set. A group's documents are evaluated at its cells with
+EarthSciAST's programs for one cell. Where a document has none, it is evaluated over the whole domain, and a
+`RuntimeWarning` names it with the reason. Refused by name are the replay and the gradient of such a node, as in the
+Julia and Rust runtimes, and three cases that `spec/methods.md` §18.5 would evaluate over the whole domain: a `solve`
+whose Jacobian with frozen observeds has no program for one cell, operators that share switching surfaces of which only
+some have one, and a located regime or switching function over only some of the group's index sets.
 
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 
