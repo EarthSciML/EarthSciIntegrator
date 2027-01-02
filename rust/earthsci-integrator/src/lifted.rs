@@ -18,6 +18,7 @@ use crate::forcing::{DataOptions, ForcingTimeline};
 use crate::planned::{as_f64s, AtState, Fields, Following, InitialStates, ParamScope};
 use crate::planned::{LiftedFiles, LoadedPlan, LoadedSide};
 use crate::schedule::{check_fixed_parameters, RunSpec};
+use crate::serve::States;
 use crate::tape::{Checkpoint, Occurrences};
 use crate::{Error, Scalar};
 use earthsci_integrator_planner::output::Output;
@@ -1919,34 +1920,37 @@ impl<T: Scalar> LiftedSpec<T> {
     /// Every state at every output time of a run, each the whole field, in the
     /// form of [`crate::serve::states_json`].
     pub fn states_json(&self, outputs: &[(f64, Vec<f64>)]) -> Value {
-        let states = self.spec.problem.extents.keys();
-        let dofs = states
-            .filter_map(|v| Some((v.clone(), self.field(v)?.0.collect())))
-            .collect();
-        crate::serve::states_json(&dofs, outputs)
+        self.states(outputs).json()
+    }
+
+    fn states<'a>(&'a self, outputs: &'a [(f64, Vec<f64>)]) -> States<'a> {
+        let cells = self.cells();
+        let blocks = self.spec.problem.extents.iter().map(|(v, (start, own))| {
+            let n = own.iter().product::<usize>();
+            (v.as_str(), start * cells..(start + n) * cells)
+        });
+        States::of_blocks(blocks, outputs)
     }
 
     /// Every state at every output time of the run, those of the components
     /// that are not lifted too.
+    pub fn run_states<'a>(&'a self, run: &'a LiftedRun<f64>) -> States<'a> {
+        let states = self.states(&run.outputs);
+        let Some(host) = &self.host else {
+            return states;
+        };
+        let own = host.spec.problem.extents.iter();
+        let own = own.filter(|(v, _)| !self.spec.problem.extents.contains_key(*v));
+        let blocks = own.map(|(v, (at, ext))| {
+            let n = ext.iter().product::<usize>();
+            (v.as_str(), *at..at + n)
+        });
+        states.and(States::of_blocks(blocks, &run.host_outputs))
+    }
+
+    /// [`run_states`](Self::run_states) as a JSON value.
     pub fn run_json(&self, run: &LiftedRun<f64>) -> Value {
-        let mut out = self.states_json(&run.outputs);
-        if let Some(host) = &self.host {
-            let extents = host.spec.problem.extents.iter();
-            let dofs = extents
-                .filter(|(v, _)| !self.spec.problem.extents.contains_key(*v))
-                .map(|(v, (at, ext))| {
-                    let n = ext.iter().product::<usize>();
-                    (v.clone(), (*at..at + n).collect())
-                })
-                .collect();
-            let mut own = crate::serve::states_json(&dofs, &run.host_outputs);
-            if let (Some(all), Some(own)) =
-                (out["states"].as_object_mut(), own["states"].as_object_mut())
-            {
-                all.append(own);
-            }
-        }
-        out
+        self.run_states(run).json()
     }
 
     /// What writes the states [`run_with`](Self::run_with) hands over.
