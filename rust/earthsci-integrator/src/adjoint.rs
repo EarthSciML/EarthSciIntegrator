@@ -239,7 +239,7 @@ impl<T: Scalar> RunSpec<T> {
                         )?;
                         accumulate(&mut pbar, &pc, &bound);
                     }
-                    CompactAdjRecord::Other(AdjRecord::Leaf { .. }) => {
+                    CompactAdjRecord::Other(AdjRecord::Leaf { .. } | AdjRecord::Units { .. }) => {
                         unreachable!("the scheduled adjoint records compact leaf steps");
                     }
                 }

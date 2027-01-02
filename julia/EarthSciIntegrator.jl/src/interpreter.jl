@@ -469,6 +469,9 @@ function build_run(
             n isa LeafNode && n.scope !== nothing && n.scope.kind === :cell && throw(
                 UnsupportedError("leaf $(n.id): the adjoint of a dt_scope cell leaf is not implemented: its tape holds no steps (spec/partitioning.md §11)")
             )
+            n isa LeafNode && n.scope !== nothing && any(name -> occursin('[', name), prob.pnames) && throw(
+                UnsupportedError("leaf $(n.id): a dt_scope shard adjoint with gridded parameters is not implemented (spec/partitioning.md §11)")
+            )
             # The frozen sum depends on each step's start state; its adjoint
             # is not implemented (D145).
             n isa LeafNode && has_frozen(n.ops) &&

@@ -884,8 +884,8 @@ impl<'a, 's, T: Scalar> ScopedSamples<'a, 's, T> {
 /// One shard's accepted steps of an invocation, for the adjoint.
 #[derive(Debug, Clone)]
 pub(crate) struct UnitSteps<T> {
-    cells: Vec<usize>,
-    steps: Vec<CompactStepData<T>>,
+    pub(crate) cells: Vec<usize>,
+    pub(crate) steps: Vec<CompactStepData<T>>,
 }
 
 /// What a replay gives one shard: its recorded steps and its clips.

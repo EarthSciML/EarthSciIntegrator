@@ -667,6 +667,28 @@ fn shard_scope_gradient() {
             Vec::<String>::new(),
             "{case}: reverse products without lanes"
         );
+        let mut records = Vec::new();
+        spec.macro_step(
+            0,
+            &mut spec.u0(),
+            &mut spec.schedule.initial_persist(),
+            &spec.problem.p,
+            79200.0,
+            79500.0,
+            300.0,
+            None,
+            Some(&mut records),
+            &mut Default::default(),
+        )
+        .unwrap();
+        let Some(earthsci_integrator::schedule::AdjRecord::Units { units, .. }) = records.last()
+        else {
+            panic!("missing shard record");
+        };
+        assert_eq!(units.len(), 7);
+        assert!(units
+            .iter()
+            .all(|(cells, steps)| !cells.is_empty() && !steps.is_empty()));
         let (u0, p) = (spec.u0(), spec.problem.p.clone());
         let run = spec
             .forward(&u0, &p)
@@ -937,6 +959,21 @@ fn toy_gridded_field() {
         "schedule": pj["schedule"], "step": pj["step"], "adjoint": rc["adjoint"],
     }))
     .unwrap();
+    // Even an unselected field would allocate a full cotangent per shard.
+    for wrt in [rc["adjoint"]["wrt"].clone(), serde_json::json!(["u0"])] {
+        let mut config = serde_json::json!({
+            "esm_integrator": "0.1.0", "model": "model.esm",
+            "schedule": pj["schedule"], "step": pj["step"], "adjoint": rc["adjoint"],
+        });
+        config["schedule"]["control"]["dt_scope"] = "shard".into();
+        config["adjoint"]["wrt"] = wrt;
+        let shard = RunConfig::from_value(&config).unwrap();
+        let loaded = load_plan_with::<f64>(&dir, &data).unwrap();
+        let err = RunSpec::with_problem(loaded.problem, &shard, lp.tspan, None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("gridded parameters"), "{err}");
+    }
     let spec = RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None)
         .unwrap_or_else(|e| panic!("run spec: {e}"));
     let at = |n: &str| {

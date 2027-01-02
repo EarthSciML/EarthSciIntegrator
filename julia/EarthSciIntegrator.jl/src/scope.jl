@@ -1663,7 +1663,7 @@ function recorded_shards(run, tape::Tape, id, k, occ)
     for o in occ:-1:0
         take!(o, k)
     end
-    cp = get(run.checkpoints, k + 1, nothing)
+    cp = tape === run.tape ? get(run.checkpoints, k + 1, nothing) : nothing
     if cp !== nothing && haskey(cp.units, id) && length(cp.units[id].recorded) == length(out)
         for (i, cells) in enumerate(cp.units[id].recorded)
             out[i] === nothing && (out[i] = copy(cells))

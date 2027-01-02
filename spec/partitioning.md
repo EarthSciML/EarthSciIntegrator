@@ -267,7 +267,7 @@ In the serialized form (spec/tape.md §5) a `cell` leaf's record carries `"cells
 
 The composition is a discrete decision held by the tape: the gradient is that of the frozen tape, and takes no derivative through the signal $R_c$.
 
-Not implemented, and refused when the run is built: the adjoint of a `cell` leaf, whose record holds no steps, and a `forcing:` entry of `wrt` with a `shard` leaf.
+Not implemented, and refused when the run is built: the adjoint of a `cell` leaf, whose record holds no steps, and a `shard` adjoint with either a `forcing:` entry of `wrt` or gridded parameters loaded into the model. Even an unselected field would require a full field cotangent per shard, and field products can evaluate the whole grid per shard.
 
 ## 12. Open questions
 

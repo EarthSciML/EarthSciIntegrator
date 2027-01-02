@@ -4071,6 +4071,13 @@ fn control<T: Scalar>(
 /// What the reverse pass needs from one invocation, recorded during replay.
 #[derive(Debug, Clone)]
 pub enum AdjRecord<T> {
+    /// Shards in invocation order, each with its model cells and local steps.
+    Units {
+        leaf: usize,
+        units: Vec<(Vec<usize>, Vec<StepData<T>>)>,
+        background: Vec<T>,
+        span: f64,
+    },
     Leaf {
         leaf: usize,
         steps: Vec<StepData<T>>,
@@ -4139,9 +4146,28 @@ impl<T> CompactAdjRecord<T> {
                 background,
                 span,
             },
-            Self::Units { .. } => {
-                unreachable!("a sharded leaf's records are read by the gradient only")
-            }
+            Self::Units {
+                leaf,
+                units,
+                background,
+                span,
+            } => AdjRecord::Units {
+                leaf,
+                units: units
+                    .into_iter()
+                    .map(|unit| {
+                        (
+                            unit.cells,
+                            unit.steps
+                                .into_iter()
+                                .map(CompactStepData::into_full)
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                background,
+                span,
+            },
             Self::Other(record) => record,
         }
     }
@@ -7439,6 +7465,13 @@ impl<T: Scalar> RunSpec<T> {
                 } else {
                     return Err(Error::Config(format!(
                         "wrt {w:?} is not u0, params:, fields: or forcing: (spec/run-config.md §8)"
+                    )));
+                }
+            }
+            if has_array_parameters(&problem.param_names) {
+                if let Some(leaf) = schedule.leaves.iter().find(|leaf| leaf.scope.is_some()) {
+                    return Err(Error::Unimplemented(format!(
+                        "leaf {}: a dt_scope shard adjoint with gridded parameters is not implemented (spec/partitioning.md §11)", leaf.id
                     )));
                 }
             }
